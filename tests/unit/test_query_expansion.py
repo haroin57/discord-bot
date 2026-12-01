@@ -259,7 +259,8 @@ async def test_legacy_search_only_shares_llm_stages(monkeypatch, enabled):
     from services.mem0 import search
 
     monkeypatch.setenv("MEM0_QUERY_SINGLEFLIGHT_ENABLED", str(int(enabled)))
-    monkeypatch.setattr(search, "_QUERY_SINGLEFLIGHT", QueryExpansionSingleFlight())
+    singleflight = QueryExpansionSingleFlight()
+    monkeypatch.setattr(search, "_QUERY_SINGLEFLIGHT", singleflight)
     release = asyncio.Event()
     started = asyncio.Event()
     helpers = []
@@ -285,6 +286,11 @@ async def test_legacy_search_only_shares_llm_stages(monkeypatch, enabled):
     tasks = [asyncio.create_task(search._expand_queries("exact query", "owner", rewrite=True)) for _ in range(2)]
     try:
         await asyncio.wait_for(started.wait(), 1)
+        if enabled:
+            # `started` fires once the leader's three helpers run; the second
+            # caller may not have joined the flight yet. Releasing before it
+            # joins lets it become a fresh leader (order-dependent flake).
+            await wait_for_waiters(singleflight, 2)
     finally:
         release.set()
         results = await asyncio.gather(*tasks)
