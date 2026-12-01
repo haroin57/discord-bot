@@ -59,6 +59,8 @@ files = [
     "services/offload/archive_transport.py",
     "services/offload/knowledge_client.py",
     "services/offload/knowledge_server.py",
+    "services/work_context.py",
+    "services/response_preferences.py",
 ]
 ignore_missing_imports = true
 check_untyped_defs = true

@@ -172,6 +172,11 @@ class BatchLease:
     user_id: str
     turns: list[dict]
     extracted_facts: list[str]
+    # Failure history at claim time (defaulted so positional construction by
+    # older callers keeps working). Callers use these to stop retrying a
+    # poison batch; see retry_batch(deterministic=...) and deadletter_batch.
+    retry_count: int = 0
+    deterministic_failures: int = 0
 
     def __iter__(self):
         yield self.turns
@@ -213,7 +218,14 @@ def claim_batch(state_dir, channel_id, *, user_id: str | None = None,
         payload.update(token=uuid.uuid4().hex, lease_until=now + lease_seconds)
         _save_raw(state_dir, channel_id, data)
         return BatchLease(int(channel_id), batch_id, payload["token"], owner,
-                          payload["turns"], payload["extracted_facts"])
+                          payload["turns"], payload["extracted_facts"],
+                          retry_count=_counter(payload, "retry_count"),
+                          deterministic_failures=_counter(payload, "deterministic_failures"))
+
+
+def _counter(payload, key) -> int:
+    value = payload.get(key, 0)
+    return value if type(value) is int and value >= 0 else 0
 
 
 def _matches(data, lease):
@@ -255,8 +267,13 @@ def ack_batch(state_dir, lease: BatchLease) -> bool:
 
 def retry_batch(state_dir, lease: BatchLease, error: str = "", *,
                 delay_seconds: float = 0, max_delay_seconds: float = 600,
-                made_progress: bool = False) -> bool:
-    """Release a claim, retaining its stable batch ID and all source turns."""
+                made_progress: bool = False, deterministic: bool = False) -> bool:
+    """Release a claim, retaining its stable batch ID and all source turns.
+
+    ``deterministic`` marks a failure that will repeat for the same input
+    (e.g. ungrounded/schema-broken extraction); it is counted separately in
+    ``deterministic_failures`` so callers can dead-letter a poison batch early.
+    """
     if (any(isinstance(v, bool) or not isinstance(v, (int, float))
             or not math.isfinite(v) or v < 0 for v in (delay_seconds, max_delay_seconds))
             or max_delay_seconds < delay_seconds):
@@ -270,6 +287,59 @@ def retry_batch(state_dir, lease: BatchLease, error: str = "", *,
         delay = 0 if made_progress else min(max_delay_seconds, delay_seconds * 2 ** min(count - 1, 16))
         payload.update(lease_until=0, last_error=str(error)[:300], retry_count=count,
                        next_retry_at=time.time() + delay)
+        if made_progress:
+            payload.pop("deterministic_failures", None)
+        elif deterministic:
+            payload["deterministic_failures"] = _counter(payload, "deterministic_failures") + 1
+        _save_raw(state_dir, lease.channel_id, data)
+        return True
+
+
+def _deadletter_file(state_dir, channel_id) -> Path:
+    directory = Path(state_dir) / "mem0_batch_deadletter"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return directory / f"{int(channel_id)}.jsonl"
+
+
+def deadletter_batch(state_dir, lease: BatchLease, error: str = "", *,
+                     retry_count: int | None = None, kind: str = "") -> bool:
+    """Park a poison batch in ``mem0_batch_deadletter/<channel>.jsonl``.
+
+    The record (batch_id, user_id, error, parked_at, turns, ...) is appended and
+    fsynced before the batch leaves ``inflight``, so a crash in between at worst
+    leaves a duplicate parked copy, never a lost one. The turns' request keys are
+    marked completed so a redelivered message cannot resurrect the same poison
+    batch; reprocessing parked records is an explicit operator action.
+    Returns False (nothing parked) if the caller no longer holds the lease.
+    """
+    with _locked(state_dir, lease.channel_id):
+        data = _load_raw(state_dir, lease.channel_id)
+        payload = _matches(data, lease)
+        if payload is None:
+            return False
+        count = _counter(payload, "retry_count") if retry_count is None else int(retry_count)
+        record = {"batch_id": lease.batch_id, "user_id": payload["user_id"],
+                  "error": str(error)[:300], "parked_at": time.time(),
+                  "channel_id": str(int(lease.channel_id)), "kind": str(kind)[:40],
+                  "retry_count": count,
+                  "deterministic_failures": _counter(payload, "deterministic_failures"),
+                  "turns": payload["turns"], "extracted_facts": payload["extracted_facts"]}
+        line = (json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        fd = os.open(str(_deadletter_file(state_dir, lease.channel_id)),
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            view = memoryview(line)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        for turn in payload["turns"]:
+            key = _request_key(turn)
+            if key and key not in data["completed"]:
+                data["completed"].append(key)
+        data["completed"] = data["completed"][-_COMPLETED_REQUESTS:]
+        del data["inflight"][lease.batch_id]
         _save_raw(state_dir, lease.channel_id, data)
         return True
 

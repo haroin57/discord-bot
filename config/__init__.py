@@ -698,6 +698,15 @@ MEM0_AUTO_RECORD_ENABLED = (
 MEM0_AUTO_RECORD_INTERVAL_S = int(os.environ.get("MEM0_AUTO_RECORD_INTERVAL_S", "50"))
 MEM0_AUTO_RECORD_MIN_CHARS = int(os.environ.get("MEM0_AUTO_RECORD_MIN_CHARS", "23"))
 
+# Poison-batch bounds for durable Mem0 batch recording (bot_record, issue #103).
+# A batch failing deterministically (ungrounded/schema-broken extraction, ...)
+# this many times is moved to mem0_batch_deadletter/ so later turns are not
+# blocked; any failure kind is dead-lettered at the generous global cap.
+MEM0_BATCH_MAX_DETERMINISTIC_FAILURES = max(
+    1, int(os.environ.get("MEM0_BATCH_MAX_DETERMINISTIC_FAILURES", "5"))
+)
+MEM0_BATCH_MAX_RETRIES = max(1, int(os.environ.get("MEM0_BATCH_MAX_RETRIES", "100")))
+
 # Claude CLI concurrency — 2GB RAM server can safely run ~2 CLIs in parallel
 CLAUDE_MAX_PARALLEL = int(os.environ.get("CLAUDE_MAX_PARALLEL", "2"))
 # Non-admin callers get a separate, tighter concurrency slot so they can
@@ -1717,6 +1726,22 @@ MCP_SERVERS_HEAVY: dict = {
     },
 }
 
+def _mem0_mcp_allowed_user_ids() -> str:
+    """Namespace allow-list for the bot-owned stdio mem0 MCP (issue #102).
+
+    mcp_mem0_server.py defaults to 先輩's namespace only, which is right for the
+    shared HTTP daemon (:8013) but locks the other admins out of their own
+    memories when the bot spawns its own stdio instance. Only the bot's admins
+    are added here — never non-admin users. An explicit
+    MEM0_MCP_ALLOWED_USER_IDS in the environment wins unchanged.
+    """
+    explicit = os.environ.get("MEM0_MCP_ALLOWED_USER_IDS")
+    if explicit is not None and explicit.strip():
+        return explicit
+    return ",".join(sorted(str(uid) for uid in ADMIN_USER_IDS
+                           if 15 <= len(str(uid)) <= 22))
+
+
 # MEMORY tier — mem0 MCP server wrapping the shared ChromaDB long-term memory.
 # ChromaDB + OpenAI embedding client init is ~100-200MB; only connect when the
 # user's text suggests Claude should actually recall/store memories.
@@ -1731,6 +1756,7 @@ MCP_SERVERS_MEMORY: dict = {
                or key in {"OPENAI_API_KEY", "OPENROUTER_API_KEY", "OPENCODE_API_KEY",
                           "BOT_STATE_DIR", "BOT_AUX_LLM_PROVIDER", "CODEX_BIN",
                           "OAUTH_PRIMARY_CREDENTIALS_PATH", "OAUTH_FAILOVER_CREDENTIALS_PATH"}},
+            "MEM0_MCP_ALLOWED_USER_IDS": _mem0_mcp_allowed_user_ids(),
             "PYTHON_DOTENV_DISABLED": "1",
             "OAUTH_NO_REFRESH": "1",
         },
