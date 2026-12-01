@@ -97,9 +97,9 @@ async def test_malformed_item_does_not_discard_valid_extraction_sibling(setup, m
     raw = json.dumps({"facts": [fact(text), fact(text, **{field: value})]}, ensure_ascii=False)
     monkeypatch.setattr(s.extract, "get_auth_backend", lambda: SimpleNamespace(complete=AsyncMock(return_value=raw)))
     result = await s.extract.extract_full_signals(text, "", user_id="u")
-    assert result["status"] == "partial" and result["retryable"]
+    # The malformed sibling is dropped after the retry, not fatal (issue #103).
+    assert result["status"] == "ok" and result["rejected"] == 1 and "error" not in result
     assert [f["text"] for f in result["facts"]] == [text]
-    assert "TypeError" not in result["error"]
 
 
 @pytest.mark.asyncio

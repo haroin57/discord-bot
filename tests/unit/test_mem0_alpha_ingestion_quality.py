@@ -262,7 +262,8 @@ async def test_assistant_only_claim_is_not_attributed_to_user(modules, monkeypat
     payload = {"facts": [fact("大阪に住む", source_quote="大阪に住む")]}
     backend_for(monkeypatch, modules, [payload, payload])
     result = await modules.extract.extract_full_signals("こんにちは", "大阪に住む")
-    assert result["facts"] == [] and result["status"] == "error"
+    # Dropped (never attributed), not fatal: see issue #103.
+    assert result["facts"] == [] and result["status"] == "ok" and result["rejected"] == 1
 
 
 @pytest.mark.asyncio
@@ -270,7 +271,7 @@ async def test_invalid_fact_does_not_discard_valid_sibling(modules, monkeypatch)
     payload = {"facts": [fact(), fact("bad", importance="many")]}
     backend_for(monkeypatch, modules, [payload, payload])
     result = await modules.extract.extract_full_signals("体重は58kg", "")
-    assert len(result["facts"]) == 1 and result["status"] == "partial"
+    assert len(result["facts"]) == 1 and result["status"] == "ok" and result["rejected"] == 1
 
 
 @pytest.mark.asyncio
