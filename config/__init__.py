@@ -698,6 +698,15 @@ MEM0_AUTO_RECORD_ENABLED = (
 MEM0_AUTO_RECORD_INTERVAL_S = int(os.environ.get("MEM0_AUTO_RECORD_INTERVAL_S", "50"))
 MEM0_AUTO_RECORD_MIN_CHARS = int(os.environ.get("MEM0_AUTO_RECORD_MIN_CHARS", "23"))
 
+# Poison-batch bounds for durable Mem0 batch recording (bot_record, issue #103).
+# A batch failing deterministically (ungrounded/schema-broken extraction, ...)
+# this many times is moved to mem0_batch_deadletter/ so later turns are not
+# blocked; any failure kind is dead-lettered at the generous global cap.
+MEM0_BATCH_MAX_DETERMINISTIC_FAILURES = max(
+    1, int(os.environ.get("MEM0_BATCH_MAX_DETERMINISTIC_FAILURES", "5"))
+)
+MEM0_BATCH_MAX_RETRIES = max(1, int(os.environ.get("MEM0_BATCH_MAX_RETRIES", "100")))
+
 # Claude CLI concurrency — 2GB RAM server can safely run ~2 CLIs in parallel
 CLAUDE_MAX_PARALLEL = int(os.environ.get("CLAUDE_MAX_PARALLEL", "2"))
 # Non-admin callers get a separate, tighter concurrency slot so they can

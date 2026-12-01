@@ -27,9 +27,49 @@ from typing import Awaitable, Callable
 
 import discord
 
-from config import MEM0_LEGACY_CONTEXT, STATE_DIR
+from config import (
+    MEM0_BATCH_MAX_DETERMINISTIC_FAILURES,
+    MEM0_BATCH_MAX_RETRIES,
+    MEM0_LEGACY_CONTEXT,
+    STATE_DIR,
+)
 
 log = logging.getLogger(__name__)
+
+# Provider errors that repeat for the same batch input, so retrying them only
+# burns extraction calls (issue #103). Anything else (transport, projection,
+# lease, exceptions) is treated as transient and keeps the normal backoff.
+_DETERMINISTIC_PROVIDER_ERRORS = frozenset({
+    "invalid_or_ungrounded_facts",
+    "invalid_extraction_schema",
+    "truncated_extraction",
+    "input_exceeds_chunk_budget",
+    "invalid_pre_extracted_facts",
+    "request_id_required_for_long_input",
+    "completed_job_target_missing",
+})
+
+
+def _classify_provider_failure(result) -> str:
+    """Return ``deterministic`` or ``transient`` for a non-ok add result.
+
+    A ``;``-joined error is deterministic if any part is: that part fails the
+    same way on every retry, so the batch can never fully succeed.
+    """
+    if not isinstance(result, dict):
+        return "transient"
+    if result.get("retryable") is False:
+        return "deterministic"
+    parts = {part.strip() for part in str(result.get("error") or "").split(";")}
+    return "deterministic" if parts & _DETERMINISTIC_PROVIDER_ERRORS else "transient"
+
+
+def _deadletter_reason(kind: str, retry_count: int, deterministic_failures: int) -> str:
+    if kind == "deterministic" and deterministic_failures >= MEM0_BATCH_MAX_DETERMINISTIC_FAILURES:
+        return f"deterministic failure x{deterministic_failures}"
+    if kind != "progress" and retry_count >= MEM0_BATCH_MAX_RETRIES:
+        return f"retry cap reached ({retry_count} >= {MEM0_BATCH_MAX_RETRIES})"
+    return ""
 
 
 async def record_turn(
@@ -230,6 +270,7 @@ async def _drain_alpha_owner(*, batch, state_dir, channel_id, user_id, add_memor
         heartbeat = asyncio.create_task(renew(), name="mem0_batch_lease_renew")
         acknowledged = False
         made_progress = False
+        kind = "transient"
         error = "cancelled or incomplete ingest"
         try:
             # Keep all turns/roles intact. Extraction handles bounded chunks;
@@ -269,6 +310,7 @@ async def _drain_alpha_owner(*, batch, state_dir, channel_id, user_id, add_memor
                                  and type(result.get("total_chars")) is int
                                  and 0 < result["next_offset"] < result["total_chars"])
                 error = "continuation_required" if made_progress else "memory provider reported incomplete ingestion"
+                kind = "progress" if made_progress else _classify_provider_failure(result)
                 if isinstance(result, dict) and not made_progress:
                     # The provider's own reason (e.g. "projection_incomplete")
                     # is the only thing that distinguishes a transient outage
@@ -291,16 +333,40 @@ async def _drain_alpha_owner(*, batch, state_dir, channel_id, user_id, add_memor
             with suppress(asyncio.CancelledError):
                 await heartbeat
             if not acknowledged:
-                # A failed retry write still leaves the original lease on disk;
-                # it becomes recoverable automatically when the lease expires.
-                try:
-                    await _batch_io(batch.retry_batch, state_dir, lease, error,
-                                    delay_seconds=retry_base_seconds,
-                                    max_delay_seconds=retry_max_seconds,
-                                    made_progress=made_progress)
-                except Exception as exc:
-                    log.warning("Mem0 retry persistence failed: %s", type(exc).__name__)
-                log.warning("Mem0 batch retained for retry: channel=%s reason=%s", channel_id, error)
+                retry_count = 0 if made_progress else getattr(lease, "retry_count", 0) + 1
+                deterministic_failures = (getattr(lease, "deterministic_failures", 0)
+                                          + (kind == "deterministic"))
+                reason = _deadletter_reason(kind, retry_count, deterministic_failures)
+                parked = False
+                if reason and hasattr(batch, "deadletter_batch"):
+                    try:
+                        parked = await _batch_io(batch.deadletter_batch, state_dir, lease,
+                                                 f"{reason}: {error}", retry_count=retry_count,
+                                                 kind=kind)
+                    except Exception as exc:
+                        log.warning("Mem0 dead-letter persistence failed: %s", type(exc).__name__)
+                if parked:
+                    log.error(
+                        "Mem0 batch dead-lettered: channel=%s batch_id=%s user_id=%s reason=%s "
+                        "kind=%s retry_count=%d error=%s",
+                        channel_id, lease.batch_id, lease.user_id, reason, kind, retry_count, error,
+                    )
+                else:
+                    # A failed retry write still leaves the original lease on disk;
+                    # it becomes recoverable automatically when the lease expires.
+                    try:
+                        await _batch_io(batch.retry_batch, state_dir, lease, error,
+                                        delay_seconds=retry_base_seconds,
+                                        max_delay_seconds=retry_max_seconds,
+                                        made_progress=made_progress,
+                                        deterministic=kind == "deterministic")
+                    except Exception as exc:
+                        log.warning("Mem0 retry persistence failed: %s", type(exc).__name__)
+                    log.warning(
+                        "Mem0 batch retained for retry: channel=%s batch_id=%s kind=%s "
+                        "retry_count=%d reason=%s",
+                        channel_id, lease.batch_id, kind, retry_count, error,
+                    )
         return acknowledged
 
     completed = 0
