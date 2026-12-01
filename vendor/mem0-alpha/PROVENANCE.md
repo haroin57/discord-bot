@@ -67,3 +67,17 @@ write (`failed`), and `_ingest_relations()` returns `(added, failed)` so that
 skipping an unknown endpoint is not counted as a failure. Before this, a single
 homonym refusal kept a Discord batch `partial` and retried it forever (see
 ADR-0053). `upsert_entity()` keeps its int contract.
+
+The fourth quality patch set is `0.3.2+botquality.4` (2026-12-01, issue #103).
+`extract.py`: the output JSON template now carries `source_quote` for facts and
+relations (the rules already required it), and after the final attempt an
+ungrounded/invalid item is dropped — never stored — with `status=ok` and a
+`rejected` count instead of failing the chunk as
+`invalid_or_ungrounded_facts`; schema/transport errors still fail. `batch.py`:
+`BatchLease` gains defaulted `retry_count` / `deterministic_failures`,
+`retry_batch(deterministic=...)` counts deterministic failures, and the new
+`deadletter_batch()` parks a poison batch in
+`mem0_batch_deadletter/<channel>.jsonl` (see ADR-0057). Existing callers and
+positional `BatchLease(...)` construction are unchanged.
+`SNAPSHOT.sha256` re-pins only the files changed here; the pre-existing drift
+of `client.py`, `dedup.py`, `search.py` and `settings.py` is left as found.

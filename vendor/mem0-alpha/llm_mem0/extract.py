@@ -313,7 +313,7 @@ fact が「特定の時間帯・状況でのみ成り立つ」なら condition �
 == 出力フォーマット ==
 
 以下の JSON のみ返してください(説明・前置き・コードフェンス不要):
-{{"facts":[{{"speaker":"self","text":"<日本語fact、固有名詞そのまま>","importance":<2-5>,"category":"<one of 8>","subcategory":"<kebab-case>","tags":["<tag>"],"attribute":"<attribute語彙 or 空文字列>","condition":"<time:.. / context:.. or 空文字列>","scope":"<global|conversation|meta>","entities":[{{"name":"<canonical>","type":"<one of 6>","aliases":["<alias>"]}}]}}],"relations":[{{"src":"<canonical>","rel_type":"<one of 10>","dst":"<canonical>"}}]}}
+{{"facts":[{{"speaker":"self","text":"<日本語fact、固有名詞そのまま>","importance":<2-5>,"category":"<one of 8>","subcategory":"<kebab-case>","tags":["<tag>"],"attribute":"<attribute語彙 or 空文字列>","condition":"<time:.. / context:.. or 空文字列>","scope":"<global|conversation|meta>","entities":[{{"name":"<canonical>","type":"<one of 6>","aliases":["<alias>"]}}],"source_quote":"<user_text の連続した原文>"}}],"relations":[{{"src":"<canonical>","rel_type":"<one of 10>","dst":"<canonical>","source_quote":"<user_text の連続した原文>"}}]}}
 
 該当事実が無ければ facts は空配列で構いません。**ただし出力前に <user_text> を再走査し、カタカナ語・英大文字混じり・漢字熟語等の固有名詞が含まれていないか確認すること**。含まれていれば「知らない名前だから」を理由に skip してはならない。"""
 
@@ -572,7 +572,7 @@ async def extract_full_signals(
         retained_facts, retained_relations = {}, {}
         failure = "extract_failed"
         async with semaphore:
-            for _ in range(attempts):
+            for attempt in range(attempts):
                 try:
                     raw = strip_json_fence(await complete_text(
                         system="Extract only user-grounded facts and relations. Every item needs an exact source_quote from user_text. Return JSON only.",
@@ -632,12 +632,22 @@ async def extract_full_signals(
                         fallback = result
                         failure = "truncated_extraction"
                         continue
-                    # A schema-invalid/ungrounded output is not successful
-                    # empty extraction; retry it without losing valid siblings.
+                    # Ungrounded items get one more chance (retry without
+                    # losing valid siblings). After the last attempt they are
+                    # dropped, never stored: ungrounded output is
+                    # deterministic for a given prompt, so failing the whole
+                    # chunk would only poison the batch into endless retries.
                     if rejected:
-                        fallback = result
-                        failure = "invalid_or_ungrounded_facts"
-                        continue
+                        if attempt + 1 < attempts:
+                            fallback = result
+                            failure = "invalid_or_ungrounded_facts"
+                            continue
+                        log.warning(
+                            "mem0 extract: dropped %d ungrounded/invalid item(s) after %d attempt(s); "
+                            "keeping %d grounded fact(s)",
+                            rejected, attempts, len(result["facts"]),
+                        )
+                        return result
                     if previous_keys - latest_keys:
                         result["error"] = "inconsistent_extraction_retry"
                     return result
@@ -647,9 +657,11 @@ async def extract_full_signals(
 
     outcomes = await asyncio.gather(*(one_chunk(start, chunk) for start, chunk in chunks))
     facts, relations, seen, seen_rel = [], [], set(), set()
+    rejected = 0
     for outcome in outcomes:
         if outcome.get("error"):
             errors.append(outcome["error"])
+        rejected += outcome.get("rejected", 0)
         for f in outcome["facts"]:
             key = (f["text"], f.get("scope"), f.get("condition"), f.get("attribute"))
             if key not in seen:
@@ -662,6 +674,8 @@ async def extract_full_signals(
                 relations.append(rel)
     result = {"facts": facts, "relations": relations, "status": "ok",
               "chunks": len(chunks), "covered_chars": covered, "input_chars": len(user_text)}
+    if rejected:
+        result["rejected"] = rejected
     if errors:
         result.update(status="partial" if facts or relations else "error",
                       error=";".join(sorted(set(errors))), retryable=True)
