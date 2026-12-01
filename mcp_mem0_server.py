@@ -124,6 +124,12 @@ def _configured_allowed_user_ids() -> frozenset[str]:
 
 
 _ALLOWED_USER_IDS = _configured_allowed_user_ids()
+# Returned to the model as "(rejected: ...)". Names the cause so a denial is
+# diagnosable without the server log (issue #102); never lists allowed ids.
+_ALLOW_LIST_DENIAL = (
+    "permission denied: user_id not in this MCP instance's allow-list "
+    "(MEM0_MCP_ALLOWED_USER_IDS)"
+)
 
 
 def _authorized_user_id(user_id: str) -> str:
@@ -139,7 +145,7 @@ def _authorized_user_id(user_id: str) -> str:
             "mem0 MCP: rejecting cross-tenant access to user_id=%s (not allow-listed)",
             user_id,
         )
-        raise _PermissionDenied("permission denied")
+        raise _PermissionDenied(_ALLOW_LIST_DENIAL)
     return user_id
 
 
@@ -229,7 +235,8 @@ async def search(
         user_id: Mem0 user key. Defaults to 先輩's Discord ID so results
             are shared with the Discord bot. Must be allow-listed for this
             instance (see MEM0_MCP_ALLOWED_USER_IDS); a non-allow-listed
-            namespace is rejected with "permission denied".
+            namespace is rejected with "permission denied: user_id not in this
+            MCP instance's allow-list (MEM0_MCP_ALLOWED_USER_IDS)".
         smart: When True, use rewriting+reranking pipeline. Adds ~2 Haiku
             calls of latency in exchange for higher hit rate. Default: False.
         as_of: Optional timezone-aware ISO8601 time for alpha historical/future
@@ -302,7 +309,8 @@ async def add(
         assistant_message: The assistant's reply text.
         user_id: Mem0 user key (default: 先輩's Discord ID). Must be
             allow-listed for this instance (see MEM0_MCP_ALLOWED_USER_IDS);
-            a non-allow-listed namespace is rejected with "permission denied".
+            a non-allow-listed namespace is rejected with "permission denied:
+            user_id not in this MCP instance's allow-list ...".
         context: Optional recent conversation context to prepend.
             Include the last few messages leading up to this exchange
             so Mem0's extractor can understand the full conversational flow.
@@ -359,7 +367,8 @@ async def list_all(user_id: str = DEFAULT_USER_ID, limit: StrictInt = 50,
     Args:
         user_id: Mem0 user key (default: 先輩's Discord ID). Must be
             allow-listed for this instance (see MEM0_MCP_ALLOWED_USER_IDS);
-            a non-allow-listed namespace is rejected with "permission denied".
+            a non-allow-listed namespace is rejected with "permission denied:
+            user_id not in this MCP instance's allow-list ...".
         limit: Max number of memories to return (default 50). The full
             count is huge; raise this only when you really need it.
         offset: Rows to skip, 0..10000; enumeration is not a snapshot.

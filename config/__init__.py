@@ -1717,6 +1717,22 @@ MCP_SERVERS_HEAVY: dict = {
     },
 }
 
+def _mem0_mcp_allowed_user_ids() -> str:
+    """Namespace allow-list for the bot-owned stdio mem0 MCP (issue #102).
+
+    mcp_mem0_server.py defaults to 先輩's namespace only, which is right for the
+    shared HTTP daemon (:8013) but locks the other admins out of their own
+    memories when the bot spawns its own stdio instance. Only the bot's admins
+    are added here — never non-admin users. An explicit
+    MEM0_MCP_ALLOWED_USER_IDS in the environment wins unchanged.
+    """
+    explicit = os.environ.get("MEM0_MCP_ALLOWED_USER_IDS")
+    if explicit is not None and explicit.strip():
+        return explicit
+    return ",".join(sorted(str(uid) for uid in ADMIN_USER_IDS
+                           if 15 <= len(str(uid)) <= 22))
+
+
 # MEMORY tier — mem0 MCP server wrapping the shared ChromaDB long-term memory.
 # ChromaDB + OpenAI embedding client init is ~100-200MB; only connect when the
 # user's text suggests Claude should actually recall/store memories.
@@ -1731,6 +1747,7 @@ MCP_SERVERS_MEMORY: dict = {
                or key in {"OPENAI_API_KEY", "OPENROUTER_API_KEY", "OPENCODE_API_KEY",
                           "BOT_STATE_DIR", "BOT_AUX_LLM_PROVIDER", "CODEX_BIN",
                           "OAUTH_PRIMARY_CREDENTIALS_PATH", "OAUTH_FAILOVER_CREDENTIALS_PATH"}},
+            "MEM0_MCP_ALLOWED_USER_IDS": _mem0_mcp_allowed_user_ids(),
             "PYTHON_DOTENV_DISABLED": "1",
             "OAUTH_NO_REFRESH": "1",
         },
