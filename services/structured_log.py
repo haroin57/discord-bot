@@ -411,7 +411,7 @@ def configure_noisy_loggers() -> logging.Filter | None:
     httpx_logger.setLevel(_env_level("BOT_LOG_LEVEL_HTTPX", logging.INFO))
 
     for existing in httpx_logger.filters:
-        if getattr(existing, _HTTP_COUNTER_FILTER_ATTR, False):
+        if isinstance(existing, logging.Filter) and getattr(existing, _HTTP_COUNTER_FILTER_ATTR, False):
             return existing  # already installed; stay idempotent
 
     counter = _HttpCallCounterFilter()
