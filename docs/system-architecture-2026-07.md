@@ -60,7 +60,7 @@ Claude（Anthropic）をバックエンドとする自律エージェント型 D
    │   entry.call_with_tools → tool_loop.run_agent_loop          │
    │   ├ 三層ツール選択(ADR-0033) + MCP lazy-spawn               │
    │   ├ streaming + tool_use実行 + in-loop compaction(ADR-12)   │
-   │   ├ 熟考: chat/deliberate tier · planner · verifier         │
+   │   ├ 熟考: chat/deliberate tier · planner                    │
    │   ├ 合議: MAGI-lite(route_judgment) · second_opinion        │
    │   └ rate-limit pacing + server-side fallback(ADR-15)        │
    ├────────────▼───────────────────────────────────────────────┤
@@ -158,7 +158,7 @@ call_with_tools (entry.py)
 `call_with_tools` の引数 `tier`（`"chat"` | `"deliberate"` | None=従来）と `route_judgment` で制御：
 
 - **planner**（熟考 P3, `planner.py`）：`tier=="deliberate"` の時、retry を跨いで 1 回だけ計画を立てる。簡単だと自己判断すれば `chat` tier へ self-deescalation。
-- **検証・修正**（熟考 P2/P5, `verifier.py` + `_run_revision`）：deliberate tier で応答を検証し、必要なら修正を回す。`evidence.py`（証拠台帳, channel 単位）に根拠を積む。
+- **検証・修正**（旧 熟考 P2/P5）：2026-12 に撤去（#111, ADR-0059）。deliberate verifier と chat tier の judge-lite は誤検知が多く、指摘の中身も残らなかったため、ドラフトはそのまま送る。`evidence.py`（証拠台帳, channel 単位）は蒸留のために残っている。
 - **二重ゲート**：restricted ユーザーには熟考パイプラインを一切適用しない（`entry.py:372` 付近で `tier=None`, `route_judgment=False` に強制）。
 
 ### 5.3 合議・外部相談
@@ -266,7 +266,7 @@ Discord → on_message
   ├ prompt組立(bot.py + prompt_builder + sentinel)
   ├ call_with_tools(entry) → run_agent_loop(tool_loop):
   │     三層ツール選択 → streaming → tool_use(builtin/mcp/agent) → compaction
-  │     (deliberate: planner→verifier / judgment: MAGI-lite / quota枯渇: fallback)
+  │     (deliberate: planner / judgment: MAGI-lite / quota枯渇: fallback)
   ├ 出力(bot_ui): sanitize → table/math=CF Browser Rendering → 2000字分割 → 添付 → reply
   └ [背景] bot_record: Mem0 ターン記録 + JSONL append
 外部(常時): CF health-probe→/health / CF intervention・vi-signal→notify→Discord
@@ -294,7 +294,7 @@ Discord → on_message
 
 **追加/変更された機能**
 - **Cloudflare オフロード**：health-probe / intervention / vi-signal / notify / mcp-brave / egress-poc / Browser Rendering / scheduler（§9）。
-- **熟考・合議パイプライン**：chat/deliberate tier・planner・verifier・evidence・MAGI-lite（§5.2–5.3, ADR-0025/0030/0034）。
+- **熟考・合議パイプライン**：chat/deliberate tier・planner・evidence・MAGI-lite（§5.2–5.3, ADR-0025/0030/0034）。verifier / judge-lite は撤去済み（ADR-0059）。
 - **deep_research**（§6.3, ADR-0028）、**invest_kb**（§7.2, ADR-0019）。
 - **bot.py 分割**：`bot_preprocess.py`（並列プリプロセス）/ `bot_record.py`（Mem0 記録）/ `bot_ui.py`（ステータス UI, ADR-0023/0029）。
 - **三層ツール選択**（§6.1, ADR-0033）。

@@ -958,7 +958,7 @@ SCRATCHPAD_STREAM_ENABLED = (
     os.environ.get("SCRATCHPAD_STREAM_ENABLED", "true").lower() == "true"
 )
 
-# モデルの thinking（計画）と verifier（検証）の途中経過を Discord へライブ
+# モデルの thinking（計画）の途中経過を Discord へライブ
 # プレビュー表示するか。ストリーム中は展開、完了で 1 行サブテキストに畳む。
 # 全 tier 対象（deliberate は本文非streamだが thinking 経路は独立）。表示専用トグル。
 PLAN_STREAM_ENABLED = os.environ.get("PLAN_STREAM_ENABLED", "true").lower() == "true"
