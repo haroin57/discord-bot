@@ -145,6 +145,26 @@ async def _gather_owned(awaitables: list[Awaitable[Any]]) -> list[Any]:
         raise
 
 
+async def _prepare(
+    prepare_messages: Callable[[list[discord.Message], Any], Awaitable[Any]] | None,
+    messages: list[discord.Message],
+    channel: Any,
+) -> None:
+    """Run the optional pre-format hook (image ledger lazy fetch, #107).
+
+    The hook only sees messages that already passed ``should_include`` and is
+    best-effort: a failure never drops the history itself.
+    """
+    if prepare_messages is None or not messages:
+        return
+    try:
+        await prepare_messages(messages, channel)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.warning("context prepare hook failed (non-fatal): %s", exc)
+
+
 async def fetch_thread_context(
     thread: discord.Thread,
     before_message: discord.Message,
@@ -160,20 +180,26 @@ async def fetch_thread_context(
     format_body: Callable[[discord.Message], str],
     build_lines: Callable[[list[tuple[str, str]]], tuple[list[str], int]],
     max_context_chars: int = 20_000,
+    prepare_messages: Callable[[list[discord.Message], Any], Awaitable[Any]]
+    | None = None,
 ) -> str:
     cache_key = (thread.id, before_message.id, bool(caller_is_admin))
     cached = cache_get(cache_key)
     if cached is not None:
         return cached
 
-    items: list[ContextItem] = []
+    visible: list[discord.Message] = []
     async for message in thread.history(
         limit=layer1_count + layer2_count,
         before=before_message,
         oldest_first=True,
     ):
-        if not should_include(message, caller_is_admin):
-            continue
+        if should_include(message, caller_is_admin):
+            visible.append(message)
+    await _prepare(prepare_messages, visible, thread)
+
+    items: list[ContextItem] = []
+    for message in visible:
         body = format_body(message)
         if body:
             items.append(
@@ -222,16 +248,22 @@ async def fetch_channel_context(
     format_body: Callable[[discord.Message], str],
     build_lines: Callable[[list[tuple[str, str]]], tuple[list[str], int]],
     max_context_chars: int = 20_000,
+    prepare_messages: Callable[[list[discord.Message], Any], Awaitable[Any]]
+    | None = None,
 ) -> str:
     cache_key = (channel.id, before_message.id, bool(caller_is_admin))
     cached = cache_get(cache_key)
     if cached is not None:
         return cached
 
-    items: list[ContextItem] = []
+    visible: list[discord.Message] = []
     async for message in channel.history(limit=context_limit, before=before_message):
-        if not should_include(message, caller_is_admin):
-            continue
+        if should_include(message, caller_is_admin):
+            visible.append(message)
+    await _prepare(prepare_messages, visible, channel)
+
+    items: list[ContextItem] = []
+    for message in visible:
         body = format_body(message)
         if body:
             items.append(

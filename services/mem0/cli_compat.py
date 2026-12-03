@@ -81,13 +81,16 @@ async def cli_messages_create(
     max_tokens: int,
     user_message: str,
     task_prompt: str,
+    user_content: list[dict] | None = None,
 ):
     """Drop-in for ``client.messages.create(model, max_tokens, messages)`` that
     wraps the call in the CLI-shaped body + headers.
 
     ``user_message`` becomes the sole user-turn content. ``task_prompt`` is
     the Mem0-specific instruction (extract / dedup / rewrite / rerank prompt)
-    and is placed at system[3].
+    and is placed at system[3]. ``user_content`` (content blocks, e.g. an
+    image + text for captioning) replaces ``user_message`` when given; it is
+    Anthropic-only, so text-only fallback clients reject it.
 
     Uses ``client.messages.create`` (not the ``beta`` namespace) so existing
     test mocks of ``mock_client.messages.create`` keep working. The beta flag
@@ -96,6 +99,8 @@ async def cli_messages_create(
     """
     from services.codex_app_server.auxiliary import CodexTextClient
     if isinstance(client, CodexTextClient):
+        if user_content is not None:
+            raise TypeError("content blocks require an Anthropic client")
         return await client.complete(system=task_prompt, prompt=user_message, max_tokens=max_tokens)
     headers = cli_headers()
     # Strip the long-context beta (context-1m-*) for ALL Mem0 helper calls.
@@ -113,7 +118,12 @@ async def cli_messages_create(
         model=model,
         max_tokens=max_tokens,
         system=cli_system(task_prompt),
-        messages=[{"role": "user", "content": user_message}],
+        messages=[
+            {
+                "role": "user",
+                "content": user_content if user_content is not None else user_message,
+            }
+        ],
         metadata=get_metadata(),
         extra_headers=headers,
     )

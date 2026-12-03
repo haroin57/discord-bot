@@ -45,13 +45,41 @@ _ATTACHED_IMAGES_BLOCK_RE = re.compile(
 )
 
 
-def safe_image_path(path: str) -> str | None:
-    """Validate that ``path`` is under ATTACHMENT_DIR, not a symlink escape,
-    and small enough. Returns the canonical realpath or None."""
+def _ledger_path_allowed(
+    candidate: str, *, channel_id: int | None, restricted: bool
+) -> bool:
+    """Image-ledger paths (#107): admins may inline any ledgered image;
+    restricted callers only their own channel's non-admin-authored ones."""
+    from services import image_ledger
+
+    if not image_ledger.is_ledger_path(candidate):
+        return False
+    if not restricted:
+        return True
+    if channel_id is None:
+        return False
+    return image_ledger.restricted_path_allowed(candidate, channel_id)
+
+
+def safe_image_path(
+    path: str,
+    *,
+    channel_id: int | None = None,
+    restricted: bool = True,
+) -> str | None:
+    """Validate that ``path`` is under ATTACHMENT_DIR (or an allowed image
+    ledger path), not a symlink escape, and small enough. Returns the
+    canonical realpath or None."""
     try:
         real_root = os.path.realpath(ATTACHMENT_DIR)
         candidate = os.path.realpath(path)
-        if candidate != real_root and not candidate.startswith(real_root + os.sep):
+        if (
+            candidate != real_root
+            and not candidate.startswith(real_root + os.sep)
+            and not _ledger_path_allowed(
+                candidate, channel_id=channel_id, restricted=restricted
+            )
+        ):
             log.warning("image rejected: outside ATTACHMENT_DIR: %s", path)
             return None
         st = os.stat(candidate)
@@ -64,7 +92,12 @@ def safe_image_path(path: str) -> str | None:
         return None
 
 
-def extract_attached_image_blocks(prompt: str) -> tuple[str, list[dict]]:
+def extract_attached_image_blocks(
+    prompt: str,
+    *,
+    channel_id: int | None = None,
+    restricted: bool = True,
+) -> tuple[str, list[dict]]:
     """Strip the last ``<attached_images>`` block and return base64 ImageBlocks.
 
     Only the *last* occurrence is treated as bot-generated, so a user
@@ -91,7 +124,7 @@ def extract_attached_image_blocks(prompt: str) -> tuple[str, list[dict]]:
 
     blocks: list[dict] = []
     for path in paths[:IMAGE_MAX_COUNT]:
-        real = safe_image_path(path)
+        real = safe_image_path(path, channel_id=channel_id, restricted=restricted)
         if real is None:
             continue
         try:

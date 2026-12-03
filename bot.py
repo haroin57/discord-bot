@@ -96,6 +96,8 @@ from services.skills import SkillError, render_active_skill_prompt
 
 from services.oauth_manager import OAuthRefreshFailed
 from services import claude_tag
+from services import image_history
+from services import image_ledger
 from services import r2_archive
 from services.mem0 import (
     add_memories,
@@ -137,6 +139,7 @@ from utils.attachments import (
 from utils.browser_pool import close_browser_daemon
 from utils.discord_helpers import (
     ReplyChainSender,
+    _should_include_msg,
     build_mention_regex,
     fetch_channel_context,
     fetch_thread_context,
@@ -635,6 +638,23 @@ def _malloc_trim() -> None:
         pass
 
 
+async def _image_ledger_housekeeping(interval_s: float = 6 * 3600.0) -> None:
+    """Log the image store size and run retention GC (#107).
+
+    GC is a no-op while IMAGE_LEDGER_RETENTION_DAYS=0 (keep forever); the
+    disk guard in image_ledger protects free space instead of deleting.
+    """
+    while True:
+        try:
+            await asyncio.to_thread(image_ledger.gc)
+            await asyncio.to_thread(image_ledger.maybe_log_store_size, force=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("image ledger housekeeping failed", exc_info=True)
+        await asyncio.sleep(interval_s)
+
+
 async def _periodic_memory_trim(interval_s: float = 300.0) -> None:
     """Every ``interval_s`` reclaim post-spike memory: collect cyclic garbage,
     then hand free arenas back to the OS. Cheap after gc.freeze() — only the
@@ -713,6 +733,7 @@ async def on_ready():
         gc.freeze()
         _track_task(_periodic_memory_trim(), name="memory_trim")
         _track_task(r2_archive.archive_worker(), name="r2_archive")
+        _track_task(_image_ledger_housekeeping(), name="image_ledger_housekeeping")
         _track_task(_replay_turn_outbox(), name="turn_outbox_replay")
         _track_task(bot_record.alpha_recovery_worker(
             add_memories=add_memories, allowed_user_ids=ADMIN_USER_IDS,
@@ -1245,6 +1266,13 @@ async def on_message(message: discord.Message):
                 download_arbitrary_attachments=download_arbitrary_attachments,
                 classify_attachment_rejections=_classify_attachment_rejections,
                 create_task=_runtime_resources.create,
+                ingest_turn_images=image_history.ingest_turn_images,
+                # Ledger rows are not owner-filtered, so private
+                # conversations get neither <history_images> nor promotion.
+                history_view=(
+                    image_history.history_view if privacy is None else None
+                ),
+                should_include_history=_should_include_msg,
             ),
         )
         will_resume = context_result.will_resume
@@ -1277,6 +1305,7 @@ async def on_message(message: discord.Message):
                 history_embed_task=context_result.history_embed_task,
                 skill_overrides=_SKILL_OVERRIDES,
                 attachment_artifacts=context_result.attachment_artifacts,
+                history_images=context_result.history_images,
             ),
             config=bot_prompt.PromptConfig(
                 max_prompt_chars=MAX_PROMPT_CHARS,

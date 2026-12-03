@@ -54,6 +54,7 @@ from utils.attachments import (
     download_attachments,
     download_text_attachments,
 )
+from services import image_history
 from services import r2_archive
 from utils.discord_helpers import fetch_channel_context, fetch_thread_context
 
@@ -346,6 +347,18 @@ async def _build_task_prompt(
                 author_id=getattr(msg.author, "id", None),
                 source="discord-reaction-task",
                 per_path_metadata=attachment_metadata_by_path(all_atts, image_paths),
+            )
+            # Keep the task images in the channel's image ledger (#107); the
+            # turn-end cleanup only removes paths that were not ledgered.
+            created = getattr(msg, "created_at", None)
+            image_paths = await image_history.ingest_turn_images(
+                image_paths,
+                all_atts,
+                channel_id=msg.channel.id,
+                message_id=msg.id,
+                author_id=getattr(author, "id", None),
+                author_name=str(getattr(author, "display_name", "") or ""),
+                created_at=created.isoformat() if hasattr(created, "isoformat") else None,
             )
         text_atts = await download_text_attachments(http, all_atts)
         arbitrary_atts = await download_arbitrary_attachments(
