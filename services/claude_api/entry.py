@@ -45,11 +45,7 @@ from config import (
     RESTRICTED_SYSTEM_PROMPT,
     RETRY_AFTER_MAX_S,
     DELIB_EVIDENCE_ENABLED,
-    DELIB_JUDGE_LITE_ENABLED,
     DELIB_PLANNER_ENABLED,
-    DELIB_VERIFIER_ENABLED,
-    DELIB_VERIFIER_MODEL,
-    DELIB_VERIFY_MAX_REVISIONS,
     EVAL_MCP_ENABLED,
     MCP_SERVERS,
     SYSTEM_PROMPT,
@@ -478,8 +474,6 @@ async def call_with_tools(
     scratch_finalize_callback=None,
     thinking_stream_callback=None,  # async (partial_thinking:str)->None  (計画 preview)
     thinking_finalize_callback=None,  # async ()->None  (thinking block closed)
-    verify_stream_callback=None,  # async (partial_thinking:str)->None  (検証 preview)
-    verify_finalize_callback=None,  # async ()->None  (verifier thinking block closed)
     progress: "dict | None" = None,
     restricted: bool = False,
     raw_user_text: str = "",
@@ -1697,175 +1691,6 @@ async def call_with_tools(
                     response_text = "\n\n".join(
                         _kept_segments + [response_text],
                     )
-
-            # --- 熟考 P2/P5: deliberate tier の 検証・修正パイプライン --------
-            # AsyncExitStack 内（revise の _execute_tool が pool を掴むため）。
-            # クリーン終了（synthetic_session_id あり・非 sentinel 応答）のみ対象。
-            # ADR-0040: checkpoint（paused_reason あり＝意図的に未完）で終わった
-            # 応答は検証・修正の対象外 — 未完成な回答を「未完成だ」と指摘して
-            # revision を回すのは無意味な追いコストで、caveat が checkpoint 文言を
-            # 引用する珍妙な subtext（2026-07-08 の指摘）の原因だった。
-            if (
-                result is not None
-                and response_text is not None
-                and not restricted
-                and tier == "deliberate"
-                and result.synthetic_session_id is not None
-                and not is_non_persistable_reply(response_text)
-                and getattr(result, "paused_reason", None) is None
-            ):
-                _revise_kw = dict(
-                    history=history_for_loop,
-                    system_prompt=system_prompt,
-                    tools_for_api=advertised_tools,
-                    can_use_tool=can_use_tool,
-                    execute_tool=_execute_tool,
-                    status_callback=status_callback,
-                    tool_invocation_callback=tool_invocation_callback,
-                    thinking_stream_callback=thinking_stream_callback,
-                    thinking_finalize_callback=thinking_finalize_callback,
-                    max_turns=max_turns,
-                    api_client=api_client,
-                    model=effective_model,
-                    extra_betas=MODEL_BETAS,
-                    active_mcp_keys=result.active_mcp_keys,
-                    prior_turns=result.prior_len or 0,
-                    tool_search_enabled=(
-                        TOOL_SEARCH_ENABLED and is_tool_search_active()
-                    ),
-                    evidence=evidence,
-                    output_config_override=(
-                        {"effort": forced_effort_override}
-                        if forced_effort_override
-                        else None
-                    ),
-                )
-
-                async def _run_revision(revise_prompt: str):
-                    """verdict/lens ガイダンスを user ターンとして注入し 1 周。
-
-                    履歴は同一 history_for_loop 継続なので、修正往復は step 10 の
-                    スライス（prior_len 起点）でそのまま JSONL に永続化される。
-                    """
-                    async with StallWatchdog(
-                        channel_id,
-                        None,
-                        idle_timeout_s=600,
-                    ) as _vwd:
-                        return await run_agent_loop(
-                            revise_prompt,
-                            channel_id,
-                            stall_watchdog=_vwd,
-                            **_revise_kw,
-                        )
-
-                # P5: MAGI-lite は撤去済み（deep_research 依存のため）。
-
-                # P2: verifier → revise（最大 DELIB_VERIFY_MAX_REVISIONS 回）→
-                # まだ fail なら caveat を付けて正直に degrade。
-                if DELIB_VERIFIER_ENABLED:
-                    from services.claude_api.verifier import (
-                        build_caveat,
-                        build_revise_prompt,
-                        verify_draft,
-                    )
-
-                    _v_model = DELIB_VERIFIER_MODEL or effective_model
-                    _revisions = 0
-                    while True:
-                        await _safe_status(status_callback, "🔎 回答を検証中")
-                        verdict = await verify_draft(
-                            user_request=raw_user_text or prompt,
-                            draft=response_text,
-                            evidence_digest=(
-                                evidence.digest()
-                                if evidence is not None
-                                else "(no tool calls)"
-                            ),
-                            evidence_root=(
-                                evidence.request_dir() if evidence is not None else None
-                            ),
-                            api_client=api_client,
-                            channel_id=channel_id,
-                            model=_v_model,
-                            extra_betas=MODEL_BETAS,
-                            status_callback=status_callback,
-                            thinking_stream_callback=verify_stream_callback,
-                            thinking_finalize_callback=verify_finalize_callback,
-                        )
-                        if verdict.ok or verdict.degraded:
-                            break
-                        if _revisions >= DELIB_VERIFY_MAX_REVISIONS:
-                            log.warning(
-                                "[ch=%d] delib_verify still failing after %d "
-                                "revision(s) → caveat degrade",
-                                channel_id,
-                                _revisions,
-                            )
-                            response_text = (
-                                response_text + "\n\n" + build_caveat(verdict)
-                            )
-                            break
-                        _revisions += 1
-                        await _safe_status(status_callback, "✍️ 指摘を反映して修正中")
-                        try:
-                            r2 = await _run_revision(build_revise_prompt(verdict))
-                        except Exception as exc:
-                            log.warning(
-                                "[ch=%d] delib revise failed (keep draft): %s",
-                                channel_id,
-                                exc,
-                            )
-                            break
-                        if (
-                            r2.synthetic_session_id
-                            and r2.text.strip()
-                            and not is_non_persistable_reply(r2.text)
-                        ):
-                            result = r2
-                            response_text = r2.text
-                        else:
-                            break
-
-            # judge-lite（chat tier の軽量ゲート）: tool を使った長文回答のみ。
-            # streaming 済み本文は書き換えられないので caveat 追送だけ行う。
-            if (
-                result is not None
-                and response_text is not None
-                and DELIB_JUDGE_LITE_ENABLED
-                and not is_non_persistable_reply(response_text)
-                # ADR-0040: checkpoint された未完応答は judge の対象外（上の
-                # deliberate パイプラインと同じ理由）。
-                and getattr(result, "paused_reason", None) is None
-            ):
-                from services.claude_api.verifier import (
-                    build_caveat as _jl_caveat,
-                    judge_lite,
-                    should_run_judge,
-                )
-
-                if should_run_judge(
-                    response_text,
-                    evidence,
-                    tier=tier,
-                    restricted=restricted,
-                ):
-                    _jl = await judge_lite(
-                        user_request=raw_user_text or prompt,
-                        draft=response_text,
-                        evidence_digest=(
-                            evidence.digest() if evidence is not None else ""
-                        ),
-                        channel_id=channel_id,
-                    )
-                    if not _jl.ok and _jl.issues:
-                        _cv = _jl_caveat(_jl)
-                        if incremental_text_callback is not None:
-                            try:
-                                await incremental_text_callback(_cv)
-                            except Exception:  # noqa: BLE001
-                                pass
-                        response_text = response_text + "\n\n" + _cv
 
         # 9. Wrap into SessionInfo
         if response_text is None or result is None:

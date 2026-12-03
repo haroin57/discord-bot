@@ -258,85 +258,28 @@ def test_usage_preserves_cached_tokens_without_double_counting():
 def deliberate(monkeypatch):
     import config
     monkeypatch.setattr(config, 'DELIB_PLANNER_ENABLED', False)
-    monkeypatch.setattr(config, 'MAGI_LITE_ENABLED', False)
-    monkeypatch.setattr(config, 'DELIB_VERIFIER_ENABLED', True)
-    monkeypatch.setattr(config, 'DELIB_VERIFY_MAX_REVISIONS', 1)
-    evidence = SimpleNamespace(records=[], digest=lambda **_: '(no tool calls)')
-    execute = AsyncMock(side_effect=[result('draft'), result('revised'), result('third')])
+    execute = AsyncMock(return_value=result('draft'))
     return {'prompt': 'task', 'user_request': 'task', 'model': 'gpt-6-astra',
-            'channel_id': 10, 'execute': execute, 'route_judgment': False, 'evidence': evidence}
+            'channel_id': 10, 'execute': execute, 'route_judgment': False}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('verdicts', 'expected', 'calls'), [
-    (['{"pass":true,"issues":[]}'], 'draft', 1),
-    (['{"pass":false,"issues":[{"claim":"42","problem":"wrong"}]}', '{"pass":true,"issues":[]}'], 'revised', 2),
-    (['not json'], '自動検証の結果を確認できていません', 1),
-    ([TimeoutError('timeout')], '自動検証を完了できていません', 1),
-    (['{"pass":false,"issues":[{"claim":"42","problem":"wrong"}]}'] * 2, '未解決指摘', 2),
-])
-async def test_deliberate_review_and_bounded_revision(monkeypatch, deliberate, verdicts, expected, calls):
-    helper = AsyncMock(side_effect=[value if isinstance(value, Exception) else result(value) for value in verdicts])
+async def test_deliberate_sends_draft_as_is_without_review(monkeypatch, deliberate):
+    # #111: the independent verifier/revise loop is gone; no auxiliary review
+    # turn runs and the draft is returned untouched.
+    helper = AsyncMock(side_effect=AssertionError('no verifier turn expected'))
     monkeypatch.setattr(auxiliary, 'run_task', helper)
     output = await deliberation.run(**deliberate)
-    assert expected in output.final_text
-    assert deliberate['execute'].await_count == calls
-    assert helper.await_args.kwargs['tools'][0]['name'] == 'Read'
-
-
-@pytest.mark.asyncio
-async def test_verifier_reads_only_current_evidence_and_bounded_regular_files(monkeypatch, deliberate, tmp_path):
-    allowed = tmp_path / 'evidence.txt'
-    allowed.write_text('e' * 210000)
-    forbidden = tmp_path / 'secret.txt'
-    forbidden.write_text('private')
-    deliberate['evidence'].records = [SimpleNamespace(raw_path=str(allowed))]
-    async def verify(**kwargs):
-        read = kwargs['execute_tool']
-        assert len(await read('Read', {'file_path': str(allowed)})) == 200000
-        with pytest.raises(ValueError):
-            await read('Read', {'file_path': str(forbidden)})
-        with pytest.raises(ValueError):
-            await read('Bash', {'file_path': str(allowed)})
-        allowed.unlink()
-        allowed.symlink_to(forbidden)
-        with pytest.raises(ValueError):
-            await read('Read', {'file_path': str(allowed)})
-        return result('{"pass":true,"issues":[]}')
-    monkeypatch.setattr(auxiliary, 'run_task', verify)
-    assert (await deliberation.run(**deliberate)).final_text == 'draft'
+    assert output.final_text == 'draft'
+    deliberate['execute'].assert_awaited_once_with('task')
+    helper.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_deliberate_cancellation_propagates(monkeypatch, deliberate):
-    monkeypatch.setattr(auxiliary, 'run_task', AsyncMock(side_effect=asyncio.CancelledError))
+    deliberate['execute'] = AsyncMock(side_effect=asyncio.CancelledError)
     with pytest.raises(asyncio.CancelledError):
         await deliberation.run(**deliberate)
-
-
-@pytest.mark.asyncio
-async def test_failed_revision_preserves_draft_with_unresolved_caveat(monkeypatch, deliberate):
-    monkeypatch.setattr(auxiliary, 'run_task', AsyncMock(return_value=result(
-        '{"pass":false,"issues":[{"claim":"42","problem":"incorrect"}]}')))
-    deliberate['execute'] = AsyncMock(side_effect=[result('original draft'), RuntimeError('revision unavailable')])
-    output = await deliberation.run(**deliberate)
-    assert output.final_text.startswith('original draft') and '未解決指摘' in output.final_text
-
-
-@pytest.mark.asyncio
-async def test_long_tool_backed_chat_judge_appends_caveat_without_revision(monkeypatch):
-    from services.claude_api.verifier import Verdict, VerifierIssue
-    monkeypatch.setattr('config.DELIB_JUDGE_LITE_ENABLED', True)
-    monkeypatch.setattr('services.claude_api.verifier.DELIB_JUDGE_MIN_CHARS', 1)
-    judge = AsyncMock(return_value=Verdict(ok=False, issues=[VerifierIssue('42', 'incorrect')]))
-    monkeypatch.setattr('services.claude_api.verifier.judge_lite', judge)
-    evidence = SimpleNamespace(records=[object()], digest=lambda: 'real evidence')
-    emitted = []
-    output = await deliberation.review_chat(result=result('draft'), user_request='question', channel_id=10,
-        evidence=evidence, tier='chat', incremental_text_callback=emitted.append)
-    assert output.final_text.startswith('draft') and '未解決指摘' in output.final_text
-    assert emitted and emitted[0] in output.final_text
-    judge.assert_awaited_once()
 
 
 @pytest.mark.asyncio

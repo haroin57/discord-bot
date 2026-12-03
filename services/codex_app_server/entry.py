@@ -109,8 +109,6 @@ async def call_with_tools(
     scratch_finalize_callback=None,
     thinking_stream_callback=None,
     thinking_finalize_callback=None,
-    verify_stream_callback=None,
-    verify_finalize_callback=None,
     progress: dict | None = None,
     restricted: bool = False,
     raw_user_text: str = "",
@@ -178,8 +176,8 @@ async def call_with_tools(
     evidence = new_index(channel_id) if auxiliary.enabled() else None
     deliberate = evidence is not None and tier == 'deliberate'
     execution_turn = 0
-    # Deliberate execution and verifier-requested revisions belong to the
-    # same Discord request. Share the hook cap across all of them.
+    # Every execution turn belongs to the same Discord request. Share the
+    # hook cap across all of them.
     request_hooks = TurnHooks()
     async def record_tool_result(name, arguments, content, is_error):
         if evidence is not None:
@@ -209,18 +207,11 @@ async def call_with_tools(
         from services.codex_app_server.deliberation import run
         result = await run(prompt=prompt, user_request=raw_user_text or str(prompt),
                            model=model, channel_id=channel_id, execute=execute,
-                           route_judgment=route_judgment, evidence=evidence,
+                           route_judgment=route_judgment,
                            status_callback=status_callback, scratch_stream_callback=scratch_stream_callback,
-                           scratch_finalize_callback=scratch_finalize_callback,
-                           verify_stream_callback=verify_stream_callback,
-                           verify_finalize_callback=verify_finalize_callback)
+                           scratch_finalize_callback=scratch_finalize_callback)
     else:
         result = await execute(prompt)
-        if evidence is not None:
-            from services.codex_app_server.deliberation import review_chat
-            result = await review_chat(result=result, user_request=raw_user_text or str(prompt),
-                                       channel_id=channel_id, evidence=evidence, tier=tier,
-                                       incremental_text_callback=incremental_text_callback)
 
     # Keep the bot's provider-neutral display/audit transcript. The structured
     # Codex thread remains authoritative for resume and is never replayed as

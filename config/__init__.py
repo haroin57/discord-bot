@@ -926,7 +926,7 @@ DELIB_DISTILL_INPUT_CAP = int(os.environ.get("DELIB_DISTILL_INPUT_CAP", "24000")
 DELIB_DISTILL_TIMEOUT_S = int(os.environ.get("DELIB_DISTILL_TIMEOUT_S", "20"))
 DELIB_DISTILL_MAX_PARALLEL = int(os.environ.get("DELIB_DISTILL_MAX_PARALLEL", "3"))
 
-# P2: tier router + verifier + judge-lite
+# P2: tier router（verifier / judge-lite は #111 で撤去）
 DELIB_ROUTER_ENABLED = os.environ.get("DELIB_ROUTER_ENABLED", "false").lower() == "true"
 DELIB_ROUTER_MODE = os.environ.get("DELIB_ROUTER_MODE", "heuristic").strip().lower()
 DELIB_ROUTER_MIN_CHARS = int(os.environ.get("DELIB_ROUTER_MIN_CHARS", "120"))
@@ -943,20 +943,6 @@ DELIB_ROUTER_SCORE_THRESHOLD = float(
     os.environ.get("DELIB_ROUTER_SCORE_THRESHOLD", "1.0")
 )
 
-DELIB_VERIFIER_ENABLED = (
-    os.environ.get("DELIB_VERIFIER_ENABLED", "false").lower() == "true"
-)
-# "" = メイン応答の実効モデルを継承
-DELIB_VERIFIER_MODEL = os.environ.get("DELIB_VERIFIER_MODEL", "")
-DELIB_VERIFIER_MAX_TURNS = int(os.environ.get("DELIB_VERIFIER_MAX_TURNS", "6"))
-DELIB_VERIFY_MAX_REVISIONS = int(os.environ.get("DELIB_VERIFY_MAX_REVISIONS", "1"))
-
-DELIB_JUDGE_LITE_ENABLED = (
-    os.environ.get("DELIB_JUDGE_LITE_ENABLED", "false").lower() == "true"
-)
-DELIB_JUDGE_MODEL = os.environ.get("DELIB_JUDGE_MODEL", "claude-haiku-4-5-20251001")
-DELIB_JUDGE_MIN_CHARS = int(os.environ.get("DELIB_JUDGE_MIN_CHARS", "400"))
-
 # P3: planner（deliberate tier 冒頭の計画パス）+ scratchpad（作業メモリ tool）
 DELIB_PLANNER_ENABLED = (
     os.environ.get("DELIB_PLANNER_ENABLED", "false").lower() == "true"
@@ -972,7 +958,7 @@ SCRATCHPAD_STREAM_ENABLED = (
     os.environ.get("SCRATCHPAD_STREAM_ENABLED", "true").lower() == "true"
 )
 
-# モデルの thinking（計画）と verifier（検証）の途中経過を Discord へライブ
+# モデルの thinking（計画）の途中経過を Discord へライブ
 # プレビュー表示するか。ストリーム中は展開、完了で 1 行サブテキストに畳む。
 # 全 tier 対象（deliberate は本文非streamだが thinking 経路は独立）。表示専用トグル。
 PLAN_STREAM_ENABLED = os.environ.get("PLAN_STREAM_ENABLED", "true").lower() == "true"

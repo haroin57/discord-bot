@@ -41,8 +41,6 @@ def _all_callbacks() -> TurnCallbacks:
         scratch_finalize_callback=_finalize_callback,
         thinking_stream_callback=_text_callback,
         thinking_finalize_callback=_finalize_callback,
-        verify_stream_callback=_text_callback,
-        verify_finalize_callback=_finalize_callback,
         progress={"tokens": 0},
     )
 
@@ -61,7 +59,7 @@ def test_turn_callbacks_mask_fields_not_advertised_by_provider() -> None:
     assert masked["status_callback"] is _text_callback
     assert masked["thinking_stream_callback"] is _text_callback
     assert masked["scratch_stream_callback"] is None
-    assert masked["verify_stream_callback"] is None
+    assert masked["thinking_finalize_callback"] is None
     assert masked["progress"] is None
 
 
@@ -96,11 +94,8 @@ async def test_codex_dispatch_forwards_exactly_advertised_callbacks(
     assert captured["thinking_stream_callback"] is _text_callback
     assert captured["scratch_stream_callback"] is _scratch_callback
     assert captured["scratch_finalize_callback"] is _finalize_callback
-    assert captured["verify_stream_callback"] is _text_callback
-    assert captured["verify_finalize_callback"] is _finalize_callback
     assert ProviderCapability.STATUS in advertised
     assert ProviderCapability.SCRATCH_STREAM in advertised
-    assert ProviderCapability.VERIFY_STREAM in advertised
 
 
 @pytest.mark.asyncio
@@ -127,7 +122,7 @@ async def test_claude_dispatch_forwards_all_advertised_callbacks(
 
     assert result.provider == "claude"
     assert kwargs["scratch_stream_callback"] is _scratch_callback
-    assert kwargs["verify_stream_callback"] is _text_callback
+    assert kwargs["thinking_stream_callback"] is _text_callback
     assert kwargs["progress"] == {"tokens": 0}
     assert provider_router.provider_capabilities("claude") == frozenset(
         ProviderCapability,

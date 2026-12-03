@@ -23,8 +23,6 @@ class ProviderCapability(StrEnum):
     SCRATCH_FINALIZE = "scratch_finalize"
     THINKING_STREAM = "thinking_stream"
     THINKING_FINALIZE = "thinking_finalize"
-    VERIFY_STREAM = "verify_stream"
-    VERIFY_FINALIZE = "verify_finalize"
     PROGRESS = "progress"
 
 
@@ -45,8 +43,6 @@ class TurnCallbacks:
     scratch_finalize_callback: FinalizeCallback | None = None
     thinking_stream_callback: TextCallback | None = None
     thinking_finalize_callback: FinalizeCallback | None = None
-    verify_stream_callback: TextCallback | None = None
-    verify_finalize_callback: FinalizeCallback | None = None
     progress: dict[str, Any] | None = None
 
     def for_capabilities(
@@ -71,8 +67,6 @@ _CALLBACK_CAPABILITIES: Mapping[str, ProviderCapability] = {
     "scratch_finalize_callback": ProviderCapability.SCRATCH_FINALIZE,
     "thinking_stream_callback": ProviderCapability.THINKING_STREAM,
     "thinking_finalize_callback": ProviderCapability.THINKING_FINALIZE,
-    "verify_stream_callback": ProviderCapability.VERIFY_STREAM,
-    "verify_finalize_callback": ProviderCapability.VERIFY_FINALIZE,
     "progress": ProviderCapability.PROGRESS,
 }
 

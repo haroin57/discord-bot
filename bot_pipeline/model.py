@@ -206,13 +206,9 @@ async def invoke_model(
         def plan_stream(text: str):
             return renderer.plan_stream_preview(text, "計画")
 
-        def verify_stream(text: str):
-            return renderer.plan_stream_preview(text, "検証")
-
         plan_finalize = renderer.plan_finalize
     else:
         plan_stream = None
-        verify_stream = None
         plan_finalize = None
 
     sender_speaker_label = deps.speaker_label(data.message.author.id)
@@ -276,8 +272,6 @@ async def invoke_model(
             scratch_finalize_callback=None if privacy_guarded else scratch_finalize,
             thinking_stream_callback=None if privacy_guarded else plan_stream,
             thinking_finalize_callback=None if privacy_guarded else plan_finalize,
-            verify_stream_callback=None if privacy_guarded else verify_stream,
-            verify_finalize_callback=None if privacy_guarded else plan_finalize,
             progress=data.status.prog,
             tier=tier,
             route_judgment=route_judgment,

@@ -29,8 +29,6 @@ CODEX_CAPABILITIES = frozenset(
         ProviderCapability.PROGRESS,
         ProviderCapability.SCRATCH_STREAM,
         ProviderCapability.SCRATCH_FINALIZE,
-        ProviderCapability.VERIFY_STREAM,
-        ProviderCapability.VERIFY_FINALIZE,
     }
 )
 
