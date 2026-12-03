@@ -337,16 +337,28 @@ def attachment_metadata_by_path(attachments: list, paths: list[str]) -> dict[str
     return attachment_store.attachment_metadata_by_path(attachments, paths)
 
 
+def _temp_paths_only(paths: list[str]) -> list[str]:
+    """Drop image-ledger paths: those outlive the turn (#107, ADR-0058).
+
+    Ledger files are only ever removed through ``services.image_ledger``
+    (admin delete / retention GC) so a row never points at a missing file.
+    """
+    from services.image_ledger import is_ledger_path
+
+    return [path for path in paths if not is_ledger_path(path)]
+
+
 def _cleanup_attachments_sync(paths: list[str]) -> None:
     """Synchronous helper for cleanup_attachments; runs in a worker thread."""
-    attachment_store.cleanup(paths)
+    attachment_store.cleanup(_temp_paths_only(paths))
 
 
 def cleanup_attachments(paths: list[str]) -> None:
     """Remove temp attachment files. Synchronous wrapper kept for back-compat.
 
-    Hot-path callers should prefer `cleanup_attachments_async` so the disk
-    unlinks run on a worker thread instead of blocking the event loop.
+    Image-ledger paths in ``paths`` are kept. Hot-path callers should prefer
+    `cleanup_attachments_async` so the disk unlinks run on a worker thread
+    instead of blocking the event loop.
     """
     _cleanup_attachments_sync(paths)
 
@@ -355,9 +367,9 @@ async def cleanup_attachments_async(paths: list[str]) -> None:
     """Async cleanup — offloads N os.remove() calls to a worker thread.
 
     Use from any `async def` finally-block (bot.py, web_api.py) so the
-    event loop doesn't pause on temp-file unlinks.
+    event loop doesn't pause on temp-file unlinks. Ledger paths are kept.
     """
-    await attachment_store.cleanup_async(paths)
+    await attachment_store.cleanup_async(_temp_paths_only(paths))
 
 
 async def _download_text_one(
@@ -500,4 +512,9 @@ def cleanup_stale_attachments() -> None:
         _cfg.TABLE_RENDERS_DIR,
         _cfg.MATH_RENDERS_DIR,
     ]
+    # The image ledger keeps files forever by default (ADR-0058); never let
+    # the 1h temp sweep reach it even if a dir is misconfigured onto it.
+    from services.image_ledger import is_ledger_path
+
+    dirs_to_clean = [d for d in dirs_to_clean if not is_ledger_path(d)]
     attachment_store.cleanup_stale(dirs_to_clean, max_age_seconds=3600)

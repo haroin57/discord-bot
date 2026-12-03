@@ -1965,6 +1965,51 @@ def _bool_env(name: str, default: bool) -> bool:
     return v.lower() in ("1", "true", "yes", "on")
 
 
+# Channel image history ledger (ADR-0058, #107).  Images are stored under
+# STATE_DIR/image_store/<channel_id>/<sha256>.<ext> with a SQLite index so the
+# bot can reopen "さっきの写真" after the turn / session ends.
+IMAGE_LEDGER_ENABLED = _bool_env("IMAGE_LEDGER_ENABLED", True)
+# admin = only images posted by ADMIN_USER_IDS are stored; all = every visible
+# author (other people's photos end up on disk — opt-in per deployment).
+IMAGE_LEDGER_INGEST_SCOPE = (
+    os.environ.get("IMAGE_LEDGER_INGEST_SCOPE", "admin").strip().lower()
+)
+if IMAGE_LEDGER_INGEST_SCOPE not in {"admin", "all"}:
+    raise RuntimeError("IMAGE_LEDGER_INGEST_SCOPE must be 'admin' or 'all'")
+# 0 = keep forever (owner decision 2026-12-03). The GC path exists but is idle.
+IMAGE_LEDGER_RETENTION_DAYS = max(
+    0, int(os.environ.get("IMAGE_LEDGER_RETENTION_DAYS", "0"))
+)
+# Disk-safety guard used instead of deletion: below this much free space on
+# the store's filesystem new images are not stored (replies continue).
+IMAGE_LEDGER_MIN_FREE_BYTES = max(
+    0, int(os.environ.get("IMAGE_LEDGER_MIN_FREE_BYTES", str(5 * 1024**3)))
+)
+# Mention-less history images fetched lazily per history build (newest first).
+IMAGE_LEDGER_LAZY_FETCH_LIMIT = max(
+    0, int(os.environ.get("IMAGE_LEDGER_LAZY_FETCH_LIMIT", "8"))
+)
+IMAGE_LEDGER_LAZY_FETCH_TIMEOUT_S = float(
+    os.environ.get("IMAGE_LEDGER_LAZY_FETCH_TIMEOUT_S", "15")
+)
+# Entries listed in the <history_images> prompt block.
+IMAGE_LEDGER_HISTORY_LIMIT = max(
+    0, int(os.environ.get("IMAGE_LEDGER_HISTORY_LIMIT", "8"))
+)
+# Ledger images promoted into <attached_images> on "これ/さっきの写真".
+IMAGE_LEDGER_PROMOTE_LIMIT = max(
+    0, min(2, int(os.environ.get("IMAGE_LEDGER_PROMOTE_LIMIT", "2")))
+)
+IMAGE_LEDGER_SIZE_LOG_INTERVAL_S = float(
+    os.environ.get("IMAGE_LEDGER_SIZE_LOG_INTERVAL_S", "3600")
+)
+IMAGE_CAPTION_ENABLED = _bool_env("IMAGE_CAPTION_ENABLED", True)
+IMAGE_CAPTION_MODEL = os.environ.get(
+    "IMAGE_CAPTION_MODEL", "claude-haiku-4-5-20251001"
+).strip()
+IMAGE_CAPTION_TIMEOUT_S = float(os.environ.get("IMAGE_CAPTION_TIMEOUT_S", "30"))
+
+
 # Cloudflare R2 searchable archive.  Conversation writes are always committed
 # locally first; R2 delivery uses a durable .state/r2_archive spool and is
 # therefore non-fatal.  The existing scripts/snapshot_state.sh archive remains
