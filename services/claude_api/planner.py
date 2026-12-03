@@ -1,8 +1,7 @@
 """Planner — deliberate tier 冒頭の計画パス（熟考 P3）。
 
 tools 無しの単発呼び出しで明示的な作業計画（サブゴール + 完了条件 + リスク）を
-生成し、user ターン先頭に指針ブロックとして注入する。計画は「契約」であり、
-verifier は後で成功基準に対して検証できる。planner 自身が「この依頼は自明」と
+生成し、user ターン先頭に指針ブロックとして注入する。planner 自身が「この依頼は自明」と
 判定したら tier を chat に自己降格させる（過剰装備の抑止）。
 
 失敗（timeout / parse 不能 / API 障害）は None — 計画無しで deliberate 続行

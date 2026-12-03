@@ -1,7 +1,7 @@
 """Tier router — リクエストを chat / deliberate に振り分ける（熟考 P2）。
 
-deliberate tier では streaming を止めて planner → executor → (MAGI-lite) →
-verifier → revise のパイプラインが走る。判定は bot.py（admin 確定後）で行い、
+deliberate tier では streaming を止めて planner → executor のパイプラインが
+走る（MAGI-lite・verifier は撤去済み、#111）。判定は bot.py（admin 確定後）で行い、
 `call_with_tools(tier=...)` で伝搬する。restricted には適用しない
 （entry.py 側でも tier=None 強制の二重ゲート）。
 

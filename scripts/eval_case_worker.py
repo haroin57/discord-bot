@@ -32,7 +32,7 @@ async def run_case(case: dict) -> dict:
     user_id = int(case.get("user_id") or EVAL_USER_ID)
 
     # bot.py と同じ tier 判定（DELIB_ROUTER_ENABLED のときのみ）。eval でも
-    # deliberate パイプライン（planner→verifier→revise）を通せるようにする。
+    # deliberate パイプライン（planner）を通せるようにする。
     tier = None
     route_judgment = False
     from config import DELIB_ROUTER_ENABLED

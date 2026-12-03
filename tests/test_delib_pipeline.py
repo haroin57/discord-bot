@@ -1,4 +1,4 @@
-"""熟考パイプライン P2-P5 の単体テスト（router / verifier / planner /
+"""熟考パイプライン P2-P5 の単体テスト（router / planner /
 scratchpad / second_opinion / magi_lite）。LLM 呼び出しは全て mock。"""
 
 from types import SimpleNamespace
@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock
 import pytest
 
 from services.claude_api import router as rt
-from services.claude_api import verifier as vf
 from services.claude_api import planner as pl
 from services.claude_api import second_opinion as so
 
@@ -85,94 +84,6 @@ class TestRouterAutoDisabled:
             assert config.DELIB_ROUTER_AUTO_ENABLED is False
         finally:
             importlib.reload(config)
-
-
-# ---------------------------------------------------------------------------
-# P2: verifier — verdict parse / fail-open / prompts / judge gate
-# ---------------------------------------------------------------------------
-
-class TestVerdictParse:
-    def test_good_json(self):
-        v = vf._parse_verdict(
-            '{"pass": false, "issues": [{"claim": "X", "problem": "Y", '
-            '"severity": "high"}]}')
-        assert v.ok is False and len(v.issues) == 1
-        assert v.issues[0].severity == "high"
-
-    def test_fenced_json_with_preamble(self):
-        v = vf._parse_verdict(
-            "検証しました。\n```json\n{\"pass\": true, \"issues\": []}\n```")
-        assert v.ok is True and not v.degraded
-
-    def test_broken_json_fails_open(self):
-        v = vf._parse_verdict("just prose, no json")
-        assert v.ok is True and v.degraded is True
-
-    def test_pass_true_with_issues_is_fail(self):
-        v = vf._parse_verdict(
-            '{"pass": true, "issues": [{"claim": "c", "problem": "p"}]}')
-        assert v.ok is False  # issues があれば pass 扱いしない
-
-
-class TestVerifyDraft:
-    @pytest.mark.asyncio
-    async def test_verify_uses_mini_loop_and_parses(self, monkeypatch):
-        from services.claude_api.tool_loop import AgentLoopResult
-        fake = AsyncMock(return_value=AgentLoopResult(
-            text='{"pass": false, "issues": [{"claim": "数値相違", '
-                 '"problem": "ledger と不一致", "severity": "high"}]}',
-            synthetic_session_id="x", active_mcp_keys=[],
-        ))
-        monkeypatch.setattr("services.claude_api.tool_loop.run_agent_loop", fake)
-        v = await vf.verify_draft(
-            user_request="req", draft="draft", evidence_digest="[E1] ...",
-            evidence_root="/tmp", api_client=object(), channel_id=1,
-            model="claude-fable-5", extra_betas=["context-1m-2025-08-07", "x"],
-        )
-        assert v.ok is False and v.issues[0].claim == "数値相違"
-        # context-1m は落として呼ぶ
-        _, kwargs = fake.call_args
-        assert all(not b.startswith("context-1m") for b in kwargs["extra_betas"])
-        # tools は Read のみ
-        assert [t["name"] for t in kwargs["tools_for_api"]] == ["Read"]
-
-    @pytest.mark.asyncio
-    async def test_verify_exception_fails_open(self, monkeypatch):
-        monkeypatch.setattr(
-            "services.claude_api.tool_loop.run_agent_loop",
-            AsyncMock(side_effect=RuntimeError("down")),
-        )
-        v = await vf.verify_draft(
-            user_request="r", draft="d", evidence_digest="", evidence_root=None,
-            api_client=object(), channel_id=1, model="m", extra_betas=[],
-        )
-        assert v.ok is True and v.degraded is True
-
-
-class TestJudgeGate:
-    def _ev(self, n):
-        return SimpleNamespace(records=[object()] * n)
-
-    def test_should_run_judge_conditions(self):
-        assert vf.should_run_judge("x" * 500, self._ev(2), tier="chat",
-                                   restricted=False)
-        assert not vf.should_run_judge("x" * 500, self._ev(2), tier="deliberate",
-                                       restricted=False)
-        assert not vf.should_run_judge("x" * 500, None, tier="chat",
-                                       restricted=False)
-        assert not vf.should_run_judge("x" * 500, self._ev(0), tier="chat",
-                                       restricted=False)
-        assert not vf.should_run_judge("short", self._ev(2), tier="chat",
-                                       restricted=False)
-        assert not vf.should_run_judge("x" * 500, self._ev(2), tier="chat",
-                                       restricted=True)
-
-    def test_caveat_and_revise_prompt(self):
-        v = vf.Verdict(ok=False, issues=[
-            vf.VerifierIssue("claimA", "problemB", "high")])
-        assert "1 件" in vf.build_caveat(v)
-        rp = vf.build_revise_prompt(v)
-        assert "claimA" in rp and "problemB" in rp
 
 
 # ---------------------------------------------------------------------------

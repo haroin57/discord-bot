@@ -3,9 +3,7 @@
 全 tool 呼び出しを {seq, tool, input要約, 蒸留ノート or 原文head, 原文パス, is_error}
 として台帳化する。用途:
   - result distillation（services/claude_api/distill.py）の置き場
-  - verifier / judge-lite（P2）の検証対象
-  - MAGI-lite digest（P5）の証拠ベース
-原文は .state/tool_results/{channel_id}/ に保存し、モデル/verifier は Read で
+原文は .state/tool_results/{channel_id}/ に保存し、モデルは Read で
 いつでも遡れる（蒸留ノートは要約であって根拠の代替ではない）。
 
 障害設計: 台帳は観測層であり、いかなる失敗も tool loop へ raise しない。
@@ -134,7 +132,7 @@ class EvidenceIndex:
         rec.distilled = distilled
 
     def digest(self, max_chars: int = 6000) -> str:
-        """verifier / judge / MAGI 共用の証拠ダイジェスト。
+        """証拠ダイジェスト（旧 verifier / judge-lite 用。両者は #111 で撤去済み）。
 
         ヘッダ行は全 record 残し、note は古い record から切り詰める
         （直近の根拠ほど濃く残す）。
