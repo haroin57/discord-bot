@@ -1,8 +1,7 @@
-"""Tests for bot_ui.LiveRenderer's plan/verify live-preview (plan_stream_preview
-/ plan_finalize). tool_loop.py forwards the model's thinking (kind="計画") and
-the verifier's narration (kind="検証") here so deliberate planning/verification
-isn't a silent black box — see run_agent_loop's thinking_delta handling and
-entry.py's verify_draft wiring."""
+"""Tests for bot_ui.LiveRenderer's plan live-preview (plan_stream_preview
+/ plan_finalize). tool_loop.py forwards the model's thinking (kind="計画") here
+so deliberate planning isn't a silent black box — see run_agent_loop's
+thinking_delta handling."""
 
 import time
 from unittest.mock import AsyncMock, MagicMock
@@ -37,14 +36,6 @@ class TestPlanStreamPreview:
         assert "計画中" in payload
         assert "いま何を計画中か" in payload
         status.reposition.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_verify_kind_uses_search_emoji(self):
-        renderer, message, status = _make_renderer()
-        await renderer.plan_stream_preview("ドラフトを検証中", "検証")
-        payload = message.channel.send.await_args.args[0]
-        assert "🔎" in payload
-        assert "検証中" in payload
 
     @pytest.mark.asyncio
     async def test_throttled_within_interval(self):
@@ -101,18 +92,3 @@ class TestPlanFinalize:
             await renderer.plan_finalize()
         payload = sent_msg.edit.await_args.kwargs["content"]
         assert payload == "-# 🧠 計画 ×3"
-
-    @pytest.mark.asyncio
-    async def test_plan_and_verify_render_two_lines(self):
-        renderer, message, status = _make_renderer()
-        # 計画 block
-        await renderer.plan_stream_preview("計画中", "計画")
-        sent_msg = renderer._plan_state["msg"]
-        sent_msg.edit = AsyncMock()
-        await renderer.plan_finalize()
-        # 検証 block reuses the same preview message
-        renderer._plan_state["last_edit"] = 0.0
-        await renderer.plan_stream_preview("検証中", "検証")
-        await renderer.plan_finalize()
-        payload = sent_msg.edit.await_args.kwargs["content"]
-        assert payload == "-# 🧠 計画\n-# 🔎 検証"

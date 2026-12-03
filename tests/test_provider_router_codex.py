@@ -157,8 +157,6 @@ async def test_call_with_provider_preserves_legacy_positional_callback_order(
         "scratch_finalize_callback",
         "thinking_stream_callback",
         "thinking_finalize_callback",
-        "verify_stream_callback",
-        "verify_finalize_callback",
     ]
     callbacks = [object() for _name in callback_names]
     progress = {"tokens": 0}
