@@ -30,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     # 失敗時のみ発火。success / cancelled / skipped は無視する。
     if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    outputs:
+      webhook_failures: ${{ steps.discord.outputs.failed }}
     steps:
       - name: Recheck latest workflow attempt after grace period
         id: latest-run
@@ -69,6 +71,7 @@ jobs:
           printf 'should_notify=%s\n' "${SHOULD_NOTIFY}" >>"${GITHUB_OUTPUT}"
 
       - name: Notify branch-specific Discord channels on CI failure
+        id: discord
         if: steps.latest-run.outputs.should_notify == 'true'
         env:
           WEBHOOK_MASTER: ${{ secrets.DISCORD_WEBHOOK_MASTER }}
@@ -82,8 +85,10 @@ jobs:
           # 方針。injection 回避)。
           BRANCH="$(jq -r '.workflow_run.head_branch // ""' "${GITHUB_EVENT_PATH}")"
           case "${BRANCH}" in
-            master) WEBHOOKS=("${WEBHOOK_MASTER}" "${WEBHOOK_MASTER_2}") ;;
-            *)      WEBHOOKS=("${WEBHOOK_DEV}" "${WEBHOOK_DEV_2}") ;;
+            master) WEBHOOKS=("${WEBHOOK_MASTER}" "${WEBHOOK_MASTER_2}")
+                    NAMES=(DISCORD_WEBHOOK_MASTER DISCORD_WEBHOOK_MASTER_2) ;;
+            *)      WEBHOOKS=("${WEBHOOK_DEV}" "${WEBHOOK_DEV_2}")
+                    NAMES=(DISCORD_WEBHOOK_DEV DISCORD_WEBHOOK_DEV_2) ;;
           esac
           # 赤い embed を event JSON から直接組む。commit message は先頭行・80字。
           PAYLOAD="$(jq -c '
@@ -114,12 +119,85 @@ jobs:
                   ]
                 }]
               }' "${GITHUB_EVENT_PATH}")"
-          rc=0
-          for WEBHOOK in "${WEBHOOKS[@]}"; do
-            [ -z "${WEBHOOK}" ] && continue   # 未設定 secret はスキップ
-            code="$(curl -s -o /dev/null -w '%{http_code}' \
-              -H 'Content-Type: application/json' -d "${PAYLOAD}" "${WEBHOOK}")"
-            echo "Discord webhook responded ${code}"
-            [ "${code}" = "204" ] || rc=1
+          # 届かなかった secret 名と HTTP code を output に残し、下の fallback-issue
+          # job が GitHub issue へ退避する。secret が1つも無いのも「届いていない」扱い。
+          FAILED=()
+          SENT=0
+          RESPONSE="$(mktemp)"
+          for i in "${!WEBHOOKS[@]}"; do
+            [ -z "${WEBHOOKS[$i]}" ] && continue   # 未設定 secret はスキップ
+            SENT=$((SENT + 1))
+            code="$(curl -s -o "${RESPONSE}" -w '%{http_code}' --max-time 30 \
+              -H 'Content-Type: application/json' -d "${PAYLOAD}" "${WEBHOOKS[$i]}" || true)"
+            echo "${NAMES[$i]}: Discord webhook responded ${code}"
+            if [[ ! "${code}" =~ ^2[0-9][0-9]$ ]]; then
+              # 404 なら Discord は {"message": "Unknown Webhook"} を返す (webhook 削除済み)
+              echo "  ${NAMES[$i]}: $(jq -r '.message? // empty' "${RESPONSE}" 2>/dev/null | head -c 200)"
+              echo "::error title=Discord webhook delivery failed::${NAMES[$i]} responded HTTP ${code}"
+              FAILED+=("${NAMES[$i]}=${code}")
+            fi
           done
-          exit "${rc}"
+          if [ "${SENT}" -eq 0 ]; then
+            echo "::error title=Discord webhook delivery failed::no webhook secret is set for this branch"
+            FAILED+=("${NAMES[0]}=unset" "${NAMES[1]}=unset")
+          fi
+          printf 'failed=%s\n' "${FAILED[*]}" >>"${GITHUB_OUTPUT}"
+          [ "${#FAILED[@]}" -eq 0 ]
+
+  # Discord への通知そのものが失敗したとき (webhook 失効で 404 等) の退避先。
+  # 以前は 404 でこの workflow が赤くなるだけで、赤い CI が誰にも届いていなかった (#118)。
+  # open issue は固定タイトルで1件に集約し、以降の失敗はコメントで追記する。
+  # test / lint / security が同じ push で同時に落ちると作成が競合しうるので、
+  # 作成後に一覧を取り直して一番古い issue に寄せ、他は close する。
+  fallback-issue:
+    needs: notify
+    if: ${{ always() && needs.notify.result == 'failure' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the CI-notification-broken issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FAILURES: ${{ needs.notify.outputs.webhook_failures }}
+          NOTIFY_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="notify-ci-failure: CI の失敗を Discord に通知できていない"
+          # untrusted な branch 名は event JSON から jq で読み、コードスパンに入れる。
+          DETAIL="$(jq -r --arg failures "${FAILURES:-notify job failed before delivery (see run)}" \
+              --arg notify "${NOTIFY_RUN_URL}" '
+            .workflow_run as $r
+            | "CI が失敗したが Discord に通知できなかった。\n\n"
+              + "- failed run: " + $r.html_url + "\n"
+              + "- workflow: `" + $r.name + "` / branch: `" + (($r.head_branch // "?") | gsub("`"; "")) + "`"
+              + " / commit: " + $r.head_sha[0:7] + "\n"
+              + "- webhook: `" + $failures + "`\n"
+              + "- notify run: " + $notify
+          ' "${GITHUB_EVENT_PATH}")"
+          open_issues() {
+            gh api --paginate "repos/${GH_REPO}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+              | jq -s --arg title "${TITLE}" \
+                '[add[] | select(.pull_request == null and .title == $title) | .number] | sort'
+          }
+          CREATED=""
+          if [ "$(open_issues | jq length)" -eq 0 ]; then
+            BODY="$(printf '%s\n\n%s' \
+              "Discord webhook を再発行して repo secret (DISCORD_WEBHOOK_MASTER / DISCORD_WEBHOOK_MASTER_2 / DISCORD_WEBHOOK_DEV / DISCORD_WEBHOOK_DEV_2) を更新したら、この issue を close してください。通知が直るまで、以降の CI 失敗はここにコメントされます。" \
+              "${DETAIL}")"
+            CREATED="$(gh api "repos/${GH_REPO}/issues" -f title="${TITLE}" -f body="${BODY}" | jq -r .number)"
+          fi
+          # 作成直後の issue が一覧にまだ出ないこともあるので CREATED も足して決める。
+          ISSUES="$(open_issues | jq -c --argjson created "${CREATED:-null}" \
+            '. + [$created] | map(select(. != null)) | unique')"
+          CANONICAL="$(jq -r 'first' <<<"${ISSUES}")"
+          if [ "${CREATED}" != "${CANONICAL}" ]; then
+            gh api "repos/${GH_REPO}/issues/${CANONICAL}/comments" -f body="${DETAIL}" >/dev/null
+          fi
+          for dup in $(jq -r --argjson keep "${CANONICAL}" '.[] | select(. != $keep)' <<<"${ISSUES}"); do
+            gh api -X PATCH "repos/${GH_REPO}/issues/${dup}" \
+              -f state=closed -f state_reason=not_planned >/dev/null
+            echo "closed duplicate issue #${dup}"
+          done
+          echo "::error title=CI failure notification fell back to GitHub issue::Discord delivery failed; recorded on issue #${CANONICAL}"

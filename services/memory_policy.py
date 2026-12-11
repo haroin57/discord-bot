@@ -21,6 +21,20 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 JST = ZoneInfo("Asia/Tokyo")
+# Columns written by MemoryPolicy._insert.  The INSERT's identifiers come only
+# from this tuple and every value is bound; _bound_values() rejects a row whose
+# keys drift from it.
+_INSERT_COLUMNS = (
+    "id", "external_id", "owner_id", "speaker_id", "subject_id", "fact_kind",
+    "text", "source_quote", "source_channel_id", "source_message_ids",
+    "source_timestamp", "learned_at", "valid_from", "valid_to", "original_valid_to",
+    "scope", "case_id", "status", "revision", "attribute_key",
+    "content_hash", "quote_hash",
+)
+_INSERT_SQL = (
+    f"INSERT INTO memories ({','.join(_INSERT_COLUMNS)}) "  # nosec B608 - identifiers are a fixed tuple; values are bound
+    f"VALUES ({','.join('?' for _ in _INSERT_COLUMNS)})"
+)
 SCOPES = {"shared", "private", "case", "legacy"}
 MODES = {"wrong", "change", "cancel", "stop", "delete"}
 
@@ -79,6 +93,21 @@ def _ids(value: Any) -> list[str]:
     elif not isinstance(value, (list, tuple, set)):
         value = [value]
     return [str(item) for item in value if item is not None]
+
+
+def _bound_values(row: dict[str, Any]) -> tuple[Any, ...]:
+    """Return ``row``'s values in ``_INSERT_COLUMNS`` order, refusing any other key set.
+
+    A real check rather than ``assert`` (asserts vanish under ``python -O``).
+    RuntimeError, not ValueError: a drifted key is a programming error and
+    must not be reported to the user as invalid input.
+    """
+    if set(row) != set(_INSERT_COLUMNS):
+        raise RuntimeError(
+            f"memory row columns drifted: unexpected={sorted(set(row) - set(_INSERT_COLUMNS))}, "
+            f"missing={sorted(set(_INSERT_COLUMNS) - set(row))}"
+        )
+    return tuple(row[column] for column in _INSERT_COLUMNS)
 
 
 @dataclass(frozen=True)
@@ -279,8 +308,7 @@ class MemoryPolicy:
                    attribute_key=attribute_key)
         row["content_hash"] = _digest(row["text"])
         row["quote_hash"] = _digest(row["source_quote"])
-        columns = ",".join(row)
-        db.execute(f"INSERT INTO memories ({columns}) VALUES ({','.join('?' for _ in row)})", tuple(row.values()))
+        db.execute(_INSERT_SQL, _bound_values(row))
         for boundary in (start, end):
             if boundary is not None and boundary > time.time():
                 db.execute("INSERT OR IGNORE INTO policy_due(record_id,at,owner_id) VALUES (?,?,?)", (row["id"], boundary, str(owner_id)))
