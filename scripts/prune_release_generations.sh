@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Apply the release-generation retention policy (ADR-0060) outside a deploy,
+# Apply the release-generation retention policy (ADR-0062) outside a deploy,
 # e.g. to clear a backlog that predates it. Deploys run the same policy on
 # success; this takes the same deploy flock so it never races one.
 #

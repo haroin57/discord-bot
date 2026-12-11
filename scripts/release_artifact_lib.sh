@@ -705,7 +705,7 @@ _prune_release_generation() {
     fi
 }
 
-# Retention (ADR-0060): keep RELEASE_RETAIN_GENERATIONS generations, filled by
+# Retention (ADR-0062): keep RELEASE_RETAIN_GENERATIONS generations, filled by
 # current and the given protected SHAs first; systemd-pinned generations are
 # always kept. Runs after a release is ready, so it never fails the caller.
 # RELEASE_PRUNE_DRY_RUN=1 logs the plan and deletes nothing.
@@ -745,7 +745,7 @@ prune_release_generations() {
                     echo "[release] retention pruned ${sha}"
                     pruned=$((pruned + 1))
                 elif [[ "${rc}" -eq 2 ]]; then
-                    echo "[release] WARN: release publisher has no prune command; reinstall it (see ADR-0060)" >&2
+                    echo "[release] WARN: release publisher has no prune command; reinstall it (see ADR-0062)" >&2
                     return 0
                 else
                     echo "[release] WARN: publisher refused to prune ${sha} (rc=${rc})" >&2

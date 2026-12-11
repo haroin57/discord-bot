@@ -1,4 +1,4 @@
-"""Release-generation retention planner (issue #123, ADR-0060)."""
+"""Release-generation retention planner (issue #123, ADR-0062)."""
 
 from __future__ import annotations
 

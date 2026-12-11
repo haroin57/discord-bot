@@ -6,7 +6,7 @@ The planner is read-only: it decides, the root-owned release publisher
 its own.  Stdlib only, because deploy runs it with /usr/bin/python3 before any
 release venv exists.
 
-Retention rule (ADR-0060):
+Retention rule (ADR-0062):
 - ``--keep N`` rotation slots.  The generation ``current`` points to and every
   ``--protect`` SHA (the rollback target of the deploy that just finished) take
   slots first; remaining slots go to the newest other generations by

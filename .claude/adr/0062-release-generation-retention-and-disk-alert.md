@@ -1,4 +1,4 @@
-# ADR-0060: release generation の保持ポリシーとディスク使用率アラート
+# ADR-0062: release generation の保持ポリシーとディスク使用率アラート
 
 ## Status: accepted
 
@@ -20,13 +20,14 @@
 
 **責務の分割**
 - 計画: `scripts/release_retention.py plan`（stdlib のみ、読み取り専用）。deploy ユーザーで動く。読めない unit は WARN を出して飛ばす。
-- 削除: root 所有の publisher に `prune <sha> <release_root> <owner_uid>` を追加する。publisher は checkout のコードを実行せず、自分で次を確認する。release root が allowlist に入っていること、SHA が 40 桁の hex であること、所有者、current ではないこと、root 権限で `grep -R` した unit dir（`/etc/systemd/system` `/run/systemd/system` `/usr/local/lib/systemd/system` `/usr/lib/systemd/system`）のどこからも参照されていないこと。読めないファイルや壊れた symlink があれば参照ありとみなす（fail closed）。計画は助言にすぎず、安全規則の最終判断は root 側で行う。
+- 削除: root 所有の publisher に `prune <sha> <release_root> <owner_uid>` を追加する。publisher は checkout のコードを実行せず、自分で次を確認する。release root が allowlist に入っていること、SHA が 40 桁の hex であること、所有者、current ではないこと、root 権限で `grep -R` した unit dir（`/etc/systemd/system` `/run/systemd/system` `/usr/local/lib/systemd/system` `/usr/lib/systemd/system`）のどこからも参照されていないこと。読めないファイルや壊れた symlink があれば参照ありとみなす（fail closed）。さらに、`/proc/*/{cwd,exe,root}` と `/proc/*/maps` を走査して、対象の generation の配下を使っている live process が1つでもあれば拒否する。deploy 後に restart されなかった consumer の足元を消さないためで、root で読めない process があればこれも拒否する。計画は助言にすぎず、安全規則の最終判断は root 側で行う。
 - 削除は `.<sha>.pruning.<pid>` に rename してから `rm -rf` する。途中で止まっても、SHA 名のまま半分消えた generation は残らない。残骸は次の prune が掃除する。
 - dry-run: `AUTO_DEPLOY_PRUNE_DRY_RUN=1` / `DEPLOY_PRUNE_DRY_RUN=1` / `prune_release_generations.sh <env> --dry-run`。
 - deploy 以外での適用（今たまっている分の解消）には `scripts/prune_release_generations.sh prod|dev [--dry-run]` を使う。deploy と同じ flock を取り、activation journal があれば拒否し、`rollback.pin` の `target_sha` は保護する。
 
 **ディスク監視**
-- `scripts/disk_usage_alert.py` を ubuntu の cron で 10 分ごとに動かす。通知先は `mem_pressure_alert.sh` と同じ ops webhook（`.env.systemd-forward` の `*WEBHOOK_URL`）。
+- `scripts/disk_usage_alert.py` を `/etc/cron.d/discord-bot-disk-alert` から root で 10 分ごとに動かす。実行するのは、root 所有で不変の prod release 内のファイル（`/var/lib/discord-bot-releases/prod/current/src/scripts/disk_usage_alert.py`）で、変更可能な checkout（`/home/ubuntu/discord-bot`）は参照しない。通知先は `/etc/discord-bot/credentials/deploy.env` の `*WEBHOOK_URL`（auto_deploy の通知と同じ ops チャンネル）。`DISK_ALERT_ENV_FILE` / `DISK_ALERT_WEBHOOK_URL` で上書きできる。credentials dir が 0700 root なので、root で動かす必要がある。
+- 出力は捨てずに `systemd-cat -t disk-usage-alert` で journald に送る。毎回 1 行出すので、監視そのものが止まっていても `journalctl -t disk-usage-alert` で気づける。webhook が無いときは exit 2 にする。
 - 85% を初めて超えたら即通知する。超えている間は 6 時間に 1 回まで。95% を初めて超えたときは cooldown を無視して 1 回通知する。82% を下回ったら回復通知を 1 回出す（3pt のヒステリシス）。状態は送信が成功したときだけ進める。
 
 ## Consequences:

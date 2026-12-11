@@ -1,4 +1,4 @@
-"""Deploy-path release retention through the test-mode publisher (#123, ADR-0060)."""
+"""Deploy-path release retention through the test-mode publisher (#123, ADR-0062)."""
 
 from __future__ import annotations
 

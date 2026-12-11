@@ -61,7 +61,7 @@ RELEASE_ACTIVATION_JOURNAL="${AUTO_DEPLOY_ACTIVATION_JOURNAL:-${DEPLOY_STATE_DIR
 RELEASE_PUBLISHER="${AUTO_DEPLOY_RELEASE_PUBLISHER:-/usr/local/libexec/discord-bot-release-publisher}"
 RELEASE_PUBLISHER_USE_SUDO="${AUTO_DEPLOY_PUBLISHER_USE_SUDO:-1}"
 RELEASE_GENERATION_OWNER_UID="${AUTO_DEPLOY_GENERATION_OWNER_UID:-0}"
-# Retention (ADR-0060): generations kept after a successful deploy, counting
+# Retention (ADR-0062): generations kept after a successful deploy, counting
 # current and the rollback target; systemd-pinned generations are extra.
 RELEASE_RETAIN_GENERATIONS="${AUTO_DEPLOY_RETAIN_GENERATIONS:-2}"
 RELEASE_PRUNE_DRY_RUN="${AUTO_DEPLOY_PRUNE_DRY_RUN:-0}"

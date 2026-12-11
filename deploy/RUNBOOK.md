@@ -54,7 +54,7 @@ curl -fsS http://127.0.0.1:3002/ready | jq -e \
   --arg sha "${target_sha}" '.status == "ok" and .release_sha == $sha'
 ```
 
-## Release generation retention (ADR-0060)
+## Release generation retention (ADR-0062)
 
 Successful deploys keep `current` + the rollback target (2 generations by
 default; `AUTO_DEPLOY_RETAIN_GENERATIONS`) plus anything a systemd unit pins by

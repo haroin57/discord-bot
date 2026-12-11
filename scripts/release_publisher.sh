@@ -243,7 +243,7 @@ case "${1:-}" in
         fsync_dir "${release_root}"
         ;;
     prune)
-        # Retention (ADR-0060). The caller's plan is advisory: the hard rules
+        # Retention (ADR-0062). The caller's plan is advisory: the hard rules
         # are re-checked here with root read access to every unit file.
         [[ "$#" -eq 4 ]] || exit 2
         sha="$2"
