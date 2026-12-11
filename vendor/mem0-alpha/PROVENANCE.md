@@ -91,6 +91,6 @@ empty completion as transient `empty_completion` instead of
 same chunk, and surfaces the provider's Retry-After as `retry_after` seconds;
 `llm.py` gains `retry_after_hint()`; `ingest.py` passes `retry_after` through
 to the add result; `batch.retry_batch()` gains a defaulted `min_delay_seconds`
-backoff floor (see ADR-0062). Existing callers are unchanged. `SNAPSHOT.sha256`
+backoff floor (see ADR-0064). Existing callers are unchanged. `SNAPSHOT.sha256`
 re-pins only the files changed here; the pre-existing drift of `client.py`,
 `dedup.py`, `search.py` and `settings.py` is still left as found.

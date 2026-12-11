@@ -1,4 +1,4 @@
-# ADR-0062: Mem0 の provider エラーを fail-open で握りつぶさず transient として伝える
+# ADR-0064: Mem0 の provider エラーを fail-open で握りつぶさず transient として伝える
 
 ## Status: accepted
 

@@ -25,7 +25,7 @@ backend は bot が既に持つ認証資産を**複製せずに呼ぶだけ**で
 パリティ検証の除外項目として文書化済み)。
 
 complete() は provider エラーを送出する(fail-open しない)。fail-open の
-判断は呼び出し側の stage が持つ — ADR-0062 参照。
+判断は呼び出し側の stage が持つ — ADR-0064 参照。
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ class BotOAuthBackend(AuthBackend):
         llm_mem0.llm.complete_text の契約(失敗は例外で retry policy を持つ
         stage へ伝える)に従う。旧実装は全例外を fail-open で "" にしており、
         429 の burst が抽出側で truncated_extraction(決定的失敗)に化けて
-        batch が dead-letter に回っていた(issue #115 / ADR-0062)。失敗して
+        batch が dead-letter に回っていた(issue #115 / ADR-0064)。失敗して
         も安全な helper(分類・dedup 判定・rerank 等)は complete_json が
         自分で fail-open する。CancelledError は BaseException なので素通し。
         """
