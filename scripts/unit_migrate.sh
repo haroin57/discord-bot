@@ -7,9 +7,10 @@
 #   unit_migrate.sh install  UNIT...   back up the installed unit and every
 #                                      drop-in (*.pre-130.bak), then install
 #                                      the repo unit and its repo drop-in
-#   unit_migrate.sh rollback UNIT...   remove what install added and put the
-#                                      backups back (a unit that did not exist
-#                                      before is disabled and removed)
+#   unit_migrate.sh rollback UNIT...   remove what install added (recorded in
+#                                      UNIT.migrate-130) and put the backups
+#                                      back (a unit that did not exist before
+#                                      is disabled and removed)
 #   unit_migrate.sh retire   UNIT...   disable --now, then move the unit and
 #                                      its drop-ins to *.pre-130.bak
 #   unit_migrate.sh restore  UNIT...   undo retire (does not re-enable)
@@ -42,33 +43,39 @@ install_file() {
 
 backup() {
     local path="$1"
-    if [[ -e "${path}${TAG}" ]]; then
-        log "keep existing backup ${path}${TAG}"
-        rm -f -- "${path}"
-    else
-        mv -- "${path}" "${path}${TAG}"
-        log "backed up ${path} -> ${path}${TAG}"
-    fi
+    # Never overwrite a backup: it may be the only copy of the pre-130 file.
+    [[ ! -e "${path}${TAG}" ]] || die "${path}${TAG} already exists; resolve it by hand"
+    mv -- "${path}" "${path}${TAG}"
+    log "backed up ${path} -> ${path}${TAG}"
 }
 
+# ${unit}.migrate-130 records what install did, so rollback undoes exactly that
+# even after `current` has moved on: "new" when the unit did not exist before,
+# and one "dropin NAME" line per repo drop-in it installed.
+record_of() { echo "${UNIT_DIR}/$1.migrate-130"; }
+
 do_install() {
-    local unit="$1" conf
+    local unit="$1" conf name record new=0
+    local -a dropins=()
     [[ -f "${SRC_DIR}/${unit}" ]] || die "${SRC_DIR}/${unit} not found (is the release new enough?)"
-    if [[ -e "${UNIT_DIR}/${unit}.new-130" ]]; then
-        :  # installed by an earlier run; nothing older to keep
+    record="$(record_of "${unit}")"
+    if [[ -e "${record}" ]]; then
+        grep -qx 'new' "${record}" && new=1
+        mapfile -t dropins < <(sed -n 's/^dropin //p' "${record}")
     elif [[ -f "${UNIT_DIR}/${unit}" ]]; then
-        if [[ ! -e "${UNIT_DIR}/${unit}${TAG}" ]]; then
-            cp -p -- "${UNIT_DIR}/${unit}" "${UNIT_DIR}/${unit}${TAG}"
-            log "backed up ${unit} -> ${unit}${TAG}"
-        fi
+        [[ ! -e "${UNIT_DIR}/${unit}${TAG}" ]] \
+            || die "${UNIT_DIR}/${unit}${TAG} already exists; resolve it by hand"
+        cp -p -- "${UNIT_DIR}/${unit}" "${UNIT_DIR}/${unit}${TAG}"
+        log "backed up ${unit} -> ${unit}${TAG}"
     else
-        touch "${UNIT_DIR}/${unit}.new-130"
+        new=1
     fi
     if [[ -d "${UNIT_DIR}/${unit}.d" ]]; then
         for conf in "${UNIT_DIR}/${unit}.d"/*.conf; do
             [[ -e "${conf}" ]] || continue
+            name="$(basename "${conf}")"
             # A repo drop-in from an earlier install is not an old drop-in.
-            if cmp -s -- "${conf}" "${SRC_DIR}/${unit}.d/$(basename "${conf}")"; then
+            if printf '%s\n' "${dropins[@]}" | grep -qxF -- "${name}"; then
                 continue
             fi
             backup "${conf}"
@@ -80,19 +87,28 @@ do_install() {
         for conf in "${SRC_DIR}/${unit}.d"/*.conf; do
             [[ -e "${conf}" ]] || continue
             install_file "${conf}" "${UNIT_DIR}/${unit}.d/$(basename "${conf}")"
+            dropins+=("$(basename "${conf}")")
         done
     fi
+    {
+        [[ "${new}" == 1 ]] && echo new
+        printf 'dropin %s\n' "${dropins[@]}" | grep -v '^dropin $' | sort -u
+    } > "${record}.tmp" || true
+    mv -- "${record}.tmp" "${record}"
     log "installed ${unit}"
 }
 
 do_rollback() {
-    local unit="$1" conf
-    if [[ -d "${SRC_DIR}/${unit}.d" ]]; then
-        for conf in "${SRC_DIR}/${unit}.d"/*.conf; do
-            [[ -e "${conf}" ]] || continue
-            rm -f -- "${UNIT_DIR}/${unit}.d/$(basename "${conf}")"
-        done
+    local unit="$1" conf name record
+    record="$(record_of "${unit}")"
+    # Decide everything before touching a file.
+    [[ -e "${record}" ]] || die "${unit} was not installed by $0 (no ${record}); refusing to guess"
+    if ! grep -qx 'new' "${record}" && [[ ! -e "${UNIT_DIR}/${unit}${TAG}" ]]; then
+        die "no backup ${UNIT_DIR}/${unit}${TAG}; refusing to guess"
     fi
+    while read -r name; do
+        [[ -n "${name}" ]] && rm -f -- "${UNIT_DIR}/${unit}.d/${name}"
+    done < <(sed -n 's/^dropin //p' "${record}")
     if [[ -d "${UNIT_DIR}/${unit}.d" ]]; then
         for conf in "${UNIT_DIR}/${unit}.d"/*.conf"${TAG}"; do
             [[ -e "${conf}" ]] || continue
@@ -100,17 +116,15 @@ do_rollback() {
         done
         rmdir --ignore-fail-on-non-empty "${UNIT_DIR}/${unit}.d"
     fi
-    if [[ -e "${UNIT_DIR}/${unit}${TAG}" ]]; then
-        mv -- "${UNIT_DIR}/${unit}${TAG}" "${UNIT_DIR}/${unit}"
-        log "restored ${unit} from backup"
-    elif [[ -e "${UNIT_DIR}/${unit}.new-130" ]]; then
+    if grep -qx 'new' "${record}"; then
         "${SYSTEMCTL}" disable --now "${unit}" || true
         rm -f -- "${UNIT_DIR}/${unit}"
         log "removed ${unit} (it did not exist before the migration)"
     else
-        die "no backup for ${unit}; refusing to guess"
+        mv -- "${UNIT_DIR}/${unit}${TAG}" "${UNIT_DIR}/${unit}"
+        log "restored ${unit} from backup"
     fi
-    rm -f -- "${UNIT_DIR}/${unit}.new-130"
+    rm -f -- "${record}"
 }
 
 do_retire() {
@@ -145,6 +159,9 @@ main() {
     shift || true
     [[ $# -gt 0 ]] || die "usage: $0 install|rollback|retire|restore UNIT..."
     for unit in "$@"; do valid_unit "${unit}"; done
+    # Reload even when a later unit fails, so the files already replaced are
+    # what systemd runs on the next restart.
+    trap '"${SYSTEMCTL}" daemon-reload && log "daemon-reload done"' EXIT
     for unit in "$@"; do
         case "${action}" in
             install) do_install "${unit}" ;;
@@ -154,8 +171,6 @@ main() {
             *) die "unknown action: ${action}" ;;
         esac
     done
-    "${SYSTEMCTL}" daemon-reload
-    log "daemon-reload done"
 }
 
 main "$@"

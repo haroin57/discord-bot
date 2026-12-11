@@ -85,7 +85,7 @@ def test_new_unit_rollback_disables_and_removes_it(tmp_path):
     result = _run(env, "rollback", "new.timer")
     assert result.returncode == 0, result.stderr
     assert not (units / "new.timer").exists()
-    assert not (units / "new.timer.new-130").exists()
+    assert not (units / "new.timer.migrate-130").exists()
     assert "disable --now new.timer" in (tmp_path / "systemctl.log").read_text()
 
 
@@ -101,6 +101,45 @@ def test_retire_and_restore(tmp_path):
 
     assert _run(env, "restore", "kanae.service").returncode == 0
     assert _snapshot(units) == before
+
+
+def test_rollback_uses_the_record_after_the_release_moved_on(tmp_path):
+    src, units = _layout(tmp_path)
+    env = _env(tmp_path, src, units)
+    before = _snapshot(units)
+    assert _run(env, "install", "kanae.service").returncode == 0
+    # The next release renames the repo drop-in; rollback must still remove ours.
+    (src / "kanae.service.d" / "50-fast.conf").rename(src / "kanae.service.d" / "60-fast.conf")
+    assert _run(env, "rollback", "kanae.service").returncode == 0
+    assert _snapshot(units) == before
+
+
+def test_rollback_of_a_unit_never_installed_touches_nothing(tmp_path):
+    src, units = _layout(tmp_path)
+    env = _env(tmp_path, src, units)
+    before = _snapshot(units)
+    result = _run(env, "rollback", "kanae.service")
+    assert result.returncode != 0
+    assert "refusing to guess" in result.stderr
+    assert _snapshot(units) == before
+
+
+def test_install_refuses_to_overwrite_an_existing_backup(tmp_path):
+    src, units = _layout(tmp_path)
+    env = _env(tmp_path, src, units)
+    (units / "kanae.service.pre-130.bak").write_text("older copy\n")
+    result = _run(env, "install", "kanae.service")
+    assert result.returncode != 0
+    assert (units / "kanae.service.pre-130.bak").read_text() == "older copy\n"
+
+
+def test_daemon_reload_runs_even_when_a_later_unit_fails(tmp_path):
+    src, units = _layout(tmp_path)
+    env = _env(tmp_path, src, units)
+    result = _run(env, "install", "kanae.service", "missing.service")
+    assert result.returncode != 0
+    assert (units / "kanae.service").read_text() == (src / "kanae.service").read_text()
+    assert "daemon-reload" in (tmp_path / "systemctl.log").read_text()
 
 
 def test_rejects_bad_input(tmp_path):
