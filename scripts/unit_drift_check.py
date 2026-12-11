@@ -228,7 +228,12 @@ class Checker:
             cwd = os.readlink(f"{self.proc_root}/{main_pid}/cwd")
         except OSError:
             return  # not root, or the process just exited
-        running = _generation_of(cwd, f"{self.release_root}/generations")
+        generations = f"{self.release_root}/generations"
+        running = _generation_of(cwd, generations)
+        if running is None:
+            # Working directory outside the release (e.g. inshi-vault) but the
+            # interpreter comes from a release venv: its mapped files say which.
+            running = self._mapped_generation(main_pid, generations)
         if running is None:
             if not self.forbidden.search(cwd):
                 return
@@ -237,6 +242,18 @@ class Checker:
             self.add("FAIL", unit,
                      f"running process (pid {main_pid}) is on generation {running[:12]}, current is "
                      f"{generation[:12]}; restart it (an old generation cannot be pruned while in use)")
+
+    def _mapped_generation(self, pid: str, generations: str) -> str | None:
+        try:
+            with open(f"{self.proc_root}/{pid}/maps", encoding="utf-8", errors="replace") as maps:
+                for line in maps:
+                    parts = line.rstrip("\n").split(maxsplit=5)
+                    found = _generation_of(parts[5], generations) if len(parts) == 6 else None
+                    if found:
+                        return found
+        except OSError:
+            pass
+        return None
 
     # -- host-wide -------------------------------------------------------
     def check_forbidden_references(self) -> None:

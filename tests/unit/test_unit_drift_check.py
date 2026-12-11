@@ -169,6 +169,22 @@ def test_process_on_an_old_generation_fails(host):
     assert any(lvl == "FAIL" and "generation bbbbbbbbbbbb" in m and "restart" in m for lvl, m in result)
 
 
+def test_stale_venv_is_found_through_maps_when_cwd_is_elsewhere(host):
+    text = SERVICE.format(root=host.root)
+    host.repo_unit("demo.service", text)
+    host.install("demo.service", text, MainPID="77")
+    (host.proc / "77").mkdir()
+    (host.proc / "77" / "cwd").symlink_to(host.proc)  # e.g. /home/ubuntu/inshi-vault
+    (host.proc / "77" / "maps").write_text(
+        "7f00-7f01 r--p 00000000 fd:01 1 /usr/lib/x86_64-linux-gnu/libc.so.6\n"
+        f"7f02-7f03 r-xp 00000000 fd:01 2 {host.root}/generations/{OLD_GEN}/venv/lib/python3.13/"
+        "site-packages/pydantic_core/_pydantic_core.so\n"
+        "7ffd-7ffe rw-p 00000000 00:00 0 [stack]\n"
+    )
+    result = levels(host.checker({"demo.service": {}}).run_all(), "demo.service")
+    assert any(lvl == "FAIL" and "generation bbbbbbbbbbbb" in m for lvl, m in result)
+
+
 def test_process_on_the_current_generation_is_fine(host):
     text = SERVICE.format(root=host.root)
     host.repo_unit("demo.service", text)
