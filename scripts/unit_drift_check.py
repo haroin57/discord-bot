@@ -92,11 +92,13 @@ def expected_cat_config(unit: str, repo_unit_dir: Path, unit_dir: str) -> str:
 
 
 def parse_show(text: str) -> dict[str, str]:
+    """``systemctl show`` output; repeated keys (one line per EnvironmentFile
+    or ExecStart command) are joined with a space instead of overwritten."""
     props: dict[str, str] = {}
     for line in text.splitlines():
         key, sep, value = line.partition("=")
         if sep:
-            props[key] = value
+            props[key] = f"{props[key]} {value}" if key in props else value
     return props
 
 

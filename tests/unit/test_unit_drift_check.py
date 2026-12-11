@@ -224,6 +224,16 @@ def test_expected_cat_config_matches_systemd_layout(tmp_path):
     )
 
 
+def test_parse_show_keeps_every_environment_file():
+    props = udc.parse_show(
+        "EnvironmentFiles=/home/ubuntu/discord-bot/.env (ignore_errors=no)\n"
+        "EnvironmentFiles=/etc/discord-bot/credentials/x.env (ignore_errors=no)\n"
+        "MainPID=0\n"
+    )
+    assert udc.environment_files(props["EnvironmentFiles"]) == [
+        "/home/ubuntu/discord-bot/.env", "/etc/discord-bot/credentials/x.env"]
+
+
 def test_property_parsers():
     assert udc.exec_paths("{ path=/a/b ; argv[]=/a/b x ; } { path=/c ; argv[]=/c ; }") == ["/a/b", "/c"]
     assert udc.environment_files("/e/one.env (ignore_errors=no) /e/two.env (ignore_errors=yes)") == [

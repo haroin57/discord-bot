@@ -667,6 +667,10 @@ tar --exclude=.venv -C /home/ubuntu -cf /home/ubuntu/archive/discord-bot-tree-20
 chmod 0600 /home/ubuntu/archive/discord-bot-tree-20261211.tar   # .env* を含む
 ```
 - tar を確認してから `rm -rf $OLD` する。
+- `rm -rf $OLD` のあとに、`/home/ubuntu/discord-bot-kanae-prod/.env` を消す。`$OLD/.env` への symlink で、`PYTHON_DOTENV_DISABLED=1` なのでもう読まれていない。
+- 次のものは、どれも旧構成専用でもう使わないので片付けてよい。
+  - `/etc/discord-bot/kanae-overrides/judge-lite-off.env`
+  - `~/scripts/kanae-judge-lite-off.sh` / `kanae-judge-lite-dropin-cleanup.sh`（旧 drop-in を作る・消すための script。再実行すると drift になる）
 - 最後に、使わなくなった overlay を削除する（root）。
   - `/var/lib/mem0-shared-overlay`
   - `/var/lib/kanae-claude-performance`
