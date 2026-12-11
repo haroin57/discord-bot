@@ -19,7 +19,6 @@ drive.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import shutil
 from dataclasses import asdict, dataclass, field
@@ -156,28 +155,14 @@ class CommandRuntime:
     async def run_shell(self, command: str) -> ShellResult:
         """Execute a shell command for ``!`cmd``` interpolation.
 
-        The default really shells out (bash -lc) with a short timeout, matching
-        the CLI's behaviour of inlining live command output into the prompt.
+        The default really shells out (``/bin/sh -c`` via the bridge's
+        process-group-safe ``run_shell``) with a short timeout, matching the
+        CLI's behaviour of inlining live command output into the prompt.
         """
 
-        try:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
-            except asyncio.TimeoutError:
-                proc.kill()
-                return ShellResult(stdout="", stderr="command timed out", interrupted=True)
-            return ShellResult(
-                stdout=out.decode("utf-8", "replace"),
-                stderr=err.decode("utf-8", "replace"),
-                interrupted=False,
-            )
-        except Exception as exc:  # pragma: no cover - defensive
-            return ShellResult(stdout="", stderr=str(exc), interrupted=False)
+        from services.free_code_bridge import run_shell
+
+        return await run_shell(command)
 
     def can_run_shell(self, command: str) -> bool:
         """Permission gate for shell interpolation (port of hasPermissionsToUseTool).
