@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from bot_pipeline.attachment_types import AttachmentArtifacts
+from services.failure_log import RepeatedFailureLog
 from utils.context_gateway import (
     ContextBlock,
     ResolvedMessageLinks,
@@ -17,6 +18,10 @@ from utils.context_gateway import (
 
 
 log = logging.getLogger(__name__)
+# Fail open, but loudly: a broken history file or a changed row shape would
+# otherwise make every turn answer without history and log nothing (#121).
+_HISTORY_INJECTION_FAILURES = RepeatedFailureLog(
+    log, "JSONL history injection (continuing without history)")
 
 
 @dataclass(frozen=True)
@@ -336,6 +341,7 @@ async def _inject_recent_history(
             history_lines.append(line)
             total_chars += len(line) + 1
         history_lines.reverse()
+        _HISTORY_INJECTION_FAILURES.success()
         if history_lines:
             block = (
                 "[Recent conversation history]\n"
@@ -345,8 +351,8 @@ async def _inject_recent_history(
             parts.append(block)
             breakdown["jsonl_history"] = len(block)
             breakdown["jsonl_history_msgs"] = len(history_lines)
-    except Exception:
-        pass
+    except Exception as exc:
+        _HISTORY_INJECTION_FAILURES.failure(exc, f"channel={channel_id}")
 
 
 async def _build_base_prompt(
