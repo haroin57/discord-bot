@@ -1,0 +1,4 @@
+# Issue #123: alert the ops Discord channel when / passes 85% (cooldown 6h,
+# immediate at 95%, one recovery notice). Add to the ubuntu crontab via
+# `crontab -e`; verify delivery once with `scripts/disk_usage_alert.py --test`.
+*/10 * * * * /usr/bin/python3 /home/ubuntu/discord-bot/scripts/disk_usage_alert.py >/dev/null 2>&1
