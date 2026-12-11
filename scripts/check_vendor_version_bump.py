@@ -31,11 +31,20 @@ def _git(*args: str) -> bytes:
 
 
 def _extract(ref: str, dest: Path) -> Path | None:
-    """Materialize ``ref:vendor/mem0-alpha`` under ``dest``; None if absent."""
+    """Materialize ``ref:vendor/mem0-alpha`` under ``dest``; None if absent.
+
+    An unresolvable ref is an error, never "absent": a wrong base must not
+    make the check pass vacuously.
+    """
     try:
-        archive = _git("archive", "--format=tar", ref, VENDOR)
+        _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    except subprocess.CalledProcessError:
+        raise SystemExit(f"ERROR: cannot resolve git ref {ref!r}") from None
+    try:
+        _git("cat-file", "-e", f"{ref}:{VENDOR}")
     except subprocess.CalledProcessError:
         return None
+    archive = _git("archive", "--format=tar", ref, VENDOR)
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(dest, filter="data")
     return dest / VENDOR
