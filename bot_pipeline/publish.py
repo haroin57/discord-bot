@@ -462,14 +462,85 @@ async def publish_response(
     # it from the durable delivery receipt if cancellation lands in between.
     await archive_generated(None)
 
+    async def send_unstreamed(text: str) -> None:
+        """Publish ``text`` as fresh messages (the non-streamed path)."""
+        masked = deps.mask_code_blocks(text)
+        has_rich = deps.has_tables(
+            text,
+            _masked=masked,
+        ) or deps.has_math(text, _masked=masked)
+        if len(text) > 8000 and not has_rich:
+            all_files = [
+                discord.File(io.StringIO(text), filename="response.md"),
+                *attach_files,
+            ]
+            if len(all_files) > 10:
+                log.warning(
+                    "Capping attachments %d -> 10 for Discord limit",
+                    len(all_files),
+                )
+                all_files = all_files[:10]
+            assert_current_delivery()
+            sent = await message.reply(
+                "📄 長文のため response.md として添付します。",
+                files=all_files,
+            )
+            await delivery.record_message(sent, on_first_ack=on_first_ack)
+            await archive_generated(sent.id)
+        elif has_rich:
+            response_message_id = await deps.send_segmented(
+                message,
+                text,
+                attach_files,
+                delivery_state=delivery,
+                on_first_ack=on_first_ack,
+                register_archive=register_archive,
+            )
+            await archive_generated(response_message_id)
+        else:
+            sender = deps.reply_chain_sender(message)
+            reply_files = attach_files
+            if reply_files and len(reply_files) > 10:
+                log.warning(
+                    "Capping attachments %d -> 10 for Discord limit",
+                    len(reply_files),
+                )
+                reply_files = reply_files[:10]
+            for index, chunk in enumerate(deps.split_message(text)):
+                if index == 0 and reply_files:
+                    assert_current_delivery()
+                    sent = await sender.send(chunk, files=reply_files)
+                    await delivery.record_message(
+                        sent,
+                        on_first_ack=on_first_ack,
+                    )
+                    await archive_generated(sent.id)
+                else:
+                    assert_current_delivery()
+                    sent = await sender.send(chunk)
+                    await delivery.record_message(
+                        sent,
+                        on_first_ack=on_first_ack,
+                    )
+
     try:
         if renderer.live_sent_any:
             deps.log_math_presentation(deps.parse_segments(response_text))
-            await renderer.render_incremental(
-                renderer.committed or response_text,
-                final=True,
-            )
-            if attach_files:
+            final_text = renderer.committed or response_text
+            await renderer.render_incremental(final_text, final=True)
+            if not getattr(renderer, "final_delivered", True):
+                # #125: the final live render (incl. re-posts of deleted
+                # drafts) did not fully land. Earlier stream acks do not
+                # count as delivery of the final content: drop the receipt
+                # and publish the whole response once more as fresh messages.
+                delivery.body_delivered = False
+                log.warning(
+                    "[rid=%s] final live render incomplete; re-sending the "
+                    "response via the non-streamed path",
+                    delivery.request_id,
+                )
+                await send_unstreamed(final_text)
+            elif attach_files:
                 reply_files = attach_files
                 if len(reply_files) > 10:
                     log.warning(
@@ -482,64 +553,7 @@ async def publish_response(
                 await delivery.record_message(sent, on_first_ack=on_first_ack)
                 await archive_generated(sent.id)
         else:
-            masked = deps.mask_code_blocks(response_text)
-            has_rich = deps.has_tables(
-                response_text,
-                _masked=masked,
-            ) or deps.has_math(response_text, _masked=masked)
-            if len(response_text) > 8000 and not has_rich:
-                all_files = [
-                    discord.File(io.StringIO(response_text), filename="response.md"),
-                    *attach_files,
-                ]
-                if len(all_files) > 10:
-                    log.warning(
-                        "Capping attachments %d -> 10 for Discord limit",
-                        len(all_files),
-                    )
-                    all_files = all_files[:10]
-                assert_current_delivery()
-                sent = await message.reply(
-                    "📄 長文のため response.md として添付します。",
-                    files=all_files,
-                )
-                await delivery.record_message(sent, on_first_ack=on_first_ack)
-                await archive_generated(sent.id)
-            elif has_rich:
-                response_message_id = await deps.send_segmented(
-                    message,
-                    response_text,
-                    attach_files,
-                    delivery_state=delivery,
-                    on_first_ack=on_first_ack,
-                    register_archive=register_archive,
-                )
-                await archive_generated(response_message_id)
-            else:
-                sender = deps.reply_chain_sender(message)
-                reply_files = attach_files
-                if reply_files and len(reply_files) > 10:
-                    log.warning(
-                        "Capping attachments %d -> 10 for Discord limit",
-                        len(reply_files),
-                    )
-                    reply_files = reply_files[:10]
-                for index, chunk in enumerate(deps.split_message(response_text)):
-                    if index == 0 and reply_files:
-                        assert_current_delivery()
-                        sent = await sender.send(chunk, files=reply_files)
-                        await delivery.record_message(
-                            sent,
-                            on_first_ack=on_first_ack,
-                        )
-                        await archive_generated(sent.id)
-                    else:
-                        assert_current_delivery()
-                        sent = await sender.send(chunk)
-                        await delivery.record_message(
-                            sent,
-                            on_first_ack=on_first_ack,
-                        )
+            await send_unstreamed(response_text)
     finally:
         for attachment in attach_files:
             attachment.close()
