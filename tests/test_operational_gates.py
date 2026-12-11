@@ -1838,6 +1838,7 @@ exit "$rc"
         "scripts/snapshot_state.sh",
         "scripts/release_artifact_lib.sh",
         "scripts/release_publisher.sh",
+        "scripts/unit_migrate.sh",
     ],
 )
 def test_operational_shell_syntax(script: str):
