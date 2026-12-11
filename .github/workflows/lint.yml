@@ -27,3 +27,16 @@ jobs:
         run: ruff check .
       - name: mypy (scoped files from pyproject.toml)
         run: mypy
+
+  # Issue #121: a vendored-package change deployed without a reinstall left the
+  # old llm_mem0 running for 15h. The packaged source may only change together
+  # with its version (+botquality.N), so deploys and the drift check see it.
+  vendor-version:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+      - name: vendor/mem0-alpha changes bump the version
+        run: python3 scripts/check_vendor_version_bump.py "${{ github.event.pull_request.base.sha }}" HEAD
