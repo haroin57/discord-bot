@@ -63,7 +63,9 @@ Environment=TOOL_HOT_SET_STABLE=1
 Environment=CONTEXT_PREFIX_AUDIT=1
 Environment=CLAUDE_API_REPLAY_EXTRA_ROWS=40
 Environment=MICROCOMPACT_STICKY=1
-ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/kanae-claude-state /tmp/discord_bot_attachments_kanae_claude /tmp/mermaid_output_kanae_claude /tmp/table_renders_kanae_claude /tmp/math_renders_kanae_claude
+StateDirectory=kanae-claude-state
+StateDirectoryMode=0700
+ExecStartPre=/usr/bin/install -d -m 0700 /tmp/discord_bot_attachments_kanae_claude /tmp/mermaid_output_kanae_claude /tmp/table_renders_kanae_claude /tmp/math_renders_kanae_claude
 ExecStart=/var/lib/discord-bot-releases/prod/current/venv/bin/python /var/lib/discord-bot-releases/prod/current/src/main_async.py
 Restart=on-failure
 RestartSec=10s

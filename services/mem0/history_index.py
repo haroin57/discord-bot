@@ -77,7 +77,8 @@ def _resolve_db_path() -> str:
         try:
             from config import STATE_DIR
         except Exception:
-            STATE_DIR = "/home/ubuntu/discord-bot/.state"
+            # Next to this checkout, never a fixed path (ADR-0065).
+            STATE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".state")
         os.makedirs(STATE_DIR, exist_ok=True)
         _db_path = os.path.join(STATE_DIR, "history_bm25.sqlite")
     return _db_path

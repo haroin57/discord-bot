@@ -216,7 +216,8 @@ def _default_db_path() -> Path:
 
         root = Path(STATE_DIR)
     except Exception:
-        root = Path("/home/ubuntu/discord-bot/.state")
+        # Next to this checkout, never a fixed path (ADR-0065).
+        root = Path(__file__).resolve().parents[2] / ".state"
     return root / "mem0_canonical.sqlite"
 
 
