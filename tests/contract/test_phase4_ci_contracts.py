@@ -400,6 +400,220 @@ def test_ci_failure_notification_decision_uses_latest_attempt(
     assert output.read_text(encoding="utf-8") == f"should_notify={expected}\n"
 
 
+_FAILED_RUN_EVENT = {
+    "workflow_run": {
+        "name": "security",
+        "head_branch": "master",
+        "html_url": "https://github.test/owner/repository/actions/runs/1",
+        "updated_at": "2026-12-11T00:00:00Z",
+        "head_sha": "0123456789abcdef0123456789abcdef01234567",
+        "repository": {"html_url": "https://github.test/owner/repository"},
+        "head_commit": {"message": "subject\nbody"},
+        "triggering_actor": {"login": "haroin57"},
+        "run_attempt": 1,
+        "event": "schedule",
+    }
+}
+
+
+def _fake_bin(tmp_path: Path, name: str, script: str) -> Path:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(exist_ok=True)
+    (fake_bin / name).write_text(script, encoding="utf-8")
+    (fake_bin / name).chmod(0o755)
+    return fake_bin
+
+
+def _event_file(tmp_path: Path, branch: str = "master") -> Path:
+    event = json.loads(json.dumps(_FAILED_RUN_EVENT))
+    event["workflow_run"]["head_branch"] = branch
+    path = tmp_path / "event.json"
+    path.write_text(json.dumps(event), encoding="utf-8")
+    return path
+
+
+# The fake curl answers with CODE_<last URL segment> and, on 404, Discord's body.
+_FAKE_DISCORD_CURL = """#!/bin/bash
+out=""
+while [ $# -gt 1 ]; do [ "$1" = -o ] && out="$2"; shift; done
+var="CODE_${1##*/}"; code="${!var}"
+echo "$1" >>"${CURL_LOG}"
+[ "${code}" = 404 ] && printf '{"message": "Unknown Webhook", "code": 10015}' >"${out}"
+printf '%s' "${code}"
+[ "${code}" = 000 ] && exit 7
+exit 0
+"""
+
+
+@pytest.mark.parametrize(
+    ("branch", "secrets", "codes", "expected_rc", "expected_failed", "expected_calls"),
+    [
+        ("master", {"WEBHOOK_MASTER": "m", "WEBHOOK_MASTER_2": "m2"},
+         {"m": "204", "m2": "204"}, 0, "", ["m", "m2"]),
+        ("feature/x", {"WEBHOOK_DEV": "d", "WEBHOOK_DEV_2": ""},
+         {"d": "204"}, 0, "", ["d"]),
+        # The #118 incident: a deleted webhook answered 404 and nobody heard.
+        ("master", {"WEBHOOK_MASTER": "m", "WEBHOOK_MASTER_2": "m2"},
+         {"m": "404", "m2": "204"}, 1, "DISCORD_WEBHOOK_MASTER=404", ["m", "m2"]),
+        # A network error must not abort the loop before the second webhook.
+        ("feature/x", {"WEBHOOK_DEV": "d", "WEBHOOK_DEV_2": "d2"},
+         {"d": "000", "d2": "404"}, 1,
+         "DISCORD_WEBHOOK_DEV=000 DISCORD_WEBHOOK_DEV_2=404", ["d", "d2"]),
+        # No secret at all used to exit 0 without sending anything.
+        ("master", {}, {}, 1,
+         "DISCORD_WEBHOOK_MASTER=unset DISCORD_WEBHOOK_MASTER_2=unset", []),
+    ],
+)
+def test_ci_failure_discord_step_reports_undelivered_webhooks(
+    tmp_path: Path, branch, secrets, codes, expected_rc, expected_failed, expected_calls,
+):
+    step = _named_step(
+        _workflow("notify-ci-failure.yml"),
+        "notify",
+        "Notify branch-specific Discord channels on CI failure",
+    )
+    assert step["id"] == "discord"
+    fake_bin = _fake_bin(tmp_path, "curl", _FAKE_DISCORD_CURL)
+    output = tmp_path / "github-output"
+    curl_log = tmp_path / "curl.log"
+    curl_log.touch()
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "GITHUB_EVENT_PATH": str(_event_file(tmp_path, branch)),
+        "GITHUB_OUTPUT": str(output),
+        "CURL_LOG": str(curl_log),
+        **{name: "" for name in ("WEBHOOK_MASTER", "WEBHOOK_MASTER_2", "WEBHOOK_DEV", "WEBHOOK_DEV_2")},
+        **{name: f"https://discord.test/{value}" if value else "" for name, value in secrets.items()},
+        **{f"CODE_{key}": value for key, value in codes.items()},
+    }
+
+    result = subprocess.run(["bash", "-c", step["run"]], cwd=ROOT, env=env,
+                            check=False, capture_output=True, text=True)
+
+    assert result.returncode == expected_rc, result.stdout + result.stderr
+    assert output.read_text(encoding="utf-8") == f"failed={expected_failed}\n"
+    assert curl_log.read_text(encoding="utf-8").split() == [
+        f"https://discord.test/{call}" for call in expected_calls
+    ]
+    if expected_rc:
+        assert "::error title=Discord webhook delivery failed::" in result.stdout
+    if "=404" in expected_failed:
+        assert "Unknown Webhook" in result.stdout
+    assert "discord.test" not in result.stdout  # webhook URLs are never echoed
+
+
+def test_ci_failure_fallback_issue_job_is_scoped_to_issue_writes():
+    workflow = _workflow("notify-ci-failure.yml")
+    notify = workflow["jobs"]["notify"]
+    assert "permissions" not in notify  # inherits the workflow's actions: read
+    assert notify["outputs"] == {"webhook_failures": "${{ steps.discord.outputs.failed }}"}
+    fallback = workflow["jobs"]["fallback-issue"]
+    assert fallback["needs"] == "notify"
+    assert fallback["if"] == "${{ always() && needs.notify.result == 'failure' }}"
+    assert fallback["permissions"] == {"issues": "write"}
+    assert "secrets." not in json.dumps(fallback)
+
+
+_ISSUE_TITLE = "notify-ci-failure: CI の失敗を Discord に通知できていない"
+
+# The fake gh logs every call; the open-issue list switches once an issue is created.
+_FAKE_GH = """#!/bin/bash
+printf '%s\\0' "$@" | jq -Rsc 'split("\\u0000")[:-1]' >>"${GH_LOG}"
+case "$*" in
+  *--paginate*) if [ -f "${GH_STATE}" ]; then cat "${GH_LIST_AFTER}"; else cat "${GH_LIST_BEFORE}"; fi ;;
+  *"-X PATCH"*|*/comments*) echo '{}' ;;
+  *) touch "${GH_STATE}"; echo '{"number": 9}' ;;
+esac
+"""
+
+
+def _issues(*numbers: int, title: str = _ISSUE_TITLE, pr: bool = False):
+    return [
+        {"number": n, "title": title, **({"pull_request": {}} if pr else {})}
+        for n in numbers
+    ]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected_calls", "expected_issue"),
+    [
+        # First broken notification: open exactly one issue.
+        ([], _issues(9), ["create"], 9),
+        # Already open: comment on it, never open a second one.
+        (_issues(7), _issues(7), ["comment 7"], 7),
+        # Other titles and PRs with the same title are not ours.
+        (_issues(3, title="other") + _issues(4, pr=True),
+         _issues(3, title="other") + _issues(4, pr=True) + _issues(9), ["create"], 9),
+        # Two simultaneous failures both created one: converge on the oldest.
+        ([], _issues(5, 9), ["create", "comment 5", "close 9"], 5),
+        # The new issue is not listed yet but an older one is.
+        ([], _issues(5), ["create", "comment 5", "close 9"], 5),
+    ],
+)
+def test_ci_failure_fallback_issue_dedupes_to_one_open_issue(
+    tmp_path: Path, before, after, expected_calls, expected_issue,
+):
+    step = _named_step(
+        _workflow("notify-ci-failure.yml"),
+        "fallback-issue",
+        "Open or update the CI-notification-broken issue",
+    )
+    fake_bin = _fake_bin(tmp_path, "gh", _FAKE_GH)
+    gh_log = tmp_path / "gh.log"
+    gh_log.touch()
+    list_before = tmp_path / "before.json"
+    list_after = tmp_path / "after.json"
+    list_before.write_text(json.dumps(before), encoding="utf-8")
+    list_after.write_text(json.dumps(after), encoding="utf-8")
+
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "GITHUB_EVENT_PATH": str(_event_file(tmp_path)),
+            "GH_TOKEN": "test-token",
+            "GH_REPO": "owner/repository",
+            "FAILURES": "DISCORD_WEBHOOK_MASTER=404",
+            "NOTIFY_RUN_URL": "https://github.test/owner/repository/actions/runs/2",
+            "GH_LOG": str(gh_log),
+            "GH_STATE": str(tmp_path / "created"),
+            "GH_LIST_BEFORE": str(list_before),
+            "GH_LIST_AFTER": str(list_after),
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = []
+    for line in gh_log.read_text(encoding="utf-8").splitlines():
+        args = json.loads(line)
+        assert args[0] == "api"
+        if "--paginate" in args:
+            continue
+        if args[1:3] == ["-X", "PATCH"]:
+            assert "state=closed" in args
+            calls.append(f"close {args[3].rsplit('/', 1)[1]}")
+        elif args[1].endswith("/comments"):
+            body = args[args.index("-f") + 1]
+            assert "DISCORD_WEBHOOK_MASTER=404" in body
+            assert "https://github.test/owner/repository/actions/runs/1" in body
+            calls.append(f"comment {args[1].split('/')[-2]}")
+        else:
+            assert args[1] == "repos/owner/repository/issues"
+            assert f"title={_ISSUE_TITLE}" in args
+            body = next(a for a in args if a.startswith("body="))
+            assert "DISCORD_WEBHOOK_MASTER_2" in body  # tells haroin which secrets to rotate
+            assert "DISCORD_WEBHOOK_MASTER=404" in body
+            calls.append("create")
+    assert calls == expected_calls
+    assert f"recorded on issue #{expected_issue}" in result.stdout
+
+
 def test_security_findings_are_blocking():
     text = (ROOT / ".github" / "workflows" / "security.yml").read_text(encoding="utf-8")
     assert "|| true" not in text
