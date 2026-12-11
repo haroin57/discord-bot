@@ -424,7 +424,9 @@ traceback を `#bot-mcp-log`（channel_id 1522739163412168885）へ配信する�
 
 ## Shared services on the release generation（ADR-0065, #117 / #130）
 
-共有サービス・scheduler・かなえの unit を、作業ツリー `/home/ubuntu/discord-bot` から release generation（`/var/lib/discord-bot-releases/prod/current`）と `infra/systemd` の repo 管理に移す手順。haroin が root で 1 段ずつ実行する。
+共有サービス・scheduler・かなえの unit を、作業ツリー `/home/ubuntu/discord-bot` から release generation（`/var/lib/discord-bot-releases/prod/current`）と `infra/systemd` の repo 管理に移す手順。
+
+haroin が 1 段ずつ実行する。ubuntu のシェルから、root が要る行にだけ `sudo` を付ける。`crontab` / `systemctl --user` / `nc` の行は ubuntu のまま実行する（root のシェルで打つと root の crontab や user manager を触ってしまう）。
 
 各段の流れは同じ。
 1. `install`
@@ -466,7 +468,7 @@ df -h /
 
 **0-3. 現状の記録**
 ```bash
-sudo python3 -I $D > /root/pre-130-drift.txt || true
+sudo python3 -I $D | sudo tee /root/pre-130-drift.txt >/dev/null; true
 ```
 移行前なので fail が多数出るのが正常。比較用に取っておく。
 
@@ -540,21 +542,24 @@ systemctl is-active remote-opencode
 
 この 3 本は同時に移す。task 原案は hook を先にしていたが、mcp-mem0 / hook / maintenance は同じ state（BM25 / graph / policy の SQLite）を共有している。別々に移すと、古いほうが書き続けた分が失われる。
 
+先に、ubuntu の crontab から `mem0_maintenance.py` の行を消す（ubuntu のまま `crontab -e`）。残しておくと、07:00 / 19:00 に旧 state を相手に動いてしまう。代わりの timer は step 4 で入れる。
+
 止めている間（数分）は、かなえの Mem0 も応答しない。
 ```bash
+crontab -l | grep -c mem0_maintenance   # 0 になっていること
 sudo systemctl stop mem0-hook-daemon mcp-mem0-shared chromadb-server
 # 3-1. バックアップ（chroma を止めた状態で取る）
 sudo install -d -m 0700 /var/backups/kanae-pre-130
 sudo sqlite3 $OLD/.state/mem0_db/chroma.sqlite3 ".backup '/var/backups/kanae-pre-130/chroma.sqlite3'"
 sudo tar -C $OLD/.state -cf /var/backups/kanae-pre-130/mem0_db.tar mem0_db
 # 3-2. state をコピー（元は残す。ロールバックはそちらを使う）
-sudo install -d -m 0700 -o kanae-chroma -g kanae-chroma /var/lib/kanae-chroma
+sudo install -d -m 0700 /var/lib/kanae-chroma
 sudo cp -a $OLD/.state/mem0_db /var/lib/kanae-chroma/mem0_db
+sudo sqlite3 /var/lib/kanae-chroma/mem0_db/chroma.sqlite3 'PRAGMA integrity_check;'   # ok（chown の前に。root が作った -shm 等も次の chown で直る）
 sudo chown -R kanae-chroma:kanae-chroma /var/lib/kanae-chroma
 sudo install -d -m 0700 -o ubuntu -g ubuntu /var/lib/kanae-mem0
 sudo rsync -a --exclude=/mem0_db $OLD/.state/ /var/lib/kanae-mem0/state/
 sudo chown -R ubuntu:ubuntu /var/lib/kanae-mem0
-sudo sqlite3 /var/lib/kanae-chroma/mem0_db/chroma.sqlite3 'PRAGMA integrity_check;'   # ok
 # 3-3. 入れ替え
 sudo $M install chromadb-server.service mcp-mem0-shared.service mem0-hook-daemon.service
 sudo systemctl start chromadb-server && sleep 5 && curl -fsS http://127.0.0.1:8765/api/v2/heartbeat
@@ -591,16 +596,17 @@ sudo $M install kanae-mem0-maintenance.service kanae-mem0-maintenance.timer
 sudo $M install kanae-mem-pressure-alert.service kanae-mem-pressure-alert.timer
 sudo systemctl enable --now kanae-mem0-maintenance.timer kanae-mem-pressure-alert.timer
 sudo systemctl restart intervention-scheduler.timer
-crontab -e   # deploy/cron/ubuntu-ops.crontab のとおり: reaper を release のパスに変え、mem0_maintenance / mem_pressure_alert / monthly_kanae_audit の行を消す
+crontab -e   # ubuntu で。deploy/cron/ubuntu-ops.crontab のとおり: reaper を release のパスに変え、mem_pressure_alert / monthly_kanae_audit の行を消す
 ```
 
 ヘルスチェック:
 ```bash
 sudo systemctl start intervention-scheduler.service; journalctl -u intervention-scheduler -n 15 --no-pager   # "exit=0"、介入スコアが出る
 sudo systemctl start kanae-mem-pressure-alert.service; systemctl status kanae-mem-pressure-alert --no-pager | head -5   # status=0/SUCCESS
-sudo bash -c "set -a; . $C/systemd-forward.env; $R/scripts/mem_pressure_alert.sh --test"   # ops に疎通テストが届く
+sudo MEM_ALERT_ENV_FILE=$C/systemd-forward.env $R/scripts/mem_pressure_alert.sh --test   # ops に疎通テストが届く
 systemctl list-timers --all | grep -E 'intervention|kanae-mem'
 ```
+- second-opinion は agy / codex の作業ディレクトリを `/var/lib/kanae-second-opinion/state` に作る（release は読み取り専用）。step 2 のあと、実際に 1 回 SecondOpinion を使って journal にエラーが出ないことを見ておくと確実。
 - `kanae-mem0-maintenance` は次の 07:00 / 19:00 に動く。確認は `journalctl -u kanae-mem0-maintenance`（exit 2 = 汚染検知で、従来の cron と同じ意味）。
 
 ロールバック:
@@ -643,8 +649,8 @@ systemctl --user disable --now overlay-drift.timer   # 旧 overlay 用の drift 
 ```bash
 sudo python3 -I $D --compare-tree /home/ubuntu/discord-bot-kanae-prod
 #   fail=0。かなえの interim drop-in と、tree（release と kanae-prod の差）は WARN でよい
-sudo grep -rl /home/ubuntu/discord-bot/ /etc/systemd/system   # *.bak だけ
-crontab -l | grep -c '/home/ubuntu/discord-bot/'               # 0
+sudo grep -rlE '/home/ubuntu/discord-bot([^-[:alnum:]_.]|$)' /etc/systemd/system   # *.bak だけ（末尾 / の無い参照も拾う）
+crontab -l | grep -cE '/home/ubuntu/discord-bot([^-[:alnum:]_.]|$)'                 # 0（ubuntu で）
 sudo install -o root -g root -m 0644 $R/deploy/cron/unit-drift-check.cron /etc/cron.d/discord-bot-unit-drift
 ```
 
@@ -675,4 +681,4 @@ chmod 0600 /home/ubuntu/archive/discord-bot-tree-20261211.tar   # .env* を含�
   - `/var/lib/mem0-shared-overlay`
   - `/var/lib/kanae-claude-performance`
   - `/var/lib/kanae-claude-quality`
-- `/etc/systemd/system/*.new-130`（rollback 用の印）も、ここで消してよい。
+- `/etc/systemd/system/*.migrate-130`（rollback 用の記録）も、ここで消してよい。

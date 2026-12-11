@@ -124,4 +124,5 @@
 ### Follow-ups
 - kanae channel を release 化する: kanae-prod の CI（test.yml の push / pull_request 対象）、release の publish、`~/kanae-autodeploy.sh` の置き換え。そのあと fast-lane drop-in を消し、かなえを consumer（port 3004）に加える。
 - ubuntu のまま残した unit の identity 分離と、credentials の最小化（サービスごとに必要な key だけにする）。
-- #127 の retention planner でも `/proc/*/cwd` が参照している generation を保護する（drift check が restart 漏れを検出するのとは別の、もう一段の防御）。
+- #127 の retention planner でも、`/proc/*/cwd` と `/proc/*/maps` が参照している generation を保護する（drift check が restart 漏れを検出するのとは別の、もう一段の防御）。
+- Mem0 state のバックアップ。repo の `deploy/cron/backup-state.cron` と `infra/cron/mem0-backup` は、2026-12-11 時点でどちらも install されていない。中身の `scripts/backup_state.sh` / `backup_mem0.sh` も旧 tree のパスを指している。`/var/lib/kanae-chroma` と `/var/lib/kanae-mem0/state` を対象に、timer として作り直す。
