@@ -188,3 +188,37 @@ def test_wrapper_takes_lock_and_protects_rollback_pin(release, tmp_path: Path):
                              text=True, capture_output=True, check=False)
     assert applied.returncode == 0, applied.stderr
     assert _remaining(root) == {sha(4), sha(2), sha(1)}
+
+
+@pytest.mark.parametrize("hold", ["cwd", "maps"])
+def test_publisher_refuses_generation_used_by_live_process(release, tmp_path: Path, hold):
+    root, units = release
+    target = root / "generations" / sha(3)
+    script = (
+        "import mmap, sys, time\n"
+        "f = open(sys.argv[1], 'rb')\n"
+        "m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\n"
+        "f.close()\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    if hold == "cwd":
+        command = ["python3", "-c", "print('ready', flush=True); import time; time.sleep(60)"]
+        cwd = target / "src"
+    else:
+        command = ["python3", "-c", script, str(target / "src" / "main.py")]
+        cwd = tmp_path
+    holder = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout is not None and holder.stdout.readline() == "ready\n"
+        refused = _publisher_prune(root, units, sha(3))
+        assert refused.returncode == 4
+        assert "in use by a live process" in refused.stderr
+        assert f"pid {holder.pid} {hold}" in refused.stderr
+        assert target.is_dir()
+    finally:
+        holder.kill()
+        holder.wait()
+    released = _publisher_prune(root, units, sha(3))
+    assert released.returncode == 0, released.stderr
+    assert not target.exists()

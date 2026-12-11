@@ -121,6 +121,51 @@ if not actual or actual != expected:
 PY
 }
 
+generation_users() {
+    # Print the first live process whose cwd, exe, root or a mapped file is
+    # inside the generation; exit 0 only when none is found. As root every
+    # process is readable, so an unreadable one fails closed. Test mode runs
+    # unprivileged and can only see its own processes.
+    python3 - "$1" "${RELEASE_PUBLISHER_TEST_MODE:-0}" <<'PY'
+import os
+import sys
+
+generation, test_mode = sys.argv[1].rstrip("/"), sys.argv[2] == "1"
+prefix = generation + "/"
+
+
+def inside(path: str) -> bool:
+    path = path.removesuffix(" (deleted)")
+    return path == generation or path.startswith(prefix)
+
+
+for pid in sorted(name for name in os.listdir("/proc") if name.isdigit()):
+    base = f"/proc/{pid}"
+    try:
+        for link in ("cwd", "exe", "root"):
+            try:
+                target = os.readlink(f"{base}/{link}")
+            except FileNotFoundError:
+                continue  # kernel thread or zombie
+            if inside(target):
+                print(f"pid {pid} {link} -> {target}")
+                raise SystemExit(1)
+        with open(f"{base}/maps", encoding="utf-8", errors="replace") as maps:
+            for line in maps:
+                fields = line.split(None, 5)
+                if len(fields) == 6 and inside(fields[5].rstrip("\n")):
+                    print(f"pid {pid} maps {fields[5].strip()}")
+                    raise SystemExit(1)
+    except (FileNotFoundError, ProcessLookupError):
+        continue  # exited during the scan
+    except PermissionError:
+        if test_mode:
+            continue
+        print(f"pid {pid} is unreadable")
+        raise SystemExit(1)
+PY
+}
+
 case "${1:-}" in
     publish)
         [[ "$#" -eq 6 ]] || exit 2
@@ -239,6 +284,12 @@ case "${1:-}" in
                 exit 4
             fi
         done
+        # A consumer that was not restarted after a deploy may still run
+        # from this generation; deleting it would pull files from under it.
+        if ! in_use="$(generation_users "${generation}")"; then
+            echo "[publisher] refusing to prune ${sha}: in use by a live process (${in_use:-scan failed})" >&2
+            exit 4
+        fi
         # Rename first so no partially deleted directory ever carries a SHA
         # name, then delete. Leftovers from an interrupted prune are swept.
         doomed="${generations_real}/.${sha}.pruning.$$"
