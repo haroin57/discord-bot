@@ -16,6 +16,12 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from services.claude_api.subprocess_runner import (
+    SubprocessDeadlineExceeded,
+    deadline_after,
+    run_subprocess,
+)
+
 logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +30,12 @@ VI_PYTHON = Path(sys.executable)
 LOG_FILE = Path(os.environ.get("BOT_STATE_DIR", str(REPO_ROOT / ".state"))) / "intervention_alert.log"
 
 INTERVAL_MINUTES = 30
+# intervention_alert.py の実行上限 (issue #124)。offload の oneshot unit
+# (TimeoutStartSec=180) より短くし、systemd に殺される前にこちらで process
+# group ごと kill → reap → ログを残す。daemon モードでは hang しても次の tick へ進む。
+CHECK_TIMEOUT_S = 150.0
+# coreutils timeout(1) と同じ「時間切れ」終了コード
+TIMEOUT_EXIT_CODE = 124
 
 
 async def run_intervention_check() -> int:
@@ -36,17 +48,23 @@ async def run_intervention_check() -> int:
         return 127
 
     logger.info("intervention check: starting")
-    proc = await asyncio.create_subprocess_exec(
-        str(VI_PYTHON),
-        str(ALERT_SCRIPT),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=str(REPO_ROOT),
-    )
-    stdout, stderr = await proc.communicate()
-    exit_code = proc.returncode or 0
-    stdout_text = stdout.decode("utf-8", errors="replace") if stdout else ""
-    stderr_text = stderr.decode("utf-8", errors="replace") if stderr else ""
+    try:
+        result = await run_subprocess(
+            [str(VI_PYTHON), str(ALERT_SCRIPT)],
+            deadline=deadline_after(CHECK_TIMEOUT_S),
+            env=os.environ.copy(),
+            cwd=str(REPO_ROOT),
+            label="intervention_alert",
+        )
+    except SubprocessDeadlineExceeded:
+        logger.error(f"intervention check: timed out after {CHECK_TIMEOUT_S:.0f}s")
+        exit_code = TIMEOUT_EXIT_CODE
+        stdout_text = ""
+        stderr_text = f"timed out after {CHECK_TIMEOUT_S:.0f}s\n"
+    else:
+        exit_code = result.returncode or 0
+        stdout_text = result.stdout
+        stderr_text = result.stderr
     logger.info(f"intervention check: exit={exit_code}")
     if stdout_text:
         logger.info(f"intervention stdout:\n{stdout_text}")

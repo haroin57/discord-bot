@@ -62,6 +62,10 @@ class ProcessCleanupPermissionError(ProcessOwnershipError):
     """The owned process group could not be inspected or signalled."""
 
 
+class _LeaderReapedBeforeFence(ProcessOwnershipError):
+    """The spawned leader exited and was reaped before procfs could be read."""
+
+
 @dataclass(frozen=True, slots=True)
 class SubprocessResult:
     returncode: int | None
@@ -94,6 +98,13 @@ _PROCESS_GROUP_FENCES: weakref.WeakKeyDictionary[
     ProcessGroupFence,
 ] = weakref.WeakKeyDictionary()
 _PROCFS_ROOT = Path("/proc")
+# Generation marker for a leader that asyncio's child watcher reaped before the
+# spawn-time procfs read (a fast-exiting command such as ``rg`` on a small
+# tree).  It never equals a real procfs starttime, so any live process holding
+# that pid afterwards is treated as reuse and fails closed.  Remaining members
+# of the group are still ours: the kernel does not recycle a pid while it is
+# in use as a pgid/sid, and start_new_session made pgid == sid == pid.
+_REAPED_BEFORE_FENCE = "reaped-before-fence"
 
 
 def _read_process_identity(pid: int) -> _ProcfsProcessIdentity | None:
@@ -159,7 +170,7 @@ def _attach_process_group_fence(
     if os.name == "posix":
         identity = _read_process_identity(pid)
         if identity is None:
-            raise ProcessOwnershipError(
+            raise _LeaderReapedBeforeFence(
                 f"process {pid} exited before ownership fencing"
             )
         pgid = identity.pgid
@@ -256,6 +267,17 @@ async def spawn_process(
     )
     try:
         _attach_process_group_fence(process)
+    except _LeaderReapedBeforeFence:
+        # The leader already ran to completion; output is still buffered in
+        # the pipes. Record a fence that can only authorize signalling the
+        # leftover group members (see _REAPED_BEFORE_FENCE).
+        await process.wait()
+        _PROCESS_GROUP_FENCES[process] = ProcessGroupFence(
+            pid=process.pid,
+            pgid=process.pid,
+            generation=_REAPED_BEFORE_FENCE,
+            session_id=process.pid,
+        )
     except BaseException:
         # A failed generation fence cannot authorize even a cleanup signal.
         # Reap only a process that has already exited; otherwise fail closed.
