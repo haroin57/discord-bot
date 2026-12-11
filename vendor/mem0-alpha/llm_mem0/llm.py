@@ -14,6 +14,8 @@ import asyncio
 import json
 import logging
 import math
+import time
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -45,6 +47,48 @@ async def complete_text(
     if not isinstance(text, str):
         raise TypeError("helper completion must be text")
     return text
+
+
+# A 429 that carries no Retry-After still means "stop hammering": wait this
+# long before the batch is offered to the provider again.
+RATE_LIMIT_FALLBACK_S = 30.0
+_RETRY_AFTER_CAP_S = 3600.0
+
+
+def retry_after_hint(exc: BaseException) -> float | None:
+    """Seconds the provider asked us to wait before retrying, if any.
+
+    Reads ``retry-after-ms`` / ``retry-after`` (delta-seconds or HTTP-date)
+    from the ``response`` of an Anthropic/OpenAI SDK ``APIStatusError``. A
+    429 without a usable header yields :data:`RATE_LIMIT_FALLBACK_S`; any
+    other error without one yields ``None``. The result is capped at an hour.
+    """
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    seconds = None
+    try:
+        ms = headers.get("retry-after-ms") if headers is not None else None
+        raw = headers.get("retry-after") if headers is not None else None
+    except Exception:
+        ms = raw = None
+    if ms is not None:
+        try:
+            seconds = float(ms) / 1000.0
+        except (TypeError, ValueError):
+            pass
+    if seconds is None and raw is not None:
+        try:
+            seconds = float(raw)
+        except (TypeError, ValueError):
+            try:
+                seconds = parsedate_to_datetime(str(raw)).timestamp() - time.time()
+            except (TypeError, ValueError, IndexError, OverflowError):
+                pass
+    if seconds is not None and (not math.isfinite(seconds) or seconds < 0):
+        seconds = None
+    status = getattr(exc, "status_code", None)
+    if seconds is None and status == 429:
+        seconds = RATE_LIMIT_FALLBACK_S
+    return None if seconds is None else min(seconds, _RETRY_AFTER_CAP_S)
 
 
 def escape_braces(text: str, *, limit: int | None = None) -> str:
