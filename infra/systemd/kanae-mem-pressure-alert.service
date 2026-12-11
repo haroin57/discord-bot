@@ -1,0 +1,42 @@
+# Managed in the repo: infra/systemd/kanae-mem-pressure-alert.service (ADR-0065).
+# Replaces ubuntu's 5-minute crontab line, which ran the script from the
+# retired working tree and read the webhook from a dotenv file next to it.
+[Unit]
+Description=Memory pressure alert (PSI + MemAvailable) to the ops webhook
+
+[Service]
+Type=oneshot
+User=kanae-mem-alert
+DynamicUser=yes
+WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
+# SYSTEMD_WEBHOOK_URL (the same ops webhook kanae-systemd-forward uses).
+EnvironmentFile=/etc/discord-bot/credentials/systemd-forward.env
+# The cooldown stamp lives in $XDG_STATE_HOME/discord-bot/mem_alert.last.
+Environment=XDG_STATE_HOME=/var/lib/kanae-mem-alert
+StateDirectory=kanae-mem-alert
+StateDirectoryMode=0700
+ExecStart=/var/lib/discord-bot-releases/prod/current/src/scripts/mem_pressure_alert.sh
+TimeoutStartSec=60
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kanae-mem-pressure-alert
+UMask=0077
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=

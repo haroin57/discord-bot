@@ -612,21 +612,43 @@ def test_oracle_child_requires_dedicated_environment_secret(tmp_path: Path):
     assert "OPENAI_API_KEY must be injected" in result.stderr
 
 
+# Units that still run as ubuntu because they need ubuntu's HOME (Claude OAuth
+# kept fresh by Claude Code, volta node tools, agy/codex logins, code outside
+# this repo) or act for the admins (かなえ). ADR-0065. This list may only
+# shrink: a new unit gets its own identity.
+HOME_BOUND_UBUNTU_UNITS = {
+    "mcp-mem0-shared.service",
+    "mem0-hook-daemon.service",
+    "kanae-mem0-maintenance.service",
+    "mcp-second-opinion-shared.service",
+    "mcp-oracle-shared.service",
+    "mcp-inshi-vault-shared.service",
+    "mcp-x-scraper-shared.service",
+    "remote-opencode.service",
+    "discord-bot-kanae-claude.service",
+}
+
+
 def test_systemd_units_use_service_secrets_and_hardening():
     expected_env = {
         ROOT / "deploy/systemd/discord-bot.service": "discord-bot.env",
         ROOT / "deploy/systemd/discord-bot-dev.service": "discord-bot-dev.env",
         ROOT / "deploy/systemd/hermes-discord-codex.service": "hermes-discord.env",
-        ROOT / "deploy/systemd/vi-signal-scheduler.service": "vi-signal.env",
-        ROOT / "deploy/systemd/intervention-scheduler.service": "intervention.env",
-        ROOT / "deploy/systemd/remote-opencode.service": "remote-opencode.env",
+        ROOT / "infra/systemd/intervention-scheduler.service": "intervention.env",
+        ROOT / "infra/systemd/remote-opencode.service": "remote-opencode.env",
         ROOT / "infra/systemd/mcp-mem0-shared.service": "mcp-mem0.env",
+        ROOT / "infra/systemd/mem0-hook-daemon.service": "mcp-mem0.env",
+        ROOT / "infra/systemd/kanae-mem0-maintenance.service": "mcp-mem0.env",
         ROOT / "infra/systemd/mcp-oracle-shared.service": "mcp-oracle.env",
         ROOT
         / "infra/systemd/mcp-second-opinion-shared.service": "mcp-second-opinion.env",
         ROOT / "infra/systemd/mcp-x-scraper-shared.service": "mcp-x-scraper.env",
         ROOT / "infra/systemd/kanae-mcp-forward.service": "mcp-forward.env",
         ROOT / "infra/systemd/kanae-systemd-forward.service": "systemd-forward.env",
+        ROOT / "infra/systemd/kanae-mem-pressure-alert.service": "systemd-forward.env",
+        ROOT
+        / "infra/systemd/discord-bot-journal-forward.service": "journal-forward.env",
+        ROOT / "infra/systemd/discord-bot-kanae-claude.service": "kanae-claude.env",
         ROOT / "infra/systemd/discord-bot-autodeploy.service": "deploy.env",
         ROOT / "infra/systemd/discord-bot-dev-autodeploy.service": "deploy.env",
     }
@@ -634,9 +656,12 @@ def test_systemd_units_use_service_secrets_and_hardening():
     for unit, env_name in expected_env.items():
         text = unit.read_text(encoding="utf-8")
         assert f"EnvironmentFile=/etc/discord-bot/credentials/{env_name}" in text
-        assert not re.search(r"^User=ubuntu$", text, re.MULTILINE)
-        assert "ProtectSystem=strict" in text
-        assert "ProtectHome=read-only" in text
+        assert "NoNewPrivileges=yes" in text or "autodeploy" in unit.name
+        if unit.name in HOME_BOUND_UBUNTU_UNITS:
+            continue
+        assert not re.search(r"^User=ubuntu$", text, re.MULTILINE), unit.name
+        assert "ProtectSystem=strict" in text, unit.name
+        assert re.search(r"^ProtectHome=(read-only|yes)$", text, re.MULTILINE), unit.name
 
 
 def test_runtime_units_have_distinct_uids_and_bot_cannot_write_checkout():
@@ -649,12 +674,14 @@ def test_runtime_units_have_distinct_uids_and_bot_cannot_write_checkout():
     for unit in runtime_units:
         text = unit.read_text(encoding="utf-8")
         match = re.search(r"^User=(.+)$", text, re.MULTILINE)
-        if match:
-            assert match.group(1) != "ubuntu"
-            users[unit.name] = match.group(1)
+        assert match, f"{unit.name} must name its user"
+        if match.group(1) == "ubuntu":
+            assert unit.name in HOME_BOUND_UBUNTU_UNITS, unit.name
+            continue
+        users[unit.name] = match.group(1)
     assert users["discord-bot.service"] == "kanae-bot"
     assert users["discord-bot-dev.service"] == "kanae-bot-dev"
-    assert users["mcp-mem0-shared.service"] == "kanae-mem0"
+    assert users["chromadb-server.service"] == "kanae-chroma"
     assert len(set(users.values())) == len(users)
     bot_unit = (ROOT / "deploy/systemd/discord-bot.service").read_text(encoding="utf-8")
     read_write_line = next(
@@ -665,7 +692,7 @@ def test_runtime_units_have_distinct_uids_and_bot_cannot_write_checkout():
     assert "Environment=BOT_STATE_DIR=/var/lib/kanae-bot/state" in bot_unit
     for unit in runtime_units:
         text = unit.read_text(encoding="utf-8")
-        if "/home/ubuntu" in text:
+        if "/home/ubuntu" in text and unit.name not in HOME_BOUND_UBUNTU_UNITS:
             assert "kanae-code" in text
         assert "kanae-state" not in text
 
@@ -688,17 +715,18 @@ def test_state_writers_use_private_service_directories():
         ROOT
         / "deploy/systemd/hermes-discord-codex.service": "/var/lib/kanae-hermes/state",
         ROOT
-        / "deploy/systemd/vi-signal-scheduler.service": "/var/lib/kanae-vi-signal/state",
-        ROOT
-        / "deploy/systemd/intervention-scheduler.service": "/var/lib/kanae-intervention/state",
+        / "infra/systemd/intervention-scheduler.service": "/var/lib/kanae-intervention/state",
         ROOT / "infra/systemd/mcp-mem0-shared.service": "/var/lib/kanae-mem0/state",
+        ROOT / "infra/systemd/mem0-hook-daemon.service": "/var/lib/kanae-mem0/state",
+        ROOT / "infra/systemd/kanae-mem0-maintenance.service": "/var/lib/kanae-mem0/state",
         ROOT
         / "infra/systemd/mcp-second-opinion-shared.service": "/var/lib/kanae-second-opinion/state",
+        ROOT / "infra/systemd/discord-bot-kanae-claude.service": "/var/lib/kanae-claude-state",
     }
     for unit, state_dir in expected.items():
         text = unit.read_text(encoding="utf-8")
         assert f"Environment=BOT_STATE_DIR={state_dir}" in text
-        assert "/home/ubuntu/discord-bot/.state " not in text
+        assert "/home/ubuntu/discord-bot/.state" not in text
         assert "SupplementaryGroups=kanae-state" not in text
         if "scheduler.service" in unit.name:
             assert (
@@ -1139,24 +1167,30 @@ def test_release_consumer_units_share_generation_and_health_ports_are_unique():
     prod_units = [
         ROOT / "infra/systemd/chromadb-server.service",
         ROOT / "infra/systemd/mcp-mem0-shared.service",
+        ROOT / "infra/systemd/mem0-hook-daemon.service",
         ROOT / "infra/systemd/mcp-second-opinion-shared.service",
         ROOT / "infra/systemd/mcp-oracle-shared.service",
-        ROOT / "deploy/systemd/vi-signal-scheduler.service",
-        ROOT / "deploy/systemd/intervention-scheduler.service",
+        ROOT / "infra/systemd/mcp-inshi-vault-shared.service",
+        ROOT / "infra/systemd/intervention-scheduler.service",
+        ROOT / "infra/systemd/kanae-mem0-maintenance.service",
+        ROOT / "infra/systemd/kanae-mem-pressure-alert.service",
         ROOT / "deploy/systemd/hermes-discord-codex.service",
         ROOT / "deploy/systemd/discord-bot.service",
         ROOT / "infra/systemd/kanae-mcp-forward.service",
         ROOT / "infra/systemd/kanae-systemd-forward.service",
+        ROOT / "infra/systemd/discord-bot-journal-forward.service",
+        ROOT / "infra/systemd/discord-bot-kanae-claude.service",
     ]
     for unit in prod_units:
         text = unit.read_text(encoding="utf-8")
         assert "/var/lib/discord-bot-releases/prod/current/" in text
         assert "current-venv" not in text
+        assert "/generations/" not in text, f"{unit.name} pins a generation"
 
     health_units = {
         ROOT / "deploy/systemd/discord-bot.service": "3002",
         ROOT / "deploy/systemd/discord-bot-dev.service": "3003",
-        ROOT / "deploy/systemd/hermes-discord-codex.service": "3004",
+        ROOT / "deploy/systemd/hermes-discord-codex.service": "3005",
     }
     ports: list[str] = []
     for unit, expected in health_units.items():
@@ -1173,6 +1207,14 @@ def test_release_consumer_units_share_generation_and_health_ports_are_unique():
         assert text.index("EnvironmentFile=") < text.index(
             f"Environment=WEB_API_PORT={expected}"
         )
+    # かなえ uses the code defaults for the OAuth paths (her HOME is
+    # /home/ubuntu) and for failover (off), so her unit does not repeat them.
+    kanae = (ROOT / "infra/systemd/discord-bot-kanae-claude.service").read_text(
+        encoding="utf-8"
+    )
+    assert "Environment=WEB_API_PORT=3004" in kanae
+    assert "TimeoutStopSec=1980s" in kanae
+    ports.append("3004")
     assert len(ports) == len(set(ports))
 
 

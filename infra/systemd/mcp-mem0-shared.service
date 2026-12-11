@@ -1,29 +1,37 @@
+# Managed in the repo: infra/systemd/mcp-mem0-shared.service (ADR-0065).
+# Install and roll back only with deploy/RUNBOOK.md "Shared services on the
+# release generation". scripts/unit_drift_check.py compares the installed copy
+# with this file.
 [Unit]
 # Shared streamable-HTTP mem0 MCP. One daemon that every parallel Claude Code
 # session connects to over 127.0.0.1:8013/mcp, instead of each `claude` CLI
-# spawning its own ~280MB stdio child. (Phase 1.5 stdio dedup.)
+# spawning its own stdio child. (Phase 1.5 stdio dedup.)
 Description=Shared MCP: mem0 (streamable HTTP, :8013)
-Documentation=file:///home/ubuntu/discord-bot/CLAUDE.md
+Documentation=file:///var/lib/discord-bot-releases/prod/current/src/.claude/adr/0065-shared-services-on-release-generation.md
 After=network-online.target chromadb-server.service
 Wants=network-online.target
-# mem0 reads/writes the ChromaDB served by chromadb-server; prefer it up first.
-After=chromadb-server.service
 
 [Service]
 Type=simple
-User=kanae-mem0
-Group=kanae-mem0
-SupplementaryGroups=kanae-code
+# Stays on ubuntu for now (ADR-0065): Mem0's LLM calls read the OAuth file
+# that ubuntu's Claude Code keeps fresh (~/.claude/.credentials.json, read with
+# OAUTH_NO_REFRESH=1). A dedicated identity needs its own refreshable token.
+User=ubuntu
+Group=ubuntu
 WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
 EnvironmentFile=/etc/discord-bot/credentials/mcp-mem0.env
-Environment=HOME=/var/lib/kanae-mem0
-Environment=BOT_STATE_DIR=/var/lib/kanae-mem0/state
+Environment=HOME=/home/ubuntu
 Environment=MCP_HTTP_PORT=8013
 Environment=PYTHON_DOTENV_DISABLED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# Shared with mem0-hook-daemon and kanae-mem0-maintenance: BM25 / graph /
+# canonical / policy SQLite files that belong to the shared Mem0 collection.
+Environment=BOT_STATE_DIR=/var/lib/kanae-mem0/state
+# Retrieval v1 on the plain path (was drop-in 50-mem0-retrieval-v1.conf).
+Environment=MEM0_RETRIEVAL_MODE=v1
 StateDirectory=kanae-mem0 kanae-mem0/state
 StateDirectoryMode=0700
-CacheDirectory=kanae-mem0
-CacheDirectoryMode=0700
 ExecStart=/var/lib/discord-bot-releases/prod/current/venv/bin/python /var/lib/discord-bot-releases/prod/current/src/mcp_mem0_server.py
 Restart=always
 RestartSec=5
@@ -33,33 +41,22 @@ KillMode=control-group
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=mcp-mem0-shared
-UMask=0007
+UMask=0077
 
-# Resource caps. MemoryHigh = soft (cgroup reclaim pressure), MemoryMax = hard
-# kill. mem0 loads embeddings + the mem0 client; ~280MB observed as stdio child.
-MemoryHigh=300M
-MemoryMax=450M
+# v1 keeps an association index of all facts in-process; ~295MiB steady state
+# hit the old MemoryHigh=300M (was drop-in 60-memory.conf).
+MemoryHigh=400M
+MemoryMax=550M
 LimitNOFILE=4096
 
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/var/lib/kanae-mem0 /var/cache/kanae-mem0
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
-ProtectKernelLogs=yes
 ProtectControlGroups=yes
-ProtectHostname=yes
-ProtectClock=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-RestrictNamespaces=yes
-RestrictSUIDSGID=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=no
 RestrictRealtime=yes
 SystemCallArchitectures=native
-CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target

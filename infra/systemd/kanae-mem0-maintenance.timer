@@ -1,0 +1,12 @@
+# Managed in the repo: infra/systemd/kanae-mem0-maintenance.timer (ADR-0065).
+[Unit]
+Description=Mem0 maintenance twice a day (07:00 and 19:00 JST)
+
+[Timer]
+OnCalendar=*-*-* 07,19:00:00 Asia/Tokyo
+Unit=kanae-mem0-maintenance.service
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

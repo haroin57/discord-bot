@@ -1,0 +1,42 @@
+# Managed in the repo: infra/systemd/kanae-mem0-maintenance.service (ADR-0065).
+# Replaces ubuntu's 07:00/19:00 crontab line that ran mem0_maintenance.py from
+# the retired working tree, so the job runs the release generation's code with the shared Mem0
+# credentials and state, which cron (ubuntu, no access to
+# /etc/discord-bot/credentials) could not.
+[Unit]
+Description=Mem0 maintenance: taxonomy backfill, consolidation, compact report (shared collection)
+After=network-online.target chromadb-server.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Same identity, credentials and state as mcp-mem0-shared (ADR-0065).
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
+EnvironmentFile=/etc/discord-bot/credentials/mcp-mem0.env
+Environment=HOME=/home/ubuntu
+Environment=PYTHON_DOTENV_DISABLED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=BOT_STATE_DIR=/var/lib/kanae-mem0/state
+StateDirectory=kanae-mem0 kanae-mem0/state
+StateDirectoryMode=0700
+ExecStart=/var/lib/discord-bot-releases/prod/current/venv/bin/python /var/lib/discord-bot-releases/prod/current/src/scripts/mem0_maintenance.py
+# backfill 900s + consolidate 2400s + compact 300s, plus margin.
+TimeoutStartSec=4000
+# Exit 2 = the compact step flagged other-speaker contamination. Keep it a
+# failure so kanae-systemd-forward reports it.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kanae-mem0-maintenance
+UMask=0077
+
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native

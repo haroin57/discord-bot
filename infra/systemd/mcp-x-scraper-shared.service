@@ -1,3 +1,7 @@
+# Managed in the repo: infra/systemd/mcp-x-scraper-shared.service (ADR-0065).
+# Install and roll back only with deploy/RUNBOOK.md "Shared services on the
+# release generation". scripts/unit_drift_check.py compares the installed copy
+# with this file.
 [Unit]
 # Shared streamable-HTTP x-scraper MCP (FastMCP native HTTP) on
 # 127.0.0.1:8016/mcp. One daemon for all parallel Claude Code sessions instead
@@ -8,20 +12,16 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=kanae-x-scraper
-Group=kanae-x-scraper
-SupplementaryGroups=kanae-code
+User=ubuntu
+Group=ubuntu
 # x-scraper lives outside the repo (free-code); its server adds ./src to
 # sys.path relative to the file, so WorkingDirectory is its own root.
 WorkingDirectory=/home/ubuntu/free-code/x-scraper
-Environment=HOME=/var/lib/kanae-x-scraper
+Environment=HOME=/home/ubuntu
 Environment=MCP_HTTP_PORT=8016
-Environment=PYTHON_DOTENV_DISABLED=1
+# Was the retired working tree's .env (ADR-0065). The server itself lives in
+# free-code, outside this repository.
 EnvironmentFile=/etc/discord-bot/credentials/mcp-x-scraper.env
-StateDirectory=kanae-x-scraper
-StateDirectoryMode=0700
-CacheDirectory=kanae-x-scraper
-CacheDirectoryMode=0700
 ExecStart=/home/ubuntu/free-code/x-scraper/.venv/bin/python /home/ubuntu/free-code/x-scraper/mcp_server.py
 Restart=always
 RestartSec=5
@@ -29,32 +29,21 @@ KillMode=control-group
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=mcp-x-scraper-shared
-UMask=0077
 
 # Resource caps. ~59MB observed as stdio child; scraping spins up async HTTP.
 MemoryHigh=200M
 MemoryMax=300M
 LimitNOFILE=4096
 
+# Light hardening.
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/var/lib/kanae-x-scraper /var/cache/kanae-x-scraper
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
-ProtectKernelLogs=yes
 ProtectControlGroups=yes
-ProtectHostname=yes
-ProtectClock=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-RestrictNamespaces=yes
-RestrictSUIDSGID=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=no
 RestrictRealtime=yes
 SystemCallArchitectures=native
-CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target

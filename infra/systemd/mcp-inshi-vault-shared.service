@@ -1,0 +1,46 @@
+# Managed in the repo: infra/systemd/mcp-inshi-vault-shared.service (ADR-0065).
+# Install and roll back only with deploy/RUNBOOK.md "Shared services on the
+# release generation". scripts/unit_drift_check.py compares the installed copy
+# with this file.
+[Unit]
+# Shared streamable-HTTP inshi-vault MCP. One daemon on 127.0.0.1:8017/mcp
+# for the Discord bot and all parallel VPS Claude Code sessions.
+Description=Shared MCP: inshi-vault (streamable HTTP, :8017)
+Documentation=file:///home/ubuntu/inshi-vault/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The server code and its git-tracked data live in /home/ubuntu/inshi-vault
+# (a separate repository). Only the interpreter (mcp + pydantic) comes from the
+# release venv; it used to come from the retired working tree's venv.
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/inshi-vault
+Environment=HOME=/home/ubuntu
+Environment=MCP_HTTP_PORT=8017
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/var/lib/discord-bot-releases/prod/current/venv/bin/python /home/ubuntu/inshi-vault/tools/inshi_vault_mcp_server.py
+Restart=always
+RestartSec=5
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mcp-inshi-vault-shared
+
+MemoryHigh=150M
+MemoryMax=250M
+LimitNOFILE=4096
+
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

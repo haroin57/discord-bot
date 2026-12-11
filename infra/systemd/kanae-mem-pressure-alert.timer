@@ -1,0 +1,12 @@
+# Managed in the repo: infra/systemd/kanae-mem-pressure-alert.timer (ADR-0065).
+[Unit]
+Description=Memory pressure check every 5 minutes
+
+[Timer]
+OnCalendar=*:0/5
+Unit=kanae-mem-pressure-alert.service
+Persistent=false
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

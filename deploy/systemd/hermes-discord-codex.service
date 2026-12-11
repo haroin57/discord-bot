@@ -24,7 +24,8 @@ Environment=R2_ARCHIVE_WRANGLER_BIN=/home/ubuntu/.volta/tools/image/packages/wra
 Environment=PYTHON_DOTENV_DISABLED=1
 Environment=BOT_KEYWORDS=
 Environment=WEB_API_HOST=127.0.0.1
-Environment=WEB_API_PORT=3004
+# 3004 belongs to discord-bot-kanae-claude (ADR-0065).
+Environment=WEB_API_PORT=3005
 Environment=OAUTH_PRIMARY_CREDENTIALS_PATH=/var/lib/kanae-hermes/.claude/.credentials.json
 Environment=OAUTH_FAILOVER_CREDENTIALS_PATH=/var/lib/kanae-hermes/.claude/.credentials-failover.json
 Environment=OAUTH_FAILOVER_ENABLED=false

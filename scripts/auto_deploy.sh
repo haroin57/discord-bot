@@ -29,8 +29,8 @@ if [[ "${ENV}" == "prod" ]]; then
         RELEASE_READY_PORTS="${AUTO_DEPLOY_READY_PORTS:-3002}"
         RELEASE_LIVENESS_URLS="${AUTO_DEPLOY_LIVENESS_URLS:-}"
     else
-        RELEASE_CONSUMERS="${AUTO_DEPLOY_CONSUMERS:-chromadb-server mcp-mem0-shared mcp-second-opinion-shared mcp-oracle-shared vi-signal-scheduler intervention-scheduler hermes-discord-codex discord-bot kanae-mcp-forward kanae-systemd-forward}"
-        RELEASE_READY_PORTS="${AUTO_DEPLOY_READY_PORTS:-3004 3002}"
+        RELEASE_CONSUMERS="${AUTO_DEPLOY_CONSUMERS:-chromadb-server mcp-mem0-shared mem0-hook-daemon mcp-second-opinion-shared mcp-oracle-shared mcp-inshi-vault-shared discord-bot kanae-mcp-forward kanae-systemd-forward discord-bot-journal-forward}"
+        RELEASE_READY_PORTS="${AUTO_DEPLOY_READY_PORTS:-3002}"
         RELEASE_LIVENESS_URLS="${AUTO_DEPLOY_LIVENESS_URLS:-http://127.0.0.1:8765/api/v2/heartbeat}"
     fi
 else
@@ -102,8 +102,8 @@ validate_deploy_identity() {
                 expected_liveness=""
                 ;;
             full)
-                expected_consumers="chromadb-server mcp-mem0-shared mcp-second-opinion-shared mcp-oracle-shared vi-signal-scheduler intervention-scheduler hermes-discord-codex discord-bot kanae-mcp-forward kanae-systemd-forward"
-                expected_ports="3004 3002"
+                expected_consumers="chromadb-server mcp-mem0-shared mem0-hook-daemon mcp-second-opinion-shared mcp-oracle-shared mcp-inshi-vault-shared discord-bot kanae-mcp-forward kanae-systemd-forward discord-bot-journal-forward"
+                expected_ports="3002"
                 expected_liveness="http://127.0.0.1:8765/api/v2/heartbeat"
                 ;;
             *) return 1 ;;

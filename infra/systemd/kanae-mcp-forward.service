@@ -1,26 +1,33 @@
+# Managed in the repo: infra/systemd/kanae-mcp-forward.service (ADR-0065).
+# Install and roll back only with deploy/RUNBOOK.md "Shared services on the
+# release generation". scripts/unit_drift_check.py compares the installed copy
+# with this file.
 [Unit]
 Description=Forward shared-MCP daemon errors (WARNING+/traceback) to Discord webhook
 After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
-ExecStart=/var/lib/discord-bot-releases/prod/current/venv/bin/python /var/lib/discord-bot-releases/prod/current/src/scripts/mcp_log_forward.py
-EnvironmentFile=/etc/discord-bot/credentials/mcp-forward.env
 User=kanae-mcp-forward
-Group=kanae-mcp-forward
-SupplementaryGroups=systemd-journal kanae-code
-Environment=HOME=/var/lib/kanae-mcp-forward
-StateDirectory=kanae-mcp-forward
-StateDirectoryMode=0700
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
+EnvironmentFile=/etc/discord-bot/credentials/mcp-forward.env
+ExecStart=/var/lib/discord-bot-releases/prod/current/venv/bin/python -I -B -u /var/lib/discord-bot-releases/prod/current/src/scripts/mcp_log_forward.py
 Restart=always
 RestartSec=10
-MemoryMax=100M
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kanae-mcp-forward
 UMask=0077
+MemoryMax=100M
+
+# Stateless stdlib forwarder: a dynamic UID that can read the journal and
+# nothing else (it used to run as ubuntu from the retired working tree).
+DynamicUser=yes
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
