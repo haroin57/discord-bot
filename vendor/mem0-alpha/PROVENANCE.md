@@ -81,3 +81,17 @@ ungrounded/invalid item is dropped — never stored — with `status=ok` and a
 positional `BatchLease(...)` construction are unchanged.
 `SNAPSHOT.sha256` re-pins only the files changed here; the pre-existing drift
 of `client.py`, `dedup.py`, `search.py` and `settings.py` is left as found.
+
+The sixth quality patch set is `0.3.2+botquality.6` (2026-12-11, issue #121).
+It changes no runtime behaviour; it makes an installed package traceable to its
+source. `llm_mem0/_tree_digest.py` (stdlib only) defines a content digest of
+the packaged source (`pyproject.toml`, `setup.py`, and the `llm_mem0` `.py`
+files and `py.typed`, excluding caches and the generated module). The new
+`setup.py` only extends `build_py` to write `llm_mem0/_build_info.py`
+(`VERSION`, `SOURCE_DIGEST`, `DIGEST_ALGORITHM`) into the build directory, so
+every wheel records the digest of the source it was built from; the source
+tree is not modified. All metadata stays in `pyproject.toml`. The bot compares
+this with its checkout at startup and reports `vendor_drift` (ADR-0065).
+`SNAPSHOT.sha256` adds the two new files and re-pins `pyproject.toml`; the
+pre-existing drift of `client.py`, `dedup.py`, `search.py` and `settings.py`
+is still left as found.
