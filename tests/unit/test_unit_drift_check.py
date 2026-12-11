@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -14,7 +13,6 @@ ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("unit_drift_check", ROOT / "scripts" / "unit_drift_check.py")
 assert _spec and _spec.loader
 udc = importlib.util.module_from_spec(_spec)
-sys.modules.setdefault("unit_drift_check", udc)  # dataclasses resolve the module by name
 _spec.loader.exec_module(udc)
 
 GEN = "a" * 40

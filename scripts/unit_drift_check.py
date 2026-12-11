@@ -28,7 +28,6 @@ release generation (deploy/cron/unit-drift-check.cron, as root so it can read
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import difflib
 import hashlib
 import json
@@ -39,7 +38,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, NamedTuple
 
 Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
 
@@ -50,8 +49,7 @@ BACKUP_MARKERS = (".bak", ".pre-130", ".orig", "~")
 NOTIFY_COOLDOWN_S = 24 * 3600
 
 
-@dataclasses.dataclass
-class Finding:
+class Finding(NamedTuple):
     level: str  # OK | WARN | FAIL
     subject: str
     message: str
@@ -396,7 +394,7 @@ def main(argv: list[str] | None = None, runner: Runner = _run) -> int:
                 findings.append(Finding("OK", "tree", f"release source equals {args.compare_tree} ({total} files)"))
 
     if args.json:
-        print(json.dumps([dataclasses.asdict(f) for f in findings], ensure_ascii=False, indent=1))
+        print(json.dumps([f._asdict() for f in findings], ensure_ascii=False, indent=1))
     else:
         for finding in findings:
             print(finding.line())
