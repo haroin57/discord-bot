@@ -6,7 +6,9 @@ import asyncio
 import os
 import sys
 
-sys.path.insert(0, "/home/ubuntu/discord-bot")
+# Import services.* from the tree this file belongs to (the release
+# generation in production), not from a fixed checkout path (ADR-0065).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from services.mem0.search import search_memories_smart
 from services.mem0.format import format_memories_for_prompt

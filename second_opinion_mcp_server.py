@@ -7,16 +7,13 @@ agy(AI Pro サブスク枠, Gemini 3.1 Pro) を優先し、いずれも従量課
 （切れたら API 直へフォールバック）。訓練データの違うモデルは盲点の位置が違うので、
 自分の推論の死角を補完する第二意見に使う。
 
-登録（Claude Code）:
-    claude mcp add second-opinion -- \
-      /home/ubuntu/discord-bot/.venv/bin/python \
-      /home/ubuntu/discord-bot/second_opinion_mcp_server.py
+本番では mcp-second-opinion-shared.service が release generation から
+127.0.0.1:8014/mcp で常駐させる（ADR-0065）。Claude Code からはそこへ繋ぐ:
+    "second-opinion": {"type": "http", "url": "http://127.0.0.1:8014/mcp"}
 
-または .mcp.json / ~/.claude.json の mcpServers に:
-    "second-opinion": {
-      "command": "/home/ubuntu/discord-bot/.venv/bin/python",
-      "args": ["/home/ubuntu/discord-bot/second_opinion_mcp_server.py"]
-    }
+stdio で直接起動する場合（開発用）:
+    claude mcp add second-opinion -- <checkout>/.venv/bin/python \
+      <checkout>/second_opinion_mcp_server.py
 """
 
 import logging

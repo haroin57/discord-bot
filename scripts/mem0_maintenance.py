@@ -21,7 +21,7 @@ do not raise an alert — they are best-effort and self-heal on the next run.
 
 Scope/safety (haroin, 2026-06-20): backfill + consolidate only; reversible-
 first (soft-archive, no hard delete); applied immediately (no dry-run gate);
-runs 2x/day from cron (07:00 & 19:00 JST).
+runs 2x/day from kanae-mem0-maintenance.timer (07:00 & 19:00 JST).
 """
 from __future__ import annotations
 
@@ -31,7 +31,9 @@ import subprocess
 import sys
 from datetime import datetime
 
-REPO = "/home/ubuntu/discord-bot"
+# The repo this file belongs to (a release generation or a checkout), never a
+# fixed path: the steps must run the same code as the orchestrator (ADR-0065).
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = sys.executable or f"{REPO}/.venv/bin/python"
 DEFAULT_USER_ID = "573489206240870410"
 
