@@ -21,6 +21,7 @@ import discord
 from services.claude_api.progress import ProgressSpinner, _fmt_tokens, SPINNER_EMOJI
 from services.correlation import get_request_id
 from services.job_state import JobPhase
+from utils.discord_edit import RepostBudget, edit_or_repost
 from utils.markdown_parser import (
     TableSegment,
     MathSegment,
@@ -74,6 +75,8 @@ class StatusController:
         self._animator_task: "asyncio.Task | None" = None
         self._owned_tasks: set[asyncio.Task] = set()
         self._closed = False
+        # #125: a deleted status message is re-posted (max 2× per turn).
+        self._reposts = RepostBudget()
 
     def _spawn(self, coro, *, name: str) -> asyncio.Task | None:
         if self._closed:
@@ -281,10 +284,22 @@ class StatusController:
                 or (revision is not None and revision != self._revision)
             ):
                 return False
-            try:
-                await self.status_msg.edit(**kwargs)
-            except discord.errors.HTTPException:
+            current = self.status_msg
+            # NotFound → re-post at the bottom and swap status_msg (#125), so
+            # the spinner and the terminal message survive a mid-turn delete.
+            result = await edit_or_repost(
+                current,
+                channel=self.message.channel,
+                budget=self._reposts,
+                label="status",
+                fallback_content="⏳",
+                **kwargs,
+            )
+            if result is None:
+                if self._reposts.abandoned(current):
+                    self.status_msg = None  # re-post limit hit: stop quietly
                 return False
+            self.status_msg = result
         return True
 
     async def _do_edit(self, text: str, revision: int) -> None:
@@ -500,6 +515,12 @@ class LiveRenderer:
         self._delivery_message_ids: list[int] = []
         self._first_reply = {"done": False}  # first content msg replies to user
         self._render_lock = asyncio.Lock()
+        # #125: deleted live messages are re-posted (max 2× per logical
+        # message per turn). _content_lost records an immutable piece that
+        # never landed; final_delivered is False then, so publish falls back.
+        self._reposts = RepostBudget()
+        self._content_lost = False
+        self._final_rendered = False
 
         # ── parallel tool-call notice state ──────────────────────────────────
         self._tool_notice_state: dict = {"msg": None, "lines": [], "task": None}
@@ -549,6 +570,11 @@ class LiveRenderer:
         return list(self._delivery_message_ids)
 
     @property
+    def final_delivered(self) -> bool:
+        """True once the final render landed in full (every chunk acked)."""
+        return self._final_rendered and not self._content_lost
+
+    @property
     def tool_notice_task(self):
         return self._tool_notice_state.get("task")
 
@@ -558,6 +584,22 @@ class LiveRenderer:
 
     def clear_tool_notice_msg(self) -> None:
         self._tool_notice_state["msg"] = None
+
+    def held_message_ids(self) -> set[int]:
+        """IDs of every message this running turn owns (live UI + delivered
+        content). Bulk deletes skip them so a purge never eats the reply
+        that is being generated (#125)."""
+        held = [
+            *self._draft_msgs,
+            self._placeholder.get("msg"),
+            self._tool_notice_state.get("msg"),
+            self._scratch_state.get("msg"),
+            self._plan_state.get("msg"),
+            getattr(self._status, "status_msg", None),
+        ]
+        ids = {m.id for m in held if isinstance(getattr(m, "id", None), int)}
+        ids.update(self._delivery_message_ids)
+        return ids
 
     # ── content sending ─────────────────────────────────────────────────────
     async def _send_content(self, text: str | None = None, *, file=None):
@@ -588,16 +630,40 @@ class LiveRenderer:
         except discord.errors.HTTPException as exc:
             log.warning("[rid=%s] content send failed: %s", get_request_id(), exc)
             return None
+        await self._register_delivery(m)
+        await self._status.reposition()
+        return m
+
+    async def _register_delivery(self, m, *, replaces=None) -> None:
+        """Record an acked content message; ``replaces`` is the deleted
+        message it was re-posted for (its id is swapped in place)."""
         self._live_sent_any["v"] = True
         message_id = getattr(m, "id", None)
-        if message_id is not None and message_id not in self._delivery_message_ids:
+        old_id = getattr(replaces, "id", None)
+        if (
+            old_id is not None
+            and message_id is not None
+            and old_id in self._delivery_message_ids
+            and message_id not in self._delivery_message_ids
+        ):
+            self._delivery_message_ids[self._delivery_message_ids.index(old_id)] = (
+                message_id
+            )
+        elif message_id is not None and message_id not in self._delivery_message_ids:
             self._delivery_message_ids.append(message_id)
         if self._delivery_callback is not None:
             result = self._delivery_callback(m)
             if inspect.isawaitable(result):
                 await result
-        await self._status.reposition()
-        return m
+
+    def _mark_lost(self, what: str) -> None:
+        if not self._content_lost:
+            log.warning(
+                "[rid=%s] live %s did not land; final delivery incomplete",
+                get_request_id(),
+                what,
+            )
+        self._content_lost = True
 
     def _present_prose(self, text: str) -> str:
         """Transform raw prose without changing the stream's raw offsets."""
@@ -611,9 +677,15 @@ class LiveRenderer:
             text = text[: self.DISCORD_HARD_CAP - 1] + "…"
         return text
 
-    async def _draft_live(self, prose: str) -> None:
+    async def _draft_live(self, prose: str, *, verify: bool = False) -> bool:
         """Render trailing prose into the editable draft messages, edits in
-        place and appends as the tail grows. Idempotent (skips unchanged)."""
+        place and appends as the tail grows. Idempotent (skips unchanged).
+
+        Returns True when every chunk is acked. A draft chunk deleted
+        mid-turn is re-posted together with every chunk after it (#125).
+        ``verify`` (freeze time) also checks that skipped, unchanged chunks
+        still exist — an unchanged chunk is never edited, so its deletion
+        would otherwise go unnoticed."""
         prose = (prose or "").strip("\n")
         presented = self._present_prose(prose)
         chunks = await asyncio.to_thread(
@@ -623,19 +695,30 @@ class LiveRenderer:
             numbered=False,
         )
         display_chunks = [self._disp(chunk) for chunk in chunks if chunk.strip()]
+        landed = True
         for i, disp in enumerate(display_chunks):
             if i < len(self._draft_msgs):
                 existing = self._draft_msgs[i]
-                if getattr(existing, "content", None) == disp:
+                if getattr(existing, "content", None) == disp and (
+                    not verify or await self._still_exists(existing)
+                ):
                     continue
-                try:
-                    await existing.edit(content=disp)
-                except discord.errors.HTTPException:
-                    pass
+                result = await edit_or_repost(
+                    existing,
+                    channel=self.message.channel,
+                    budget=self._reposts,
+                    label="live draft",
+                    content=disp,
+                )
+                if result is None:
+                    landed = False
+                elif result is not existing:
+                    tail_ok = await self._repost_draft_tail(i, result, display_chunks)
+                    return landed and tail_ok
             else:
                 sent = await self._send_content(disp)
                 if sent is None:
-                    return
+                    return False
                 self._draft_msgs.append(sent)
 
         stale = self._draft_msgs[len(display_chunks) :]
@@ -646,12 +729,57 @@ class LiveRenderer:
                 pass
         if stale:
             del self._draft_msgs[len(display_chunks) :]
+        return landed
+
+    async def _still_exists(self, msg) -> bool:
+        """GET the message (no "(edited)" mark). Only a NotFound counts as
+        gone; any other outcome assumes it is still there."""
+        try:
+            await self.message.channel.fetch_message(msg.id)
+        except discord.errors.NotFound:
+            return False
+        except Exception as exc:
+            log.debug("[rid=%s] draft existence check skipped: %s", get_request_id(), exc)
+        return True
+
+    async def _repost_draft_tail(
+        self, index: int, reposted, display_chunks: list[str]
+    ) -> bool:
+        """Chunk ``index`` was deleted and re-posted at the channel bottom.
+        Re-send chunks index+1.. after it so the order holds, then delete
+        their old copies (already-gone ones are ignored)."""
+        gone = self._draft_msgs[index]
+        self._draft_msgs[index] = reposted
+        await self._register_delivery(reposted, replaces=gone)
+        moved = self._draft_msgs[index + 1 :]
+        del self._draft_msgs[index + 1 :]
+        moved_ids = {getattr(m, "id", None) for m in moved}
+        self._delivery_message_ids = [
+            mid for mid in self._delivery_message_ids if mid not in moved_ids
+        ]
+        landed = True
+        for offset, disp in enumerate(display_chunks[index + 1 :]):
+            sent = await self._send_content(disp)
+            if sent is None:
+                landed = False
+                break
+            if offset < len(moved):
+                self._reposts.carry(moved[offset], sent)
+            self._draft_msgs.append(sent)
+        for old in moved:
+            try:
+                await old.delete()
+            except discord.errors.HTTPException:
+                pass
+        await self._status.reposition()
+        return landed
 
     async def _finalize_text(self, prose: str) -> None:
         """Freeze the live-tail prose as immutable messages: render it once
         more, then stop tracking those messages (no further edits). Reuses
         the existing draft messages — never re-sends, so no duplication."""
-        await self._draft_live(prose)
+        if not await self._draft_live(prose, verify=True):
+            self._mark_lost("prose")
         self._draft_msgs.clear()
 
     async def _show_placeholder(self) -> None:
@@ -700,6 +828,8 @@ class LiveRenderer:
                 sent = await self._send_content(file=f)
                 if sent is not None:
                     self._rendered_image_message_ids[img_path] = sent.id
+                else:
+                    self._mark_lost("block image")
             finally:
                 f.close()
             return
@@ -716,7 +846,8 @@ class LiveRenderer:
             self.LIVE_DRAFT_LIMIT,
             numbered=False,
         ):
-            await self._send_content(self._disp(chunk))
+            if await self._send_content(self._disp(chunk)) is None:
+                self._mark_lost("block fallback text")
 
     async def render_incremental(
         self, full_text: str, *, final: bool = False, force: bool = False
@@ -775,6 +906,7 @@ class LiveRenderer:
                 if tail.strip():
                     await self._finalize_text(tail)
                 await self._hide_placeholder()
+                self._final_rendered = True
                 return
             if is_open:
                 # Prose before the open block (settled) is shown live; the
@@ -821,25 +953,35 @@ class LiveRenderer:
             payload += f"\n-# …他 {extra} 件"
         if len(payload) > 1990:
             payload = payload[:1960] + "\n…(truncated)"
-        existing = self._tool_notice_state.get("msg")
         try:
-            if existing is None:
-                self._tool_notice_state["msg"] = await self.message.channel.send(
-                    payload
-                )
-                await self._status.reposition()
-                return
-            await existing.edit(content=payload)
-        except discord.errors.NotFound:
-            try:
-                self._tool_notice_state["msg"] = await self.message.channel.send(
-                    payload
-                )
-                await self._status.reposition()
-            except Exception as exc:
-                log.warning("tool notice re-post failed: %s", exc)
+            await self._send_or_edit_live(
+                self._tool_notice_state, payload, label="tool notice"
+            )
         except Exception as exc:
             log.warning("tool notice send/edit failed: %s", exc)
+
+    async def _send_or_edit_live(self, state: dict, payload: str, *, label: str) -> None:
+        """Send ``state["msg"]`` the first time, edit it afterwards; a deleted
+        message is re-posted at the bottom (edit_or_repost, #125)."""
+        existing = state.get("msg")
+        if existing is None:
+            state["msg"] = await self.message.channel.send(payload)
+            await self._status.reposition()
+            return
+        await self._edit_live(state, payload, label=label)
+
+    async def _edit_live(self, state: dict, payload: str, *, label: str) -> None:
+        existing = state["msg"]
+        result = await edit_or_repost(
+            existing,
+            channel=self.message.channel,
+            budget=self._reposts,
+            label=label,
+            content=payload,
+        )
+        if result is not None and result is not existing:
+            state["msg"] = result
+            await self._status.reposition()
 
     async def tool_invocation_send(self, tool_name: str, tool_input: dict) -> None:
         self._job.phase = JobPhase.TOOL_RUNNING
@@ -884,19 +1026,10 @@ class LiveRenderer:
         tail = (content or "")[-self.SCRATCH_PREVIEW_TAIL_CHARS :]
         quoted = "\n".join(f"> {line}" for line in tail.splitlines()) or "> …"
         payload = self._disp(f"-# 💭 メモ「{section}」を記述中…\n{quoted}")
-        existing = self._scratch_state.get("msg")
         try:
-            if existing is None:
-                self._scratch_state["msg"] = await self.message.channel.send(payload)
-                await self._status.reposition()
-                return
-            await existing.edit(content=payload)
-        except discord.errors.NotFound:
-            try:
-                self._scratch_state["msg"] = await self.message.channel.send(payload)
-                await self._status.reposition()
-            except Exception as exc:
-                log.warning("scratch preview re-post failed: %s", exc)
+            await self._send_or_edit_live(
+                self._scratch_state, payload, label="scratch preview"
+            )
         except Exception as exc:
             log.warning("scratch preview send/edit failed: %s", exc)
 
@@ -912,7 +1045,9 @@ class LiveRenderer:
         lines = [f"-# 💭 メモ「{s}」" for s in self._scratch_state["summary"]]
         payload = "\n".join(lines)
         try:
-            await existing.edit(content=payload)
+            await self._edit_live(
+                self._scratch_state, payload, label="scratch preview collapse"
+            )
         except Exception as exc:
             log.warning("scratch preview collapse failed: %s", exc)
         self._scratch_state["section"] = None
@@ -933,19 +1068,10 @@ class LiveRenderer:
         tail = (text or "")[-self.SCRATCH_PREVIEW_TAIL_CHARS :]
         quoted = "\n".join(f"> {line}" for line in tail.splitlines()) or "> …"
         payload = self._disp(f"-# {emoji} {kind}中…\n{quoted}")
-        existing = self._plan_state.get("msg")
         try:
-            if existing is None:
-                self._plan_state["msg"] = await self.message.channel.send(payload)
-                await self._status.reposition()
-                return
-            await existing.edit(content=payload)
-        except discord.errors.NotFound:
-            try:
-                self._plan_state["msg"] = await self.message.channel.send(payload)
-                await self._status.reposition()
-            except Exception as exc:
-                log.warning("plan preview re-post failed: %s", exc)
+            await self._send_or_edit_live(
+                self._plan_state, payload, label="plan preview"
+            )
         except Exception as exc:
             log.warning("plan preview send/edit failed: %s", exc)
 
@@ -968,7 +1094,9 @@ class LiveRenderer:
                 lines.append(f"-# {emoji} {k}{suffix}")
         payload = "\n".join(lines) or f"-# 🧠 {kind}"
         try:
-            await existing.edit(content=payload)
+            await self._edit_live(
+                self._plan_state, payload, label="plan preview collapse"
+            )
         except Exception as exc:
             log.warning("plan preview collapse failed: %s", exc)
         self._plan_state["kind"] = None

@@ -6,6 +6,7 @@ Matches free-code QueryEngine pattern: orchestrates services and utils.
 import asyncio
 import ctypes
 import ctypes.util
+import functools
 import gc
 import io
 import logging
@@ -937,7 +938,10 @@ async def on_message(message: discord.Message):
                 _index_channel_message(item),
                 name="channel_index",
             ),
-            handle_prefix_commands=bot_commands.prefix.handle_prefix_commands,
+            handle_prefix_commands=functools.partial(
+                bot_commands.prefix.handle_prefix_commands,
+                protected_message_ids=_runtime_resources.live_message_ids,
+            ),
             strip_mention=strip_mention,
             check_cooldown=_rl_check_cooldown,
             check_daily_quota=_rl_check_daily_quota,
