@@ -267,15 +267,19 @@ def ack_batch(state_dir, lease: BatchLease) -> bool:
 
 def retry_batch(state_dir, lease: BatchLease, error: str = "", *,
                 delay_seconds: float = 0, max_delay_seconds: float = 600,
-                made_progress: bool = False, deterministic: bool = False) -> bool:
+                made_progress: bool = False, deterministic: bool = False,
+                min_delay_seconds: float = 0) -> bool:
     """Release a claim, retaining its stable batch ID and all source turns.
 
     ``deterministic`` marks a failure that will repeat for the same input
     (e.g. ungrounded/schema-broken extraction); it is counted separately in
     ``deterministic_failures`` so callers can dead-letter a poison batch early.
+    ``min_delay_seconds`` is a floor on the backoff (a provider's 429
+    Retry-After), itself capped by ``max_delay_seconds``.
     """
     if (any(isinstance(v, bool) or not isinstance(v, (int, float))
-            or not math.isfinite(v) or v < 0 for v in (delay_seconds, max_delay_seconds))
+            or not math.isfinite(v) or v < 0
+            for v in (delay_seconds, max_delay_seconds, min_delay_seconds))
             or max_delay_seconds < delay_seconds):
         raise ValueError("invalid retry delay")
     with _locked(state_dir, lease.channel_id):
@@ -284,7 +288,8 @@ def retry_batch(state_dir, lease: BatchLease, error: str = "", *,
         if payload is None:
             return False
         count = 0 if made_progress else payload.get("retry_count", 0) + 1
-        delay = 0 if made_progress else min(max_delay_seconds, delay_seconds * 2 ** min(count - 1, 16))
+        delay = 0 if made_progress else min(max_delay_seconds, max(
+            min_delay_seconds, delay_seconds * 2 ** min(count - 1, 16)))
         payload.update(lease_until=0, last_error=str(error)[:300], retry_count=count,
                        next_retry_at=time.time() + delay)
         if made_progress:

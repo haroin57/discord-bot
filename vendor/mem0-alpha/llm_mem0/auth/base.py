@@ -28,8 +28,14 @@ class AuthBackend(ABC):
     ) -> str:
         """Run a single-turn completion and return the raw text response.
 
-        Returns ``""`` on any failure — callers treat these helper calls as
-        best-effort and must not raise.
+        Provider failures (rate limit, timeout, auth, network) should raise:
+        :func:`llm_mem0.llm.complete_text` propagates them so the stage that
+        owns the retry policy can classify them (extraction reports
+        ``extract_transport:<ExceptionType>`` as a transient error, the
+        best-effort helpers behind ``complete_json`` fail open). Return
+        ``""`` only when the provider really produced no text; extraction
+        reports that as transient ``empty_completion``. Never swallow
+        cancellation.
         """
 
     @abstractmethod

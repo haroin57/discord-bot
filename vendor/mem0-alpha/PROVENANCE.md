@@ -81,3 +81,16 @@ ungrounded/invalid item is dropped — never stored — with `status=ok` and a
 positional `BatchLease(...)` construction are unchanged.
 `SNAPSHOT.sha256` re-pins only the files changed here; the pre-existing drift
 of `client.py`, `dedup.py`, `search.py` and `settings.py` is left as found.
+
+The fifth quality patch set is `0.3.2+botquality.5` (2026-12-11, issue #115).
+Provider failures are no longer turned into deterministic poison: the
+`AuthBackend.complete()` contract now says to raise on provider errors (the
+bot's `BotOAuthBackend` stopped failing open to `""`). `extract.py` reports an
+empty completion as transient `empty_completion` instead of
+`truncated_extraction`, stops re-asking a rate-limited provider within the
+same chunk, and surfaces the provider's Retry-After as `retry_after` seconds;
+`llm.py` gains `retry_after_hint()`; `ingest.py` passes `retry_after` through
+to the add result; `batch.retry_batch()` gains a defaulted `min_delay_seconds`
+backoff floor (see ADR-0062). Existing callers are unchanged. `SNAPSHOT.sha256`
+re-pins only the files changed here; the pre-existing drift of `client.py`,
+`dedup.py`, `search.py` and `settings.py` is still left as found.

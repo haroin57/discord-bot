@@ -9,7 +9,7 @@ import math
 import re
 
 from .auth import get_auth_backend
-from .llm import complete_json, complete_text, escape_braces, strip_json_fence
+from .llm import complete_json, complete_text, escape_braces, retry_after_hint, strip_json_fence
 from .settings import settings
 
 log = logging.getLogger(__name__)
@@ -571,6 +571,7 @@ async def extract_full_signals(
         fallback = None
         retained_facts, retained_relations = {}, {}
         failure = "extract_failed"
+        retry_after = None
         async with semaphore:
             for attempt in range(attempts):
                 try:
@@ -580,6 +581,12 @@ async def extract_full_signals(
                         max_tokens=settings.MEM0_EXTRACT_MAX_TOKENS,
                         backend=backend,
                     ))
+                    if not raw:
+                        # No text at all is a provider-side outcome (fail-open
+                        # backend, thinking-only reply), not a cut-off JSON
+                        # body, so it must stay transient (issue #115).
+                        failure = "empty_completion"
+                        continue
                     truncated = False
                     try:
                         data = json.loads(raw)
@@ -653,14 +660,23 @@ async def extract_full_signals(
                     return result
                 except Exception as exc:
                     failure = f"extract_transport:{type(exc).__name__}"
-            return {**(fallback or {"facts": [], "relations": []}), "error": failure}
+                    retry_after = retry_after_hint(exc)
+                    if retry_after is not None:
+                        break  # Rate limited: an immediate re-ask only burns quota.
+            outcome = {**(fallback or {"facts": [], "relations": []}), "error": failure}
+            if retry_after is not None and failure.startswith("extract_transport:"):
+                outcome["retry_after"] = retry_after
+            return outcome
 
     outcomes = await asyncio.gather(*(one_chunk(start, chunk) for start, chunk in chunks))
     facts, relations, seen, seen_rel = [], [], set(), set()
     rejected = 0
+    retry_after = None
     for outcome in outcomes:
         if outcome.get("error"):
             errors.append(outcome["error"])
+        if outcome.get("retry_after") is not None:
+            retry_after = max(retry_after or 0.0, outcome["retry_after"])
         rejected += outcome.get("rejected", 0)
         for f in outcome["facts"]:
             key = (f["text"], f.get("scope"), f.get("condition"), f.get("attribute"))
@@ -679,6 +695,8 @@ async def extract_full_signals(
     if errors:
         result.update(status="partial" if facts or relations else "error",
                       error=";".join(sorted(set(errors))), retryable=True)
+        if retry_after is not None:
+            result["retry_after"] = retry_after
     return result
 
 async def extract_facts_for_self(
