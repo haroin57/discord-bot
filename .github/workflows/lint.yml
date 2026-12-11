@@ -25,5 +25,9 @@ jobs:
       - uses: ./.github/actions/setup-tests
       - name: ruff (F821/F811/E9 tier)
         run: ruff check .
+      # #124: run-to-completion subprocesses must use subprocess_runner so
+      # timeout/cancel kills and reaps the whole process group.
+      - name: no direct asyncio subprocess spawns
+        run: python scripts/check_subprocess_spawn.py
       - name: mypy (scoped files from pyproject.toml)
         run: mypy
