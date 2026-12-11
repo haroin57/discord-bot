@@ -38,6 +38,12 @@ pyarrow>=18,<30
 datasets>=4.0,<6.0
 nbformat>=5.10,<6.0
 
+# Intervention alert (scripts/intervention_alert.py, ADR-0027). The scheduler
+# runs from the release venv since ADR-0065; it used to borrow the unmanaged
+# /home/ubuntu/discord-bot/.venv, which is where these were installed.
+yfinance>=1.4,<2.0
+jpholiday>=1.0,<2.0
+
 # Transitive dependency floors required to pull in CVE fixes.
 # These would otherwise resolve to a vulnerable older version.
 cryptography>=48.0.1,<49.0      # GHSA-537c-gmf6-5ccf
