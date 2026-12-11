@@ -25,6 +25,8 @@ RELEASE_ACTIVATION_JOURNAL="${DEPLOY_ACTIVATION_JOURNAL:-${DEPLOY_STATE_DIR}/act
 RELEASE_PUBLISHER="${DEPLOY_RELEASE_PUBLISHER:-/usr/local/libexec/discord-bot-release-publisher}"
 RELEASE_PUBLISHER_USE_SUDO="${DEPLOY_PUBLISHER_USE_SUDO:-1}"
 RELEASE_GENERATION_OWNER_UID="${DEPLOY_GENERATION_OWNER_UID:-0}"
+RELEASE_RETAIN_GENERATIONS="${DEPLOY_RETAIN_GENERATIONS:-2}"
+RELEASE_PRUNE_DRY_RUN="${DEPLOY_PRUNE_DRY_RUN:-0}"
 RELEASE_CONSUMERS="${DEPLOY_CONSUMERS:-chromadb-server mcp-mem0-shared mcp-second-opinion-shared mcp-oracle-shared vi-signal-scheduler intervention-scheduler hermes-discord-codex discord-bot kanae-mcp-forward kanae-systemd-forward}"
 RELEASE_READY_PORTS="${DEPLOY_READY_PORTS:-3004 3002}"
 RELEASE_LIVENESS_URLS="${DEPLOY_LIVENESS_URLS:-http://127.0.0.1:8765/api/v2/heartbeat}"
@@ -404,6 +406,8 @@ for ((i = 1; i <= READY_ATTEMPTS; i++)); do
         complete_release_transaction || exit 5
         echo "[deploy] ready (${PREV} -> ${NEW})"
         echo "[deploy] rollback contract: ${TAG} ${PREV} ${NEW}"
+        prune_release_generations "${NEW}" "${PREV}" \
+            || echo "[deploy] WARN: release generation retention failed (non-fatal)" >&2
         exit 0
     fi
     echo "[deploy] readiness attempt ${i}/${READY_ATTEMPTS} failed" >&2
