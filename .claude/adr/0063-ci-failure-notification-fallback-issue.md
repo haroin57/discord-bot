@@ -1,4 +1,4 @@
-# ADR-0058: CI 失敗通知が届かないときは GitHub issue に退避する（と archive worker を残す判断）
+# ADR-0063: CI 失敗通知が届かないときは GitHub issue に退避する（と archive worker を残す判断）
 
 ## Status: accepted
 
