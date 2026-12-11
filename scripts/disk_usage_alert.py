@@ -2,9 +2,12 @@
 """disk_usage_alert.py — warn the ops Discord channel before / fills up (#123).
 
 ENOSPC corrupts state files and the Mem0 SQLite before anyone notices, so this
-cron job alerts while there is still room to clean up. Same delivery path and
-spirit as mem_pressure_alert.sh: the ops webhook from .env.systemd-forward,
-state in $XDG_STATE_HOME/discord-bot, and a cooldown so it never spams.
+cron job alerts while there is still room to clean up. It runs as root from
+the immutable prod release (deploy/cron/disk-usage-alert.cron) and posts to
+the deploy/ops webhook in /etc/discord-bot/credentials/deploy.env
+(DISK_ALERT_ENV_FILE or DISK_ALERT_WEBHOOK_URL override it). State lives in
+$XDG_STATE_HOME/discord-bot; a cooldown keeps it from spamming. Every run
+prints one line so journald shows the monitor is alive.
 
 Alert policy (all thresholds are Use% as printed by ``df``):
 - first crossing of DISK_ALERT_THRESHOLD_PCT (85) alerts immediately;
@@ -32,7 +35,7 @@ import sys
 import time
 import urllib.request
 
-DEFAULT_ENV_FILE = "/home/ubuntu/discord-bot/.env.systemd-forward"
+DEFAULT_ENV_FILE = "/etc/discord-bot/credentials/deploy.env"
 
 
 @dataclass(frozen=True)
@@ -116,7 +119,7 @@ def save_state(path: Path, state: dict[str, object]) -> None:
 
 
 def read_webhook(env_file: Path) -> str:
-    """Same lookup as mem_pressure_alert.sh: first *WEBHOOK_URL= line."""
+    """First non-comment *WEBHOOK_URL= line (e.g. DEPLOY_NOTIFY_WEBHOOK_URL)."""
     override = os.environ.get("DISK_ALERT_WEBHOOK_URL", "").strip()
     if override:
         return override
@@ -183,8 +186,10 @@ def main(argv: list[str] | None = None) -> int:
 
     webhook = read_webhook(Path(os.environ.get("DISK_ALERT_ENV_FILE", DEFAULT_ENV_FILE)))
     if not webhook:
-        print("[disk_alert] no webhook url", file=sys.stderr)
-        return 0
+        # Non-zero so a misconfigured monitor is visible in the journal.
+        print(f"[disk_alert] no webhook url; {path} {pct}% -> {decision.kind} NOT sent",
+              file=sys.stderr)
+        return 2
     message = format_message(
         decision.kind, pct, used=usage.used, total=usage.total, free=usage.free,
         path=path, policy=policy,

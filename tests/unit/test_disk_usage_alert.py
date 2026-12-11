@@ -131,3 +131,23 @@ def test_reads_webhook_like_mem_pressure_alert(da, tmp_path: Path, monkeypatch):
     env_file.write_text("# SYSTEMD_WEBHOOK_URL=old\nSYSTEMD_WEBHOOK_URL='https://h/x'\n")
     assert da.read_webhook(env_file) == "https://h/x"
     assert da.read_webhook(tmp_path / "missing") == ""
+
+
+def test_missing_webhook_is_visible_not_silent(da, harness, monkeypatch, tmp_path: Path):
+    sent, _result, state_path = harness
+    monkeypatch.delenv("DISK_ALERT_WEBHOOK_URL")
+    monkeypatch.setenv("DISK_ALERT_ENV_FILE", str(tmp_path / "missing.env"))
+    assert da.main([]) == 2
+    assert sent == [] and not state_path.exists()
+
+
+def test_runs_from_release_and_credentials_not_a_checkout(da):
+    assert da.DEFAULT_ENV_FILE.startswith("/etc/discord-bot/credentials/")
+    cron = (_SCRIPT.parents[1] / "deploy/cron/disk-usage-alert.cron").read_text()
+    entries = [line for line in cron.splitlines() if line and not line.startswith("#")]
+    assert len(entries) == 1
+    entry = entries[0]
+    assert "/var/lib/discord-bot-releases/prod/current/src/scripts/disk_usage_alert.py" in entry
+    assert "/home/ubuntu" not in entry
+    assert "/dev/null" not in entry
+    assert "systemd-cat -t disk-usage-alert" in entry
