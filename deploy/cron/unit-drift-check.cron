@@ -1,0 +1,14 @@
+# Issues #117 / #130, ADR-0065: hourly check that the installed systemd units
+# match infra/systemd of the deployed release and run from
+# /var/lib/discord-bot-releases/prod/current (scripts/unit_drift_check.py).
+# Runs as root so it can read /proc/<pid>/cwd of every service and the ops
+# webhook in /etc/discord-bot/credentials/deploy.env (same webhook and pattern
+# as deploy/cron/disk-usage-alert.cron from #127). The script and the manifest
+# come from the root-owned immutable release, never a mutable checkout.
+# It posts only when the set of FAIL lines changes (or daily while unchanged).
+# Output goes to journald:
+#   journalctl -t unit-drift-check
+# Install after the migration in deploy/RUNBOOK.md (cron.d names must not
+# contain dots):
+#   sudo install -o root -g root -m 0644 deploy/cron/unit-drift-check.cron /etc/cron.d/discord-bot-unit-drift
+17 * * * * root /usr/bin/systemd-cat -t unit-drift-check /usr/bin/python3 -I /var/lib/discord-bot-releases/prod/current/src/scripts/unit_drift_check.py --notify-env-file /etc/discord-bot/credentials/deploy.env --compare-tree /home/ubuntu/discord-bot-kanae-prod
