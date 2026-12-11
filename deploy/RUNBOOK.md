@@ -54,6 +54,21 @@ curl -fsS http://127.0.0.1:3002/ready | jq -e \
   --arg sha "${target_sha}" '.status == "ok" and .release_sha == $sha'
 ```
 
+## Release generation retention (ADR-0060)
+
+Successful deploys keep `current` + the rollback target (2 generations by
+default; `AUTO_DEPLOY_RETAIN_GENERATIONS`) plus anything a systemd unit pins by
+path, and prune the rest through the root publisher. To inspect or clear a
+backlog outside a deploy (takes the same deploy lock):
+
+```bash
+sudo scripts/prune_release_generations.sh prod --dry-run
+sudo scripts/prune_release_generations.sh prod
+```
+
+Disk usage above 85% is reported to the ops channel by
+`scripts/disk_usage_alert.py` (see `deploy/cron/disk-usage-alert.cron`).
+
 ## Health Check
 
 ```bash
