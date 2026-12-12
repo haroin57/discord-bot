@@ -195,6 +195,7 @@ def make_message(
     forward: str | None = None,
     mentions=None,
     role_mentions=None,
+    message_id: int = 11111,
 ):
     """Build one Discord message that expresses a single E2E case.
 
@@ -203,9 +204,11 @@ def make_message(
                `<replied_to_trusted_message>` trusted path, or NONADMIN_ID for
                the untrusted `<replied_to_message>` path).
     forward  : if given, attaches a forwarded-message snapshot carrying `content`.
+    message_id: Discord snowflake of the message. Multi-turn cases need a fresh
+               one per turn: the Mem0 batch de-duplicates turns by message id.
     """
     msg = AsyncMock(spec=discord.Message)
-    msg.id = 11111
+    msg.id = message_id
     if display_name is None:
         display_name = "Admin" if author_id in (ADMIN_ID, SECOND_ADMIN_ID) else "Outsider"
     msg.author = make_author(user_id=author_id, display_name=display_name)
@@ -263,9 +266,13 @@ class DriveResult:
     raw_user_text: str | None
 
 
-async def drive(capture: CallCapture, **message_kwargs) -> DriveResult:
+async def drive(capture: CallCapture, *, settle: bool = True,
+                **message_kwargs) -> DriveResult:
     """Build a message from kwargs, push it through the real on_message, and
     return what (if anything) reached call_with_tools.
+
+    settle=False skips the fixed post-turn yield; callers that wait for the
+    background work themselves (the Mem0 E2E lane polls with a deadline) use it.
 
     Requires that `bot.call_with_tools` has already been patched with
     `capture` (the `capture` pytest fixture does this), and that the bot-state
@@ -275,9 +282,10 @@ async def drive(capture: CallCapture, **message_kwargs) -> DriveResult:
     msg = make_message(**message_kwargs)
     before = len(capture.calls)
     await bot.bot.on_message(msg)
-    # let any fire-and-forget mem0/index tasks settle so they don't bleed into
-    # the next case (matches the sleep(0.05) the existing harness uses)
-    await asyncio.sleep(0.05)
+    if settle:
+        # let any fire-and-forget mem0/index tasks settle so they don't bleed
+        # into the next case (matches the sleep(0.05) the existing harness uses)
+        await asyncio.sleep(0.05)
     reached = len(capture.calls) > before
     call = capture.calls[-1] if reached else None
     return DriveResult(

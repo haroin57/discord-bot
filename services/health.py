@@ -322,8 +322,10 @@ def _check_mem0() -> dict[str, Any]:
         if mode == "embedded":
             from config import STATE_DIR
 
+            # config.STATE_DIR is a str; joining with "/" raised TypeError and
+            # reported every embedded deployment as unready.
             storage_path = os.environ.get(
-                "MEM0_EMBEDDED_PATH", str(STATE_DIR / "mem0_db")
+                "MEM0_EMBEDDED_PATH", os.path.join(STATE_DIR, "mem0_db")
             )
             if not os.path.isdir(storage_path):
                 return {"ok": False, "reason": "embedded_store_missing"}

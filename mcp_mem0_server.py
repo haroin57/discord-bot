@@ -198,6 +198,37 @@ async def _strict_listing(user_id, *, limit=None):
     return result
 
 
+def _get_memory_sync(mem, memory_id: str) -> dict | None:
+    try:
+        return mem.get(memory_id)
+    except IndexError:
+        # mem0's ChromaDB.get indexes an empty result when the id is absent.
+        return None
+
+
+async def _memory_owner(memory_id: str) -> str | None:
+    """Return the namespace owning ``memory_id``, or None when it does not exist.
+
+    One by-id lookup instead of listing the namespace (#136): a listing is
+    bounded by the SDK page size and grows with the namespace. Raises when the
+    store is unavailable or the lookup fails, so the caller fails closed.
+    """
+    # Resolve the store the way delete_memory does, so the ownership check and
+    # the delete see the same instance: services.mem0.client, or llm_mem0.client
+    # behind the alpha facade.
+    import services.mem0 as mem0_pkg
+    store = sys.modules[mem0_pkg.delete_memory.__module__]
+    mem = await asyncio.to_thread(store._get_mem0)
+    if mem is None:
+        raise RuntimeError("Mem0 is unavailable")
+    record = await asyncio.to_thread(_get_memory_sync, mem, memory_id)
+    if not isinstance(record, dict):
+        return None
+    metadata = record.get("metadata")
+    owner = record.get("user_id") or (metadata.get("user_id") if isinstance(metadata, dict) else None)
+    return str(owner) if owner else None
+
+
 mcp = FastMCP("mem0")
 
 
@@ -407,6 +438,9 @@ async def delete(memory_id: str, user_id: str = DEFAULT_USER_ID) -> str:
        namespace; otherwise the delete is refused. This prevents deleting a
        record that belongs to a *different* allow-listed namespace by guessing
        its id, since the underlying ``delete_memory`` resolves by id alone.
+       The record is fetched by id, so the check does not depend on how many
+       memories the namespace holds. A foreign id and a missing id get the
+       same refusal, so the response does not reveal which ids exist.
 
     Note: this binds deletion to the instance's configured owner(s), not to a
     per-request caller identity — that distinction cannot exist on an
@@ -427,11 +461,10 @@ async def delete(memory_id: str, user_id: str = DEFAULT_USER_ID) -> str:
     # namespace before deleting — delete_memory resolves by id alone, so this
     # keeps a caller from reaching another allow-listed namespace's records.
     try:
-        user_memories = await _strict_listing(user_id)
+        owner = await _memory_owner(memory_id)
     except Exception:
         return "(mem0 delete failed: store unavailable; ownership could not be verified)"
-    owned_ids = {m.get("id") for m in user_memories if m.get("id")}
-    if memory_id not in owned_ids:
+    if owner != user_id:
         return "permission denied"
 
     try:
