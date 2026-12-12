@@ -1,0 +1,14 @@
+# ubuntu's crontab lines for jobs that must run as ubuntu (ADR-0065).
+# Replace the old /home/ubuntu/discord-bot/... lines with these (crontab -e).
+#
+# ADR-0037 MCP orphan reaper (supergateway hard-crash safety net). It kills
+# orphaned oracle/papermcp node children that belong to ubuntu, so it stays in
+# ubuntu's crontab; the script itself now comes from the release generation.
+*/10 * * * * /var/lib/discord-bot-releases/prod/current/src/scripts/reap_mcp_orphans.sh >/dev/null 2>&1
+#
+# Moved to systemd timers (infra/systemd, ADR-0065) — delete these old lines:
+#   0 7,19 * * * .../scripts/mem0_maintenance.py   -> kanae-mem0-maintenance.timer
+#   */5 * * * *  .../scripts/mem_pressure_alert.sh -> kanae-mem-pressure-alert.timer
+# Retired (ADR-0065) — delete this old line:
+#   0 9 1 * *    .../scripts/monthly_kanae_audit.sh (stops discord-bot, which
+#                is yui since 2026-11-25, to borrow a Discord token)

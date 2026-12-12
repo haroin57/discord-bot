@@ -1,26 +1,33 @@
+# Managed in the repo: infra/systemd/kanae-systemd-forward.service (ADR-0065).
+# Install and roll back only with deploy/RUNBOOK.md "Shared services on the
+# release generation". scripts/unit_drift_check.py compares the installed copy
+# with this file.
 [Unit]
 Description=Forward systemd unit lifecycle events to Discord webhook
 After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
-ExecStart=/var/lib/discord-bot-releases/prod/current/venv/bin/python /var/lib/discord-bot-releases/prod/current/src/scripts/systemd_forward.py
-EnvironmentFile=/etc/discord-bot/credentials/systemd-forward.env
 User=kanae-systemd-forward
-Group=kanae-systemd-forward
-SupplementaryGroups=systemd-journal kanae-code
-Environment=HOME=/var/lib/kanae-systemd-forward
-StateDirectory=kanae-systemd-forward
-StateDirectoryMode=0700
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
+EnvironmentFile=/etc/discord-bot/credentials/systemd-forward.env
+ExecStart=/var/lib/discord-bot-releases/prod/current/venv/bin/python -I -B -u /var/lib/discord-bot-releases/prod/current/src/scripts/systemd_forward.py
 Restart=always
 RestartSec=10
-MemoryMax=100M
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kanae-systemd-forward
 UMask=0077
+MemoryMax=100M
+
+# Stateless stdlib forwarder: a dynamic UID that can read the journal and
+# nothing else (it used to run as ubuntu from the retired working tree).
+DynamicUser=yes
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

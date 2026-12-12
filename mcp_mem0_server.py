@@ -68,6 +68,14 @@ from services.mem0 import (  # noqa: E402
     search_memories_smart,
 )
 from services.mem0.api_contracts import contracts  # noqa: E402
+try:
+    from services.mem0.format import ASSOC_PREFIX  # noqa: E402
+except ImportError:
+    # With MEM0_ALPHA_ENABLED=1, services.mem0.format is an alias of
+    # llm_mem0.format, which has no retrieval-v1 associates and so no prefix.
+    # Keep the marker identical to services/mem0/format.py.
+    ASSOC_PREFIX = "関連: "
+from services.memory_policy import get_memory_policy  # noqa: E402
 
 # Log to stderr only — stdout is reserved for MCP protocol
 logging.basicConfig(
@@ -175,7 +183,10 @@ def _format_for_mcp(memories: list[dict], limit: int | None = None, *, details: 
                             suffix += f" [{key}={_scrub_fact_text(value).replace(chr(10), ' ')}]"
             text = str(text)
             bounded_text = text[:4000] + ("…" if len(text) > 4000 else "")
-            lines.append(f"- {_scrub_fact_text(bounded_text)}{suffix}")
+            # Retrieval v1 associates are linked to the direct hits, not matched
+            # by the query; mark them the same way the prompt formatter does.
+            prefix = ASSOC_PREFIX if m.get("_assoc") else ""
+            lines.append(f"- {prefix}{_scrub_fact_text(bounded_text)}{suffix}")
     if limit is not None and len(lines) > limit:
         truncated = len(lines) - limit
         lines = lines[:limit]
@@ -196,6 +207,47 @@ async def _strict_listing(user_id, *, limit=None):
     if not isinstance(result, list) or any(not isinstance(row, dict) for row in result):
         raise RuntimeError("invalid memory listing response")
     return result
+
+
+def _retrieval_v1_enabled() -> bool:
+    """True when the active services.mem0.search implements v1 and has it on.
+
+    ``MEM0_RETRIEVAL_MODE=v1`` only changes ``search_memories_smart(rerank=False)``;
+    plain ``search_memories`` never reaches v1, so the plain MCP path has to
+    route there explicitly. Under Mem0 alpha the probe is absent and the plain
+    path is unchanged.
+    """
+    try:
+        from services.mem0 import search as search_module
+    except Exception:
+        return False
+    probe = getattr(search_module, "retrieval_v1_enabled", None)
+    try:
+        return bool(probe()) if callable(probe) else False
+    except Exception:
+        return False
+
+
+def _policy_memories(rows, user_id, *, query="", include_explicit=True):
+    """Apply the explicit memory ledger to backend rows.
+
+    A shared MCP process has no authenticated private Discord audience, so it
+    returns shared/legacy records only: private/case-scoped, superseded and
+    retracted records are filtered out. Backend rows adopted into the ledger are
+    replaced by their ledger version. An LLM tool argument cannot unlock
+    private records; private inspection uses the authenticated Discord command.
+    ``include_explicit=False`` skips appending the ledger's own records (used by
+    later ``list_all`` pages, which would otherwise repeat them on every page).
+    """
+    policy = get_memory_policy()
+    filtered = policy.filter_memories(rows or [], user_id, is_private=False)
+    adopted = {row.get("external_id") for row in policy._all() if row["owner_id"] == str(user_id)}
+    filtered = [row for row in filtered if row.get("id") not in adopted]
+    if not include_explicit:
+        return filtered
+    explicit = policy.recall(user_id, is_private=False, query=query)
+    seen = {row.get("id") for row in filtered if row.get("id")}
+    return filtered + [row for row in explicit if row["id"] not in seen]
 
 
 mcp = FastMCP("mem0")
@@ -269,12 +321,23 @@ async def search(
             memories = await hybrid(query=query, user_id=user_id, limit=limit, **scope_kwargs)
         elif selected_mode == "smart":
             memories = await search_memories_smart(query=query, user_id=user_id, limit=limit, **scope_kwargs)
+        elif _retrieval_v1_enabled():
+            # MEM0_RETRIEVAL_MODE=v1: the plain path is the v1 pipeline
+            # (vector+BM25 fusion + up to 2 "関連: " associates, no LLM).
+            memories = await search_memories_smart(
+                query=query, user_id=user_id, limit=limit,
+                rewrite=False, rerank=False, include_core=False, **scope_kwargs,
+            )
         else:
             memories = await search_memories(query=query, user_id=user_id, limit=limit, **scope_kwargs)
     except ValueError:
         return "(rejected: invalid search parameters)"
     except Exception:
         return "(mem0 search failed: store or retrieval unavailable)"
+    try:
+        memories = _policy_memories(memories, user_id, query=query)
+    except Exception:
+        return "(memory policy unavailable; no unfiltered records returned)"
     if not memories:
         return contracts.bound_output(f"(no memories found for query: {query!r})")
     return _format_for_mcp(memories, details=details)
@@ -388,6 +451,10 @@ async def list_all(user_id: str = DEFAULT_USER_ID, limit: StrictInt = 50,
         memories = (await _strict_listing(user_id, limit=limit + offset))[offset:]
     except Exception:
         return "(mem0 list failed: store unavailable or enumeration failed)"
+    try:
+        memories = _policy_memories(memories, user_id, include_explicit=offset == 0)
+    except Exception:
+        return "(memory policy unavailable; no unfiltered records returned)"
     if not memories:
         return f"(no memories stored for user={user_id})"
     return _format_for_mcp(memories, limit=limit, details=details, include_ids=True)

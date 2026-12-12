@@ -2,8 +2,9 @@
 # mem_pressure_alert.sh — 初回 OOM の前に気づくための軽量メモリ逼迫アラート。
 #
 # PSI(memory some avg60 = 直近60秒でメモリ待ちにより stall した時間割合) と
-# MemAvailable を監視し、閾値超過で既存 ops webhook(.env.systemd-forward) に通知。
-# cron 5分毎想定。cooldown でスパム抑制。--test で即送信して疎通確認。
+# MemAvailable を監視し、閾値超過で既存 ops webhook(systemd-forward.env) に通知。
+# kanae-mem-pressure-alert.timer から5分毎に実行（ADR-0065）。cooldown でスパム抑制。
+# --test で即送信して疎通確認。
 #
 # 設計意図: OOM は37日間ゼロだが「初回」を事後に知るのでは遅い。PSI は実メモリ
 # 逼迫を RSS 合計より正確に捉える（cgroup reclaim/swap-in の痛みを直接見る）。
@@ -13,13 +14,16 @@ PSI_WARN="${MEM_ALERT_PSI:-8}"                 # some avg60 %
 AVAIL_WARN_MB="${MEM_ALERT_AVAIL_MB:-600}"     # MemAvailable 下限 MB
 COOLDOWN_S="${MEM_ALERT_COOLDOWN_S:-1800}"     # 30分
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/discord-bot/mem_alert.last"
-ENV_FILE="/home/ubuntu/discord-bot/.env.systemd-forward"
+# The timer unit injects SYSTEMD_WEBHOOK_URL from
+# /etc/discord-bot/credentials/systemd-forward.env. MEM_ALERT_ENV_FILE is the
+# fallback for a manual run by someone who can read that file.
+ENV_FILE="${MEM_ALERT_ENV_FILE:-/etc/discord-bot/credentials/systemd-forward.env}"
 
 sanitize() { tr -d '"\\' | tr '\n' ' '; }  # JSON 破壊文字を除去
 
-WEBHOOK=""
+WEBHOOK="${SYSTEMD_WEBHOOK_URL:-}"
 # 変数名は SYSTEMD_WEBHOOK_URL 等。末尾が WEBHOOK_URL= の行を拾う。
-[ -f "$ENV_FILE" ] && WEBHOOK=$(grep -E 'WEBHOOK_URL=' "$ENV_FILE" | head -1 \
+[ -z "$WEBHOOK" ] && [ -r "$ENV_FILE" ] && WEBHOOK=$(grep -E 'WEBHOOK_URL=' "$ENV_FILE" | head -1 \
     | sed -E "s/^[^=]*=//; s/^[\"']//; s/[\"']$//; s/[[:space:]]//g")
 [ -z "$WEBHOOK" ] && { echo "no webhook url" >&2; exit 0; }
 

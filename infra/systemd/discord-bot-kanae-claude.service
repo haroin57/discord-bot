@@ -1,0 +1,102 @@
+# Managed in the repo: infra/systemd/discord-bot-kanae-claude.service (ADR-0065).
+# Replaces the base unit plus the eight /etc drop-ins (60-performance-overlay,
+# 70-mem0-quality-overlay, 80-performance-20260916, 90-token-efficiency,
+# 95-context-20261011, zz-secret-hardening, zzzz-kanae-prod-runtime,
+# zzzzz-judge-lite-off). Install and roll back only with deploy/RUNBOOK.md
+# "Shared services on the release generation". scripts/unit_drift_check.py
+# compares the installed copy with this file.
+#
+# This file is the target state: かなえ runs from the release generation.
+# While kanae-prod is still deployed by the fast-lane tree
+# (/home/ubuntu/kanae-autodeploy.sh), the single drop-in
+# discord-bot-kanae-claude.service.d/50-kanae-prod-fastlane.conf points
+# WorkingDirectory/ExecStart at that tree. Delete the drop-in once the kanae
+# channel publishes release generations (ADR-0065, "Kanae deploy channel").
+[Unit]
+Description=Kanae Discord Bot (Claude, standalone)
+After=network-online.target chromadb-server.service
+Wants=network-online.target chromadb-server.service
+StartLimitBurst=3
+StartLimitIntervalSec=60
+
+[Service]
+Type=simple
+# かなえ acts for the admins on this host (persona, ~/.claude, Claude OAuth,
+# repositories under /home/ubuntu), so she keeps the ubuntu identity.
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
+# Was the retired working tree's .env (shared with hermes and others) plus the
+# judge-lite-off.env override. kanae-claude.env is her own copy, so a
+# Kanae-only value is set there instead of in another EnvironmentFile layer.
+# EnvironmentFile values win over Environment= below: kanae-claude.env must not
+# set any key that this unit sets.
+EnvironmentFile=/etc/discord-bot/credentials/kanae-claude.env
+EnvironmentFile=/etc/discord-bot/credentials/discord-routing-policy.env
+Environment=HOME=/home/ubuntu
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Credentials come only from the EnvironmentFiles above, never from a .env
+# next to the source.
+Environment=PYTHON_DOTENV_DISABLED=1
+# Intentional differences from the code defaults (ADR-0065 lists each one).
+# Instance isolation from the prod bot (yui, discord-bot.service):
+Environment=WEB_API_PORT=3004
+Environment=BOT_STATE_DIR=/var/lib/kanae-claude-state
+Environment=MEM0_COLLECTION_NAME=kanae_memories_kanae_claude
+Environment=BOT_ATTACHMENT_DIR=/tmp/discord_bot_attachments_kanae_claude
+Environment=MERMAID_OUTPUT_DIR=/tmp/mermaid_output_kanae_claude
+Environment=TABLE_RENDERS_DIR=/tmp/table_renders_kanae_claude
+Environment=MATH_RENDERS_DIR=/tmp/math_renders_kanae_claude
+# Features that are on by default but not used by かなえ:
+Environment=CODEX_APP_SERVER_ENABLED=false
+Environment=CLAUDE_TAG_ENABLED=false
+Environment=R2_ARCHIVE_ENABLED=false
+# Mem0 alpha with the 2026-09 quality / 2026-10 context rollouts:
+Environment=MEM0_ALPHA_ENABLED=1
+Environment=MEM0_REINFORCE_RANK_MODE=multiplicative
+Environment=MEM0_DEDUP_HARD_DROP_ENABLED=1
+Environment=MEM0_RECALL_REINFORCE_ENABLED=1
+Environment=MEM0_BOOST_MODE=actr
+# Token efficiency (2026-10-11 r9):
+Environment=TOOL_HOT_SET_STABLE=1
+Environment=CONTEXT_PREFIX_AUDIT=1
+Environment=CLAUDE_API_REPLAY_EXTRA_ROWS=40
+Environment=MICROCOMPACT_STICKY=1
+StateDirectory=kanae-claude-state
+StateDirectoryMode=0700
+ExecStartPre=/usr/bin/install -d -m 0700 /tmp/discord_bot_attachments_kanae_claude /tmp/mermaid_output_kanae_claude /tmp/table_renders_kanae_claude /tmp/math_renders_kanae_claude
+ExecStart=/var/lib/discord-bot-releases/prod/current/venv/bin/python /var/lib/discord-bot-releases/prod/current/src/main_async.py
+Restart=on-failure
+RestartSec=10s
+# Keep systemd from sending SIGKILL before the application-level 1800-second
+# in-flight Discord turn drain and final resource cleanup have completed.
+TimeoutStopSec=1980s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=discord-bot-kanae-claude
+UMask=0007
+
+NoNewPrivileges=yes
+# 2026-11-25 kanae-audit F-w2-01 (was zz-secret-hardening.conf): hide the SSH
+# keys and cloud credentials, which the bot never uses. ~/.codex stays visible
+# (the herdr skill symlink and the codex health check depend on it).
+InaccessiblePaths=-/home/ubuntu/.ssh -/home/ubuntu/.aws -/home/ubuntu/.config/gcloud
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+# The Claude CLI child is node; V8's JIT needs W+X pages.
+MemoryDenyWriteExecute=no
+RestrictRealtime=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+MemoryHigh=600M
+MemoryMax=900M
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

@@ -421,3 +421,264 @@ traceback を `#bot-mcp-log`（channel_id 1522739163412168885）へ配信する�
   (Read/Glob/Grep の反復許容上乗せ)
 - ログ: 予算 hard / ループ break は WARNING で journal に出る (#bot-journal-log に流れる)。
   頻発したら該当予算を上げるかループ検知閾値を見直す
+
+## Shared services on the release generation（ADR-0065, #117 / #130）
+
+共有サービス・scheduler・かなえの unit を、作業ツリー `/home/ubuntu/discord-bot` から release generation（`/var/lib/discord-bot-releases/prod/current`）と `infra/systemd` の repo 管理に移す手順。
+
+haroin が 1 段ずつ実行する。ubuntu のシェルから、root が要る行にだけ `sudo` を付ける。`crontab` / `systemctl --user` / `nc` の行は ubuntu のまま実行する（root のシェルで打つと root の crontab や user manager を触ってしまう）。
+
+各段の流れは同じ。
+1. `install`
+2. restart
+3. ヘルスチェック
+4. だめなら `rollback`
+
+`install` は、元の unit と drop-in を `*.pre-130.bak` に退避してから入れ替え、`daemon-reload` する。`rollback` は退避したものを元に戻す。restart は自動では行わない。
+
+```bash
+R=/var/lib/discord-bot-releases/prod/current/src
+M="$R/scripts/unit_migrate.sh"      # install | rollback | retire | restore UNIT...
+P="$R/scripts/mcp_http_probe.py"    # MCP の initialize + tools/list / tools/call
+D="$R/scripts/unit_drift_check.py"  # 終わったら fail=0 になる
+C=/etc/discord-bot/credentials
+OLD=/home/ubuntu/discord-bot
+```
+
+### 0. 事前準備（どれか1つでも満たさなければ先へ進まない）
+
+**0-1. この変更を含む release が prod/current にあること**
+```bash
+test -f $R/infra/systemd/managed-units.json && echo ready
+```
+- `ready` が出ないときは、通常経路で publish する（kanae-prod → master に merge → dev で staging → `sudo systemctl start discord-bot-autodeploy.service`）。
+  - prod の autodeploy timer は 11-25 から止まっている。
+  - publish すると yui（`discord-bot.service`）も同じ generation に上がる。
+- yfinance などを追加したので、venv の再構築が走る。
+
+**0-2. ディスク**
+```bash
+df -h /
+```
+- 空きが 3G 以上あること（2026-12-11 時点で 88%、空き 12G）。
+- 使う量の目安:
+  - mem0_db のバックアップとコピー: 231M × 2
+  - Mem0 の state コピー: 218M
+- 足りなければ、先に #127 の掃除をする。
+
+**0-3. 現状の記録**
+```bash
+sudo python3 -I $D | sudo tee /root/pre-130-drift.txt >/dev/null; true
+```
+移行前なので fail が多数出るのが正常。比較用に取っておく。
+
+**0-4. chroma 用のユーザー**
+```bash
+getent passwd kanae-chroma || sudo useradd --system --user-group \
+  --home-dir /var/lib/kanae-chroma --shell /usr/sbin/nologin kanae-chroma
+```
+
+**0-5. credentials**
+- 値は表示しない。
+- 既にあるファイルは上書きしない。`exists` と出たら中身を確認して判断する。
+
+```bash
+put() { if sudo test -e "$C/$1"; then echo "exists: $1"; else sudo install -m 0600 -o root -g root /dev/stdin "$C/$1"; echo "wrote $1"; fi; }
+sudo cat $OLD/.env.journal-forward | put journal-forward.env   # JOURNAL_UNIT=discord-bot-kanae-claude を含む
+sudo cat $OLD/.env.mcp-forward     | put mcp-forward.env
+sudo cat $OLD/.env.systemd-forward | put systemd-forward.env
+for f in mcp-mem0 mcp-second-opinion mcp-x-scraper remote-opencode; do sudo cat $OLD/.env | put $f.env; done
+sudo grep -E '^(OPENAI_API_KEY|GOOGLE_AI_API_KEY|ORACLE_[A-Z_]+)=' $OLD/.env | put mcp-oracle.env
+sudo grep -E '^(DISCORD_TOKEN|VI_ALERT_DISCORD_CHANNEL_ID)=' $OLD/.env | put intervention.env
+# かなえ: judge-lite-off（#110）は「書かない」ことで実現する（コードの既定値は false）
+sudo grep -v '^DELIB_JUDGE_LITE_ENABLED=' $OLD/.env | put kanae-claude.env
+```
+
+確認する。
+```bash
+sudo grep -c -E '^(WEB_API_PORT|BOT_STATE_DIR|MEM0_COLLECTION_NAME|MEM0_ALPHA_ENABLED|HOME|PYTHON_DOTENV_DISABLED)=' $C/kanae-claude.env   # 0
+sudo grep -c '^JOURNAL_WEBHOOK_URL=' $C/journal-forward.env   # 1
+sudo grep -c '^SYSTEMD_WEBHOOK_URL=' $C/systemd-forward.env   # 1
+sudo grep -c '^OPENAI_API_KEY=' $C/mcp-oracle.env             # 1
+```
+
+### 1. 転送系（journal / mcp / systemd forward）
+```bash
+sudo $M install discord-bot-journal-forward.service kanae-mcp-forward.service kanae-systemd-forward.service
+sudo systemctl restart discord-bot-journal-forward kanae-mcp-forward kanae-systemd-forward
+```
+
+ヘルスチェック:
+```bash
+systemctl is-active discord-bot-journal-forward kanae-mcp-forward kanae-systemd-forward   # active ×3
+journalctl -u discord-bot-journal-forward -u kanae-mcp-forward -u kanae-systemd-forward -n 20 --no-pager
+```
+- この restart 自体が systemd forward 経由で ops チャンネルに届けば OK。
+
+ロールバック:
+```bash
+sudo $M rollback <unit> && sudo systemctl restart <unit>
+```
+
+### 2. second-opinion / oracle / inshi-vault / x-scraper / remote-opencode
+```bash
+sudo $M install mcp-second-opinion-shared.service mcp-oracle-shared.service mcp-inshi-vault-shared.service \
+  mcp-x-scraper-shared.service remote-opencode.service
+sudo systemctl restart mcp-second-opinion-shared mcp-oracle-shared mcp-inshi-vault-shared mcp-x-scraper-shared remote-opencode
+```
+
+ヘルスチェック:
+```bash
+for p in 8014 8015 8016 8017; do python3 -I $P http://127.0.0.1:$p/mcp || echo "FAIL $p"; done
+ss -ltn | grep ':8015 '   # 127.0.0.1:8015 だけ。*:8015 が出たら FAIL
+systemctl is-active remote-opencode
+```
+- oracle の launcher は loopback パッチが当たっていないと exit 4 で止まる。`journalctl -u mcp-oracle-shared -n 30` を確認する。
+- このパッチは同じ supergateway を使う papermcp にも、次に restart したときから効く。
+
+ロールバック: 1 と同じ（unit ごと）。
+
+### 3. Mem0 一式（chroma → mcp-mem0 → hook）
+
+この 3 本は同時に移す。task 原案は hook を先にしていたが、mcp-mem0 / hook / maintenance は同じ state（BM25 / graph / policy の SQLite）を共有している。別々に移すと、古いほうが書き続けた分が失われる。
+
+先に、ubuntu の crontab から `mem0_maintenance.py` の行を消す（ubuntu のまま `crontab -e`）。残しておくと、07:00 / 19:00 に旧 state を相手に動いてしまう。代わりの timer は step 4 で入れる。
+
+止めている間（数分）は、かなえの Mem0 も応答しない。
+```bash
+crontab -l | grep -c mem0_maintenance   # 0 になっていること
+sudo systemctl stop mem0-hook-daemon mcp-mem0-shared chromadb-server
+# 3-1. バックアップ（chroma を止めた状態で取る）
+sudo install -d -m 0700 /var/backups/kanae-pre-130
+sudo sqlite3 $OLD/.state/mem0_db/chroma.sqlite3 ".backup '/var/backups/kanae-pre-130/chroma.sqlite3'"
+sudo tar -C $OLD/.state -cf /var/backups/kanae-pre-130/mem0_db.tar mem0_db
+# 3-2. state をコピー（元は残す。ロールバックはそちらを使う）
+sudo install -d -m 0700 /var/lib/kanae-chroma
+sudo cp -a $OLD/.state/mem0_db /var/lib/kanae-chroma/mem0_db
+sudo sqlite3 /var/lib/kanae-chroma/mem0_db/chroma.sqlite3 'PRAGMA integrity_check;'   # ok（chown の前に。root が作った -shm 等も次の chown で直る）
+sudo chown -R kanae-chroma:kanae-chroma /var/lib/kanae-chroma
+sudo install -d -m 0700 -o ubuntu -g ubuntu /var/lib/kanae-mem0
+sudo rsync -a --exclude=/mem0_db $OLD/.state/ /var/lib/kanae-mem0/state/
+sudo chown -R ubuntu:ubuntu /var/lib/kanae-mem0
+# 3-3. 入れ替え
+sudo $M install chromadb-server.service mcp-mem0-shared.service mem0-hook-daemon.service
+sudo systemctl start chromadb-server && sleep 5 && curl -fsS http://127.0.0.1:8765/api/v2/heartbeat
+sudo systemctl start mcp-mem0-shared mem0-hook-daemon
+```
+
+ヘルスチェック:
+```bash
+python3 -I $P http://127.0.0.1:8013/mcp   # tools に fact_history が出れば kanae-prod のコード
+python3 -I $P http://127.0.0.1:8013/mcp search '{"query": "猫", "limit": 2}'   # 結果が返る
+python3 -I $P http://127.0.0.1:8013/mcp search '{"query": "x", "user_id": "1037285234200297522"}'
+#   → permission denied（#102: 共有デーモンが触れるのは先輩の namespace だけ。ADR-0057 の設計どおり）
+python3 -I $P http://127.0.0.1:8013/mcp add '{"user_message": "了解", "assistant_message": "はい"}'
+#   → "stored 0 new memories ..." なら抽出まで通っている（事実を含まない発話なので本番の記憶は増えない）
+#     "(mem0 add failed ...)" なら FAIL
+echo "猫" | nc -U -q 5 /tmp/mem0_hook.sock | head -5   # hook（sudo なし、ubuntu で）
+journalctl -u chromadb-server -u mcp-mem0-shared -u mem0-hook-daemon -n 50 --no-pager | grep -iE 'error|traceback' || echo clean
+```
+- b0nchichi さんの namespace に permission denied が出ないことは、かなえ（bot が起動する stdio インスタンス。ADMIN_USER_IDS から allow-list を作る）経由で確認する。Discord で b0nchichi さんの発言に Mem0 が効いていれば OK。
+
+ロールバック（コピー元は手付かずなので、unit を戻すだけでよい）:
+```bash
+sudo systemctl stop mem0-hook-daemon mcp-mem0-shared chromadb-server
+sudo $M rollback chromadb-server.service mcp-mem0-shared.service mem0-hook-daemon.service
+sudo systemctl start chromadb-server mcp-mem0-shared mem0-hook-daemon
+```
+- 新しいパスで書かれた分は失われる。戻すなら早めに判断する。
+
+### 4. scheduler と定期ジョブ
+```bash
+sudo $M retire vi-signal-scheduler.timer vi-signal-scheduler.service     # #106 で止めたものを削除
+sudo $M install intervention-scheduler.service intervention-scheduler.timer
+sudo $M install kanae-mem0-maintenance.service kanae-mem0-maintenance.timer
+sudo $M install kanae-mem-pressure-alert.service kanae-mem-pressure-alert.timer
+sudo systemctl enable --now kanae-mem0-maintenance.timer kanae-mem-pressure-alert.timer
+sudo systemctl restart intervention-scheduler.timer
+crontab -e   # ubuntu で。deploy/cron/ubuntu-ops.crontab のとおり: reaper を release のパスに変え、mem_pressure_alert / monthly_kanae_audit の行を消す
+```
+
+ヘルスチェック:
+```bash
+sudo systemctl start intervention-scheduler.service; journalctl -u intervention-scheduler -n 15 --no-pager   # "exit=0"、介入スコアが出る
+sudo systemctl start kanae-mem-pressure-alert.service; systemctl status kanae-mem-pressure-alert --no-pager | head -5   # status=0/SUCCESS
+sudo MEM_ALERT_ENV_FILE=$C/systemd-forward.env $R/scripts/mem_pressure_alert.sh --test   # ops に疎通テストが届く
+systemctl list-timers --all | grep -E 'intervention|kanae-mem'
+```
+- second-opinion は agy / codex の作業ディレクトリを `/var/lib/kanae-second-opinion/state` に作る（release は読み取り専用）。step 2 のあと、実際に 1 回 SecondOpinion を使って journal にエラーが出ないことを見ておくと確実。
+- `kanae-mem0-maintenance` は次の 07:00 / 19:00 に動く。確認は `journalctl -u kanae-mem0-maintenance`（exit 2 = 汚染検知で、従来の cron と同じ意味）。
+
+ロールバック:
+- 各 unit を `sudo $M rollback ...`。
+- vi-signal は `sudo $M restore vi-signal-scheduler.service vi-signal-scheduler.timer`（enable はしない）。
+- crontab は元の行に戻す。
+
+### 5. かなえ本体（最後）
+```bash
+sudo $M install discord-bot-kanae-claude.service    # unit 1本 + 50-kanae-prod-fastlane.conf。8枚の旧 drop-in は *.pre-130.bak へ
+systemd-analyze cat-config systemd/system/discord-bot-kanae-claude.service | grep '^# /'
+sudo systemctl restart discord-bot-kanae-claude
+```
+
+ヘルスチェック:
+```bash
+journalctl -u discord-bot-kanae-claude --since -3min --no-pager | grep -E 'Bot is ready|Traceback|ModuleNotFoundError'
+curl -fsS http://127.0.0.1:3004/health | head -c 300
+systemctl show discord-bot-kanae-claude -p WorkingDirectory -p EnvironmentFiles
+```
+- Discord で、先輩と b0nchichi さんの両方に話しかけて応答と Mem0 を確認する。
+
+ロールバック:
+```bash
+sudo $M rollback discord-bot-kanae-claude.service && sudo systemctl restart discord-bot-kanae-claude
+```
+- 旧 base unit と 8 枚の drop-in が戻る。
+
+`~/kanae-autodeploy.sh` はこのまま使う。fast-lane の drop-in が tree を指している間は、kanae-prod への merge がこれまでどおり届く。
+
+### 6. 引退させる unit
+```bash
+sudo $M retire refresh-cli-identity.timer refresh-cli-identity.service refresh-cli-identity-failure-notify.service \
+  kanae-daily-viewer.service hermes-discord-codex.service
+systemctl --user disable --now overlay-drift.timer   # 旧 overlay 用の drift check。unit_drift_check に置き換え
+```
+- `~/scripts/status_push.sh` の `FALLBACK_ENV`（repo の外）が `$OLD/.env.systemd-forward` を指している。release 化とは無関係だが、archive する前に `$C/systemd-forward.env` を読める形へ直すか、外す。
+
+### 7. 確認と ops チェックの導入
+```bash
+sudo python3 -I $D --compare-tree /home/ubuntu/discord-bot-kanae-prod
+#   fail=0。かなえの interim drop-in と、tree（release と kanae-prod の差）は WARN でよい
+sudo grep -rlE '/home/ubuntu/discord-bot([^-[:alnum:]_.]|$)' /etc/systemd/system   # *.bak だけ（末尾 / の無い参照も拾う）
+crontab -l | grep -cE '/home/ubuntu/discord-bot([^-[:alnum:]_.]|$)'                 # 0（ubuntu で）
+sudo install -o root -g root -m 0644 $R/deploy/cron/unit-drift-check.cron /etc/cron.d/discord-bot-unit-drift
+```
+
+### 8. deploy の profile を full にする（別 PR）
+- 全部移したら、`infra/systemd/discord-bot-autodeploy.service` を `AUTO_DEPLOY_PROFILE=full` に変える。合わせて次の 2 つを更新する。
+  - consumers / ports / liveness を `scripts/auto_deploy.sh` の full と同じにする
+  - sudoers の `DISCORD_RELEASE_RESTART`（`deploy/OPERATIONS_SECURITY.md`）
+- これをするまで、prod の deploy で restart されるのは yui だけ。共有サービスは古い generation に残り、drift check が「running process ... is on generation ...」で FAIL にする。restart してから #127 の prune を走らせる。
+
+### 9. 作業ツリーを archive する
+
+1 週間ほど問題が無ければ、次の順に進める。
+
+```bash
+# WIP のスナップショット（edce629）を、tree の外にも残す
+git -C $OLD bundle create /home/ubuntu/archive/discord-bot-wip-edce629.bundle backup/fable-failover-wip-20261211
+git bundle verify /home/ubuntu/archive/discord-bot-wip-edce629.bundle
+rm -rf $OLD/.venv                                           # 1.7G。もうどの unit も使っていない
+tar --exclude=.venv -C /home/ubuntu -cf /home/ubuntu/archive/discord-bot-tree-20261211.tar discord-bot
+chmod 0600 /home/ubuntu/archive/discord-bot-tree-20261211.tar   # .env* を含む
+```
+- tar を確認してから `rm -rf $OLD` する。
+- `rm -rf $OLD` のあとに、`/home/ubuntu/discord-bot-kanae-prod/.env` を消す。`$OLD/.env` への symlink で、`PYTHON_DOTENV_DISABLED=1` なのでもう読まれていない。
+- 次のものは、どれも旧構成専用でもう使わないので片付けてよい。
+  - `/etc/discord-bot/kanae-overrides/judge-lite-off.env`
+  - `~/scripts/kanae-judge-lite-off.sh` / `kanae-judge-lite-dropin-cleanup.sh`（旧 drop-in を作る・消すための script。再実行すると drift になる）
+- 最後に、使わなくなった overlay を削除する（root）。
+  - `/var/lib/mem0-shared-overlay`
+  - `/var/lib/kanae-claude-performance`
+  - `/var/lib/kanae-claude-quality`
+- `/etc/systemd/system/*.migrate-130`（rollback 用の記録）も、ここで消してよい。

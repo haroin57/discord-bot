@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 
-UNIT = "discord-bot"
+UNIT = os.environ.get("JOURNAL_UNIT", "discord-bot")
 SELECT_LEVELS = {"WARNING", "ERROR", "CRITICAL"}
 FLUSH_INTERVAL_S = 5
 MAX_BATCH_CHARS = 1800

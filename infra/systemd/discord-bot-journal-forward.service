@@ -1,0 +1,48 @@
+# Managed in the repo: infra/systemd/discord-bot-journal-forward.service (ADR-0065).
+# Install and roll back only with deploy/RUNBOOK.md "Shared services on the
+# release generation". scripts/unit_drift_check.py compares the installed copy
+# with this file.
+[Unit]
+Description=Forward Kanae bot journal (WARNING+) to Discord webhook (SRE-C0d)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kanae-journal-forward
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
+EnvironmentFile=/etc/discord-bot/credentials/journal-forward.env
+ExecStart=/var/lib/discord-bot-releases/prod/current/venv/bin/python -I -B -u /var/lib/discord-bot-releases/prod/current/src/scripts/journal_forward.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=discord-bot-journal-forward
+UMask=0077
+MemoryMax=100M
+
+# Stateless stdlib forwarder: a dynamic UID that can read the journal and
+# nothing else (it used to run as ubuntu from the retired working tree).
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

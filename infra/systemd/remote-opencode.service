@@ -1,3 +1,7 @@
+# Managed in the repo: infra/systemd/remote-opencode.service (ADR-0065).
+# Install and roll back only with deploy/RUNBOOK.md "Shared services on the
+# release generation". scripts/unit_drift_check.py compares the installed copy
+# with this file.
 [Unit]
 Description=remote-opencode Discord Bot
 After=network-online.target
@@ -8,29 +12,26 @@ StartLimitAction=none
 
 [Service]
 Type=simple
-User=kanae-opencode
-Group=kanae-opencode
-SupplementaryGroups=kanae-code
+User=ubuntu
+Group=ubuntu
 WorkingDirectory=/home/ubuntu
 Environment=PATH=/home/ubuntu/.opencode/bin:/home/ubuntu/.volta/bin:/home/ubuntu/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-Environment=HOME=/var/lib/kanae-opencode
+Environment=HOME=/home/ubuntu
+# Was the retired working tree's optional .env (ADR-0065). Not our code: it
+# keeps running as ubuntu from its volta install until it gets its own
+# identity (deploy/OPERATIONS_SECURITY.md).
 EnvironmentFile=/etc/discord-bot/credentials/remote-opencode.env
-StateDirectory=kanae-opencode
-StateDirectoryMode=0700
-CacheDirectory=kanae-opencode
-CacheDirectoryMode=0700
 ExecStart=/home/ubuntu/.volta/bin/remote-opencode start
 Restart=always
 RestartSec=10s
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=remote-opencode
-UMask=0077
 
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/var/lib/kanae-opencode /var/cache/kanae-opencode /tmp
+ReadWritePaths=/home/ubuntu/.remote-opencode /home/ubuntu/.npm /home/ubuntu/.cache /home/ubuntu/.opencode /home/ubuntu/.local /tmp
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
@@ -41,8 +42,10 @@ RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
-MemoryMax=1200M
-MemoryHigh=700M
+# 2026-07-05 (was drop-in override.conf): ~108MB steady state; the old
+# 1.2GB cap was far too loose for spikes on this host.
+MemoryHigh=400M
+MemoryMax=500M
 OOMScoreAdjust=200
 CPUWeight=50
 IOWeight=50

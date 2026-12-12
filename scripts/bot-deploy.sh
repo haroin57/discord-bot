@@ -25,8 +25,8 @@ RELEASE_ACTIVATION_JOURNAL="${DEPLOY_ACTIVATION_JOURNAL:-${DEPLOY_STATE_DIR}/act
 RELEASE_PUBLISHER="${DEPLOY_RELEASE_PUBLISHER:-/usr/local/libexec/discord-bot-release-publisher}"
 RELEASE_PUBLISHER_USE_SUDO="${DEPLOY_PUBLISHER_USE_SUDO:-1}"
 RELEASE_GENERATION_OWNER_UID="${DEPLOY_GENERATION_OWNER_UID:-0}"
-RELEASE_CONSUMERS="${DEPLOY_CONSUMERS:-chromadb-server mcp-mem0-shared mcp-second-opinion-shared mcp-oracle-shared vi-signal-scheduler intervention-scheduler hermes-discord-codex discord-bot kanae-mcp-forward kanae-systemd-forward}"
-RELEASE_READY_PORTS="${DEPLOY_READY_PORTS:-3004 3002}"
+RELEASE_CONSUMERS="${DEPLOY_CONSUMERS:-chromadb-server mcp-mem0-shared mem0-hook-daemon mcp-second-opinion-shared mcp-oracle-shared mcp-inshi-vault-shared discord-bot kanae-mcp-forward kanae-systemd-forward discord-bot-journal-forward}"
+RELEASE_READY_PORTS="${DEPLOY_READY_PORTS:-3002}"
 RELEASE_LIVENESS_URLS="${DEPLOY_LIVENESS_URLS:-http://127.0.0.1:8765/api/v2/heartbeat}"
 if ! [[ "${SERVICE}" =~ ^[A-Za-z0-9@_.-]+$ ]]; then
     echo "[deploy] invalid service configuration" >&2

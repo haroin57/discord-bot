@@ -1,0 +1,65 @@
+# Managed in the repo: infra/systemd/intervention-scheduler.service (ADR-0065).
+# Install and roll back only with deploy/RUNBOOK.md "Shared services on the
+# release generation". scripts/unit_drift_check.py compares the installed copy
+# with this file.
+[Unit]
+Description=Kanae Intervention Alert check (one run per intervention-scheduler.timer tick, ADR-0027)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# One run per timer tick. Each run starts a fresh process from
+# releases/prod/current, so a generation switch or rollback applies from the
+# next tick without a restart (it replaces the 80-offload-oneshot.conf drop-in
+# that pinned generation 19ccb84 and borrowed the retired working tree's venv).
+Type=oneshot
+User=kanae-intervention
+DynamicUser=yes
+WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
+EnvironmentFile=/etc/discord-bot/credentials/intervention.env
+Environment=HOME=/var/lib/kanae-intervention
+Environment=BOT_STATE_DIR=/var/lib/kanae-intervention/state
+Environment=XDG_CACHE_HOME=/var/cache/kanae-intervention
+Environment=PYTHON_DOTENV_DISABLED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# The 30-minute boundary and thin-market checks use datetime.now().
+Environment=TZ=Asia/Tokyo
+StateDirectory=kanae-intervention kanae-intervention/state
+StateDirectoryMode=0700
+CacheDirectory=kanae-intervention
+CacheDirectoryMode=0700
+ExecStart=/var/lib/discord-bot-releases/prod/current/venv/bin/python -m services.intervention_scheduler --once
+TimeoutStartSec=180
+TimeoutStopSec=15
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=intervention-scheduler
+UMask=0077
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# Legacy relative .state writes land in the scheduler's private state.
+BindPaths=/var/lib/kanae-intervention/state:/var/lib/discord-bot-releases/prod/current/src/.state
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+RestrictRealtime=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+# The check itself is light (one yfinance fetch + scoring).
+MemoryMax=256M
+MemoryHigh=200M
+LimitNOFILE=1024

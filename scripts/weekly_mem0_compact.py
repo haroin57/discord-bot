@@ -32,9 +32,13 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone, timedelta
 from difflib import SequenceMatcher
 
-sys.path.insert(0, "/home/ubuntu/discord-bot")
-from dotenv import load_dotenv
-load_dotenv("/home/ubuntu/discord-bot/.env")
+# Repo root from this file, so a release generation imports its own code
+# rather than whichever checkout happens to live at a fixed path (ADR-0065).
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _REPO)
+from dotenv import load_dotenv  # noqa: E402
+# No-op when PYTHON_DOTENV_DISABLED=1 or the file is absent (release units).
+load_dotenv(os.path.join(_REPO, ".env"))
 
 from services.mem0.client import _get_mem0, _refresh_mem0_client_token  # noqa: E402
 from services.oauth_manager import ensure_valid_token  # noqa: E402

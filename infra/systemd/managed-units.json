@@ -1,0 +1,58 @@
+{
+  "comment": "Units installed from infra/systemd and checked by scripts/unit_drift_check.py (ADR-0065). Paths in 'allow' are exact matches, or prefixes when they end with '/'. Units without 'allow' must run from release_root/current.",
+  "release_root": "/var/lib/discord-bot-releases/prod",
+  "unit_dir": "/etc/systemd/system",
+  "credentials_dir": "/etc/discord-bot/credentials/",
+  "forbidden_path": "/home/ubuntu/discord-bot",
+  "units": {
+    "chromadb-server.service": {},
+    "mcp-mem0-shared.service": {},
+    "mem0-hook-daemon.service": {},
+    "mcp-second-opinion-shared.service": {},
+    "mcp-oracle-shared.service": {},
+    "mcp-inshi-vault-shared.service": {
+      "allow": {"working_directory": ["/home/ubuntu/inshi-vault"]}
+    },
+    "discord-bot-journal-forward.service": {},
+    "kanae-mcp-forward.service": {},
+    "kanae-systemd-forward.service": {},
+    "intervention-scheduler.service": {},
+    "intervention-scheduler.timer": {},
+    "kanae-mem0-maintenance.service": {},
+    "kanae-mem0-maintenance.timer": {},
+    "kanae-mem-pressure-alert.service": {},
+    "kanae-mem-pressure-alert.timer": {},
+    "discord-bot-kanae-claude.service": {
+      "interim": {
+        "50-kanae-prod-fastlane.conf": {
+          "reason": "kanae-prod is still deployed by the fast-lane tree; delete the drop-in when the kanae channel publishes release generations",
+          "allow": {
+            "working_directory": ["/home/ubuntu/discord-bot-kanae-prod"],
+            "exec": ["/home/ubuntu/discord-bot-kanae-prod/"]
+          }
+        }
+      }
+    },
+    "mcp-x-scraper-shared.service": {
+      "allow": {
+        "working_directory": ["/home/ubuntu/free-code/x-scraper"],
+        "exec": ["/home/ubuntu/free-code/x-scraper/"]
+      }
+    },
+    "remote-opencode.service": {
+      "allow": {
+        "working_directory": ["/home/ubuntu"],
+        "exec": ["/home/ubuntu/.volta/bin/remote-opencode"]
+      }
+    }
+  },
+  "retired": [
+    "vi-signal-scheduler.service",
+    "vi-signal-scheduler.timer",
+    "refresh-cli-identity.service",
+    "refresh-cli-identity.timer",
+    "refresh-cli-identity-failure-notify.service",
+    "kanae-daily-viewer.service",
+    "hermes-discord-codex.service"
+  ]
+}

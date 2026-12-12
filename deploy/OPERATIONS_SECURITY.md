@@ -242,7 +242,7 @@ sudo install -o root -g root -m 0644 \
   docs/2026-07-14-refactor-protected-manifest.sha256 \
   /etc/discord-bot/release/protected-manifest.sha256
 sudo tee /etc/sudoers.d/discord-bot-deploy >/dev/null <<'EOF'
-Cmnd_Alias DISCORD_RELEASE_RESTART = /usr/bin/systemctl restart chromadb-server, /usr/bin/systemctl restart mcp-mem0-shared, /usr/bin/systemctl restart mcp-second-opinion-shared, /usr/bin/systemctl restart mcp-oracle-shared, /usr/bin/systemctl restart vi-signal-scheduler, /usr/bin/systemctl restart intervention-scheduler, /usr/bin/systemctl restart hermes-discord-codex, /usr/bin/systemctl restart discord-bot, /usr/bin/systemctl restart kanae-mcp-forward, /usr/bin/systemctl restart kanae-systemd-forward, /usr/bin/systemctl restart discord-bot-dev
+Cmnd_Alias DISCORD_RELEASE_RESTART = /usr/bin/systemctl restart chromadb-server, /usr/bin/systemctl restart mcp-mem0-shared, /usr/bin/systemctl restart mem0-hook-daemon, /usr/bin/systemctl restart mcp-second-opinion-shared, /usr/bin/systemctl restart mcp-oracle-shared, /usr/bin/systemctl restart mcp-inshi-vault-shared, /usr/bin/systemctl restart discord-bot, /usr/bin/systemctl restart kanae-mcp-forward, /usr/bin/systemctl restart kanae-systemd-forward, /usr/bin/systemctl restart discord-bot-journal-forward, /usr/bin/systemctl restart discord-bot-dev
 Cmnd_Alias DISCORD_RELEASE_PUBLISH = /usr/local/libexec/discord-bot-release-publisher *
 kanae-deploy ALL=(root) NOPASSWD: DISCORD_RELEASE_RESTART, DISCORD_RELEASE_PUBLISH
 EOF

@@ -1,14 +1,20 @@
+# Managed in the repo: infra/systemd/chromadb-server.service (ADR-0065).
+# Install and roll back only with deploy/RUNBOOK.md "Shared services on the
+# release generation". scripts/unit_drift_check.py compares the installed copy
+# with this file.
 [Unit]
 Description=ChromaDB HTTP server (Mem0 backend)
-Documentation=file:///home/ubuntu/discord-bot/docs/chromadb-server-mode-requirements.md
+Documentation=file:///var/lib/discord-bot-releases/prod/current/src/docs/chromadb-server-mode-requirements.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
+# Chroma needs nothing from ubuntu's home, so it runs as its own system user.
+# The data lives outside every release generation and survives generation
+# switches and rollbacks.
 User=kanae-chroma
 Group=kanae-chroma
-SupplementaryGroups=kanae-code
 WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
 Environment=HOME=/var/lib/kanae-chroma
 StateDirectory=kanae-chroma
@@ -23,17 +29,22 @@ StandardError=journal
 SyslogIdentifier=chromadb-server
 UMask=0007
 
-# Resource limits per requirements §3.1.4. MemoryHigh = soft cap (cgroup reclaim
-# pressure), MemoryMax = hard kill. Sized below the bot+MCP combined footprint
-# from the SEGV incident, leaving headroom on the 2GB host.
-MemoryHigh=250M
-MemoryMax=400M
+# 2026-10-16 memory-diet (was drop-in 60-memory-guard.conf): the Rust
+# `chroma run` server grows about 400MB/day and plateaus around 510MB after a
+# restart. chromadb-restart.timer restarts it daily at 05:30. MemoryHigh is
+# deliberately unset (infinity): in cgroup v2 it throttles instead of killing,
+# so a leak between High and Max would make Mem0 slow for hours instead of
+# failing. With only MemoryMax plus a swap cap the leak ends in an OOM kill,
+# and Restart=on-failure brings chroma back in seconds.
+MemoryHigh=infinity
+MemoryMax=900M
+MemorySwapMax=256M
 LimitNOFILE=4096
 
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=yes
 ReadWritePaths=/var/lib/kanae-chroma /var/cache/kanae-chroma
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

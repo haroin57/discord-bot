@@ -1,0 +1,12 @@
+# Managed in the repo: infra/systemd/intervention-scheduler.timer (ADR-0065).
+[Unit]
+Description=Run the intervention check every 30 minutes
+
+[Timer]
+OnCalendar=*-*-* *:00,30:00 Asia/Tokyo
+Unit=intervention-scheduler.service
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

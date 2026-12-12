@@ -61,6 +61,7 @@ files = [
     "services/offload/knowledge_server.py",
     "services/work_context.py",
     "services/response_preferences.py",
+    "scripts/unit_drift_check.py",
 ]
 ignore_missing_imports = true
 check_untyped_defs = true

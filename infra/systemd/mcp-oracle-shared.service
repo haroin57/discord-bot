@@ -1,70 +1,55 @@
+# Managed in the repo: infra/systemd/mcp-oracle-shared.service (ADR-0065).
+# Install and roll back only with deploy/RUNBOOK.md "Shared services on the
+# release generation". scripts/unit_drift_check.py compares the installed copy
+# with this file.
 [Unit]
-# Shared oracle MCP. oracle-mcp is a node stdio server, so we can't do native
-# HTTP the way the FastMCP servers do — supergateway bridges stdio->streamable
-# HTTP on 127.0.0.1:8015/mcp. One daemon for all parallel Claude Code sessions
-# instead of a ~104MB node child each. (Phase 1.5 stdio dedup.)
-Description=Shared MCP: oracle (supergateway stdio->streamable HTTP, :8015)
-Documentation=file:///home/ubuntu/discord-bot/docs/oracle_mcp.md
+# Shared oracle MCP. oracle-mcp is a node stdio server; supergateway bridges
+# stdio -> streamable HTTP on 127.0.0.1:8015/mcp. See docs/oracle_mcp.md.
+Description=Shared MCP: oracle (supergateway stdio->streamable HTTP, 127.0.0.1:8015)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=kanae-oracle
-Group=kanae-oracle
-SupplementaryGroups=kanae-code
+# Stays on ubuntu for now (ADR-0065): node, supergateway and oracle-mcp are
+# installed under /home/ubuntu/.volta, and the launcher re-applies the repo's
+# patches to them on every start.
+User=ubuntu
+Group=ubuntu
 WorkingDirectory=/var/lib/discord-bot-releases/prod/current/src
 EnvironmentFile=/etc/discord-bot/credentials/mcp-oracle.env
-Environment=HOME=/var/lib/kanae-oracle
+Environment=HOME=/home/ubuntu
 # volta node bin first so supergateway + the wrapped oracle-mcp resolve.
 Environment=PATH=/home/ubuntu/.volta/tools/image/node/24.14.1/bin:/home/ubuntu/.volta/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHON_DOTENV_DISABLED=1
-StateDirectory=kanae-oracle
-StateDirectoryMode=0700
-CacheDirectory=kanae-oracle
-CacheDirectoryMode=0700
-# The wrapper applies and verifies the loopback-bind patch before Node loads
-# supergateway. Startup fails closed if the installed version is unpatched.
+# The launcher applies infra/supergateway-patches (loopback bind among them)
+# and refuses to start when the 127.0.0.1 bind patch is absent. The previous
+# unit ran supergateway directly and listened on *:8015.
 ExecStart=/var/lib/discord-bot-releases/prod/current/src/scripts/oracle_supergateway_launch.sh
 Restart=always
 RestartSec=10
 # control-group kill so supergateway's wrapped bash -> oracle-mcp child chain
-# gets fully reaped on restart (child-leak guard).
+# gets fully reaped on restart (child-leak guard, ADR-0037).
 KillMode=control-group
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=mcp-oracle-shared
 UMask=0077
 
-# Filesystem and kernel hardening. The installed Node packages are read-only;
-# the launcher fails closed when the operator-installed loopback patch is absent.
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/var/lib/kanae-oracle /var/cache/kanae-oracle
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
-ProtectControlGroups=yes
-ProtectHostname=yes
-ProtectClock=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-RestrictNamespaces=yes
-RestrictSUIDSGID=yes
-LockPersonality=yes
-MemoryDenyWriteExecute=no
-RestrictRealtime=yes
-SystemCallArchitectures=native
-CapabilityBoundingSet=
-
-# Resource cap. The stdio child was ~104MB, but running it under supergateway
-# means two node runtimes (gateway + oracle-mcp) whose combined baseline heap
-# measures ~215MB idle. Cap above that so we're not pinned at MemoryHigh with
-# constant cgroup reclaim pressure; MemoryMax still hard-kills a runaway.
+# Stateless mode spawns a transient launcher->node chain per HTTP request.
+# Idle is ~30MB; each in-flight request peaks at ~146MB (ADR-0043).
 MemoryHigh=384M
 MemoryMax=512M
 LimitNOFILE=4096
+
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target
