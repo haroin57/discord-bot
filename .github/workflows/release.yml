@@ -147,6 +147,19 @@ jobs:
       - name: Run integration lane
         run: python scripts/run_test_lane.py integration --workers auto
 
+  mem0-e2e:
+    needs: trust-controller
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-tests
+      - name: Run deterministic Mem0 E2E lane
+        run: python scripts/run_test_lane.py mem0-e2e --workers auto
+
   offline-eval:
     needs: trust-controller
     runs-on: ubuntu-24.04
@@ -176,6 +189,7 @@ jobs:
       - unit-fast
       - characterization
       - integration
+      - mem0-e2e
       - offline-eval
       - security
     runs-on: ubuntu-24.04

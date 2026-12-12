@@ -34,6 +34,7 @@ REQUIRED_JOBS = {
     "unit-fast",
     "characterization",
     "integration",
+    "mem0-e2e",
     "offline-eval",
     "security",
 }

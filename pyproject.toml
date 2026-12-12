@@ -12,6 +12,8 @@ markers = [
     "eval: deterministic offline quality evaluation; network access is forbidden",
     "legacy: superseded test retained temporarily with a documented replacement",
     "process_state_mutation: test intentionally verifies an environment or cwd lifecycle mutation",
+    "mem0_e2e: deterministic Mem0 end-to-end lane (local chroma + fakes, no network; ADR-0068)",
+    "mem0_live: opt-in Mem0 E2E quality run against real OAuth LLM + embeddings (MEM0_E2E_LIVE=1, never CI)",
 ]
 
 # Keep local pytest deterministic and isolated. CI executes each fixed lane
