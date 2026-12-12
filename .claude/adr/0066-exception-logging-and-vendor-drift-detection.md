@@ -1,4 +1,4 @@
-# ADR-0065: 例外ログに中身を残し、vendored llm_mem0 のズレを起動時に検出する
+# ADR-0066: 例外ログに中身を残し、vendored llm_mem0 のズレを起動時に検出する
 
 ## Status: accepted
 

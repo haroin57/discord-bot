@@ -91,7 +91,7 @@ files and `py.typed`, excluding caches and the generated module). The new
 (`VERSION`, `SOURCE_DIGEST`, `DIGEST_ALGORITHM`) into the build directory, so
 every wheel records the digest of the source it was built from; the source
 tree is not modified. All metadata stays in `pyproject.toml`. The bot compares
-this with its checkout at startup and reports `vendor_drift` (ADR-0065).
+this with its checkout at startup and reports `vendor_drift` (ADR-0066).
 `SNAPSHOT.sha256` adds the two new files and re-pins `pyproject.toml`; the
 pre-existing drift of `client.py`, `dedup.py`, `search.py` and `settings.py`
 is still left as found.
