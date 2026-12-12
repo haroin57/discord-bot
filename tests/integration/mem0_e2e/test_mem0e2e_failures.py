@@ -1,0 +1,155 @@
+"""B. Failure modes: the turn always answers, and Mem0 state stays honest.
+
+Recall hangs / store exceptions / provider 429 / poison batches, on both
+paths. "Answers" means the turn reached the (mocked) model call; "honest"
+means a failed ingest is retained or dead-lettered, never silently acked.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from _mem0e2e_support import mark
+
+pytestmark = [pytest.mark.mem0_e2e]
+
+
+
+def batch_files(state_dir: str, sub: str) -> list[Path]:
+    return sorted((Path(state_dir) / sub).glob("*")) if (Path(state_dir) / sub).exists() else []
+
+
+async def recover(world, user_id: int, *, times: int = 1) -> None:
+    import bot_record
+    from config import STATE_DIR
+
+    for _ in range(times):
+        await bot_record.recover_alpha_batches_once(
+            add_memories=world.mem0.add_memories, allowed_user_ids=[str(user_id)],
+            state_dir=STATE_DIR, max_age_seconds=0, max_batches=10,
+            retry_base_seconds=0, retry_max_seconds=0,
+        )
+
+
+async def test_hung_recall_times_out_and_the_turn_still_answers(discord, world, ids, script, monkeypatch):
+    import config
+
+    value = mark("HANG")
+    await world.add(ids.haroin, f"先輩は {value} の資料を持っています。")
+    monkeypatch.setattr(config, "MEM0_RECALL_TIMEOUT_S", 0.5)
+    script.add("rewrite", error="hang")
+    turn = await discord.send(ids.haroin, f"かなえ {value} の資料って誰が持ってたっけ、確認したい")
+    assert turn.reached
+    assert "<retrieved_memories" not in turn.prompt
+
+
+@pytest.mark.parametrize("operation", ["query", "get"])
+async def test_store_exception_during_recall_does_not_break_the_turn(
+        operation, discord, world, ids, script, monkeypatch):
+    value = mark("EXC")
+    await world.add(ids.haroin, f"先輩は {value} の予約をしています。")
+    mem = world.mem0.client._get_mem0()
+
+    def broken(*args, **kwargs):
+        raise ConnectionError("chroma unreachable (e2e)")
+
+    with pytest.MonkeyPatch.context() as outage:
+        outage.setattr(mem.vector_store.collection, operation, broken)
+        turn = await discord.send(ids.haroin, f"かなえ {value} の予約ってどうなってたか教えて")
+    assert turn.reached
+    after = await discord.send(ids.haroin, f"かなえ {value} の予約ってどうなってたか教えて")
+    assert value in after.prompt, "recall did not recover once the store came back"
+
+
+async def test_store_exception_during_ingest_keeps_the_batch(discord, world, ids, script, monkeypatch):
+    value = mark("ADDFAIL")
+    mem = world.mem0.client._get_mem0()
+
+    def broken(*args, **kwargs):
+        raise ConnectionError("chroma unreachable (e2e)")
+
+    with pytest.MonkeyPatch.context() as outage:
+        outage.setattr(mem.vector_store.collection, "add", broken)
+        turn = await discord.send(ids.haroin, f"かなえ 覚えておいて。先輩は {value} を予約しました。")
+    assert turn.reached
+    assert not any(value in t for t in await world.texts(ids.haroin))
+    if not world.alpha:
+        pytest.skip("legacy batch ingest has no retry/ack contract (fire-and-forget)")
+    await recover(world, ids.haroin)
+    assert any(value in t for t in await world.texts(ids.haroin)), "failed batch was not retried"
+
+
+async def test_one_429_is_absorbed_by_the_extraction_retry(discord, world, ids, script):
+    if not world.alpha:
+        pytest.skip("legacy extraction has no per-call retry")
+    value = mark("RATE")
+    script.add("extract", error="429", times=1)
+    turn = await discord.send(ids.haroin, f"かなえ 覚えておいて。先輩は {value} に行きます。")
+    assert turn.reached
+    assert any(value in t for t in await world.texts(ids.haroin))
+
+
+async def test_429_for_a_whole_drain_is_retried_not_lost(discord, world, ids, script):
+    value = mark("RATE")
+    # Every extraction attempt of the first drain is rate limited.
+    attempts = int(os.environ.get("MEM0_EXTRACT_MAX_ATTEMPTS", "2"))
+    script.add("extract", error="429", times=attempts)
+    turn = await discord.send(ids.haroin, f"かなえ 覚えておいて。先輩は {value} に行きます。")
+    assert turn.reached
+    if not world.alpha:
+        assert not any(value in t for t in await world.texts(ids.haroin))
+        pytest.skip("legacy fails open on 429: the batch is dropped (no retry contract)")
+    from config import STATE_DIR
+
+    assert not any(value in t for t in await world.texts(ids.haroin))
+    assert not batch_files(STATE_DIR, "mem0_batch_deadletter")
+    await recover(world, ids.haroin)
+    assert any(value in t for t in await world.texts(ids.haroin))
+
+
+async def test_sustained_429_never_deadletters_a_healthy_batch(discord, world, ids, script, request):
+    if not world.alpha:
+        pytest.skip("alpha batch contract only")
+    request.applymarker(pytest.mark.xfail(
+        strict=True, reason="#115 429 is swallowed into '' -> truncated_extraction -> deterministic"))
+    from config import MEM0_BATCH_MAX_DETERMINISTIC_FAILURES, STATE_DIR
+
+    value = mark("RATE")
+    outage = script.add("extract", error="429")
+    await discord.send(ids.haroin, f"かなえ 覚えておいて。先輩は {value} に行きます。")
+    await recover(world, ids.haroin, times=MEM0_BATCH_MAX_DETERMINISTIC_FAILURES)
+    script.rules.remove(outage)
+    assert not batch_files(STATE_DIR, "mem0_batch_deadletter"), "a rate-limited batch was dead-lettered"
+    await recover(world, ids.haroin)
+    assert any(value in t for t in await world.texts(ids.haroin))
+
+
+async def test_poison_batch_is_deadlettered_and_does_not_block_the_channel(discord, world, ids, script):
+    if not world.alpha:
+        pytest.skip("alpha batch contract only (ADR-0057)")
+    from config import MEM0_BATCH_MAX_DETERMINISTIC_FAILURES, STATE_DIR
+
+    poison, later = mark("POISON"), mark("LATER")
+    script.add("extract", match=poison, reply={"facts": "not-a-list"})
+    turn = await discord.send(ids.haroin, f"かなえ 覚えておいて。先輩は {poison} です。")
+    assert turn.reached
+    await recover(world, ids.haroin, times=MEM0_BATCH_MAX_DETERMINISTIC_FAILURES)
+    dead = batch_files(STATE_DIR, "mem0_batch_deadletter")
+    assert dead, "poison batch was never dead-lettered"
+    lines = [json.loads(line) for path in dead for line in path.read_text().splitlines()]
+    assert any(poison in json.dumps(line, ensure_ascii=False) for line in lines)
+    await discord.send(ids.haroin, f"かなえ 覚えておいて。先輩は {later} が好きです。")
+    texts = " ".join(await world.texts(ids.haroin))
+    assert later in texts and poison not in texts
+
+
+async def test_provider_exception_keeps_turn_answering(discord, world, ids, script):
+    value = mark("BOOM")
+    script.add("*", error="exception")
+    turn = await discord.send(ids.haroin, f"かなえ 覚えておいて。先輩は {value} を買いました。")
+    assert turn.reached
+    assert not any(value in t for t in await world.texts(ids.haroin))
