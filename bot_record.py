@@ -33,8 +33,19 @@ from config import (
     MEM0_LEGACY_CONTEXT,
     STATE_DIR,
 )
+from services.failure_log import RepeatedFailureLog, describe_exc
 
 log = logging.getLogger(__name__)
+
+# Background failures repeat every turn/tick; each logs its first occurrence
+# with traceback and then counts (issue #121: 821 bare "TypeError" lines).
+_LEGACY_CONTEXT_FAILURES = RepeatedFailureLog(log, "Mem0 legacy context load")
+_INGEST_FAILURES = RepeatedFailureLog(log, "Mem0 batch ingest")
+_LEASE_RENEW_FAILURES = RepeatedFailureLog(log, "Mem0 batch lease renew")
+_RETRY_PERSIST_FAILURES = RepeatedFailureLog(log, "Mem0 retry persistence")
+_DEADLETTER_PERSIST_FAILURES = RepeatedFailureLog(log, "Mem0 dead-letter persistence")
+_RECOVERY_TICK_FAILURES = RepeatedFailureLog(log, "Mem0 recovery tick")
+_LINEAGE_RECOVERY_FAILURES = RepeatedFailureLog(log, "Mem0 lineage recovery")
 
 # Provider errors that repeat for the same batch input, so retrying them only
 # burns extraction calls (issue #103). Anything else (transport, projection,
@@ -135,8 +146,10 @@ async def record_turn(
                     _ctx_for_mem0 = "\n".join(
                         f"{m['role']}: {m['content'][:300]}" for m in recent[-10:]
                     )
-            except Exception:
-                pass
+                _LEGACY_CONTEXT_FAILURES.success()
+            except Exception as exc:
+                # Fail open: ingest without the context hint.
+                _LEGACY_CONTEXT_FAILURES.failure(exc, f"channel={message.channel.id}")
 
     if _should_flush:
         _batch_turns, _ = await asyncio.to_thread(
@@ -242,7 +255,8 @@ async def _batch_io(operation, *args, **kwargs):
         try:
             worker.result()
         except Exception as exc:
-            log.warning("Mem0 batch I/O failed during cancellation: %s", type(exc).__name__)
+            log.warning("Mem0 batch I/O failed during cancellation: %s", describe_exc(exc),
+                        exc_info=True)
         raise cancelled
     return worker.result()
 
@@ -259,11 +273,17 @@ async def _drain_alpha_owner(*, batch, state_dir, channel_id, user_id, add_memor
         async def renew():
             while True:
                 await asyncio.sleep(30)
+                reason = "renew rejected (lease expired or taken over)"
                 try:
                     ok = await _batch_io(batch.renew_batch, state_dir, lease)
-                except Exception:
-                    ok = False
+                    _LEASE_RENEW_FAILURES.success()
+                except Exception as exc:
+                    _LEASE_RENEW_FAILURES.failure(
+                        exc, f"channel={channel_id} batch_id={lease.batch_id}")
+                    ok, reason = False, describe_exc(exc)
                 if not ok:
+                    log.warning("Mem0 batch lease lost: channel=%s batch_id=%s reason=%s",
+                                channel_id, lease.batch_id, reason)
                     lost_lease.set()
                     return
 
@@ -327,7 +347,8 @@ async def _drain_alpha_owner(*, batch, state_dir, channel_id, user_id, add_memor
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            error = type(exc).__name__
+            error = describe_exc(exc)  # persisted as last_error: redacted, bounded
+            _INGEST_FAILURES.failure(exc, f"channel={channel_id} batch_id={lease.batch_id}")
         finally:
             heartbeat.cancel()
             with suppress(asyncio.CancelledError):
@@ -344,7 +365,10 @@ async def _drain_alpha_owner(*, batch, state_dir, channel_id, user_id, add_memor
                                                  f"{reason}: {error}", retry_count=retry_count,
                                                  kind=kind)
                     except Exception as exc:
-                        log.warning("Mem0 dead-letter persistence failed: %s", type(exc).__name__)
+                        _DEADLETTER_PERSIST_FAILURES.failure(
+                            exc, f"channel={channel_id} batch_id={lease.batch_id}")
+                    else:
+                        _DEADLETTER_PERSIST_FAILURES.success()
                 if parked:
                     log.error(
                         "Mem0 batch dead-lettered: channel=%s batch_id=%s user_id=%s reason=%s "
@@ -361,7 +385,10 @@ async def _drain_alpha_owner(*, batch, state_dir, channel_id, user_id, add_memor
                                         made_progress=made_progress,
                                         deterministic=kind == "deterministic")
                     except Exception as exc:
-                        log.warning("Mem0 retry persistence failed: %s", type(exc).__name__)
+                        _RETRY_PERSIST_FAILURES.failure(
+                            exc, f"channel={channel_id} batch_id={lease.batch_id}")
+                    else:
+                        _RETRY_PERSIST_FAILURES.success()
                     log.warning(
                         "Mem0 batch retained for retry: channel=%s batch_id=%s kind=%s "
                         "retry_count=%d reason=%s",
@@ -440,13 +467,17 @@ async def alpha_recovery_worker(*, add_memories, allowed_user_ids):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.warning("Mem0 recovery tick failed: %s", type(exc).__name__)
+            _RECOVERY_TICK_FAILURES.failure(exc)
+        else:
+            _RECOVERY_TICK_FAILURES.success()
         try:
             await _recover_alpha_lineage_once()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.warning("Mem0 lineage recovery failed: %s", type(exc).__name__)
+            _LINEAGE_RECOVERY_FAILURES.failure(exc)
+        else:
+            _LINEAGE_RECOVERY_FAILURES.success()
         await asyncio.sleep(interval)
 
 

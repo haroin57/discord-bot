@@ -13,6 +13,7 @@ import os
 import pwd
 import re
 import stat
+import sys
 import threading
 import time
 from pathlib import Path
@@ -357,6 +358,21 @@ def _check_mem0() -> dict[str, Any]:
         return {"ok": False, "reason": f"unexpected:{type(e).__name__}"}
 
 
+def _with_vendor_status(mem0_st: dict[str, Any]) -> dict[str, Any]:
+    """Attach the Mem0 vendor drift result (issue #121) when the alpha
+    bootstrap has run; drift makes the mem0 subsystem not ok."""
+    # Never import services.mem0 here: that runs the whole Mem0 bootstrap.
+    module = sys.modules.get("services.mem0.vendor_drift")
+    vendor_st = module.status() if module is not None else None
+    if vendor_st is None:
+        return mem0_st
+    mem0_st = {**mem0_st, "vendor": vendor_st}
+    if not vendor_st.get("ok", True):
+        mem0_st["ok"] = False
+        mem0_st.setdefault("reason", "vendor_drift")
+    return mem0_st
+
+
 def _check_system() -> dict[str, Any]:
     """Host-level resource snapshot (SRE-C0c). Informational — the external
     Worker probe decides alert thresholds, not this endpoint. Only flags
@@ -403,7 +419,7 @@ def get_readiness_snapshot(bot=None) -> dict[str, Any]:
     """Compose the dependency readiness snapshot used by ``/ready``."""
     discord_st = _check_discord(bot)
     oauth_st = _check_oauth()
-    mem0_st = _check_mem0()
+    mem0_st = _with_vendor_status(_check_mem0())
     system_st = _check_system()
     release_st = _check_release()
     from services.codex_app_server import readiness as codex_readiness
