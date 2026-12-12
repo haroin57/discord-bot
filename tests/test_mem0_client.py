@@ -398,14 +398,14 @@ class TestGetAllMemories:
         await client_mod.get_all_memories("user123", limit=50)
         mock_mem.get_all.assert_called_once_with(user_id="user123", limit=50)
 
-    async def test_no_limit_kwarg_when_none(self, monkeypatch):
+    async def test_limit_none_is_forwarded_as_unbounded(self, monkeypatch):
+        # Omitting limit inherits mem0ai's silent 100-row default (#136).
         mock_mem = MagicMock()
         mock_mem.get_all = MagicMock(return_value={"results": []})
         monkeypatch.setattr(client_mod, "_get_mem0", MagicMock(return_value=mock_mem))
 
         await client_mod.get_all_memories("user123", limit=None)
-        call_kwargs = mock_mem.get_all.call_args[1]
-        assert "limit" not in call_kwargs
+        mock_mem.get_all.assert_called_once_with(user_id="user123", limit=None)
 
     async def test_returns_empty_when_result_is_unexpected_type(self, monkeypatch):
         mock_mem = MagicMock()
