@@ -68,7 +68,13 @@ from services.mem0 import (  # noqa: E402
     search_memories_smart,
 )
 from services.mem0.api_contracts import contracts  # noqa: E402
-from services.mem0.format import ASSOC_PREFIX  # noqa: E402
+try:
+    from services.mem0.format import ASSOC_PREFIX  # noqa: E402
+except ImportError:
+    # With MEM0_ALPHA_ENABLED=1, services.mem0.format is an alias of
+    # llm_mem0.format, which has no retrieval-v1 associates and so no prefix.
+    # Keep the marker identical to services/mem0/format.py.
+    ASSOC_PREFIX = "関連: "
 from services.memory_policy import get_memory_policy  # noqa: E402
 
 # Log to stderr only — stdout is reserved for MCP protocol
