@@ -28,7 +28,6 @@ from _mem0e2e_support import mark
 
 pytestmark = [pytest.mark.mem0_e2e]
 
-ISSUE_136 = "#136 legacy get_all_memories() silently caps at mem0's default 100 rows"
 ISSUE_RESURFACE = "#141"
 
 
@@ -257,9 +256,8 @@ async def test_forget_refuses_another_users_memory_id(commands, world, ids, scri
     assert any(value in t for t in await world.texts(ids.b0n))
 
 
-async def test_forget_reaches_memories_beyond_the_first_hundred(commands, world, ids, script, request):
-    if not world.alpha:
-        request.applymarker(pytest.mark.xfail(strict=True, reason=ISSUE_136))
+async def test_forget_reaches_memories_beyond_the_first_hundred(commands, world, ids, script):
+    """#136: the legacy listing used to stop at mem0's default 100 rows."""
     mem = world.mem0.client._get_mem0()
     owner = str(ids.haroin)
     for i in range(105):

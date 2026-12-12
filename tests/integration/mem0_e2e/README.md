@@ -52,11 +52,11 @@ HOME と `MEM0_DIR` は常に tmp です。
 
 | 部品 | 正常系 | 異常系 |
 |---|---|---|
-| MCP streamable HTTP（生の JSON-RPC / SSE、`test_mem0e2e_mcp_http.py`） | `test_tools_are_advertised`, `test_add_search_list_delete_round_trip`, `test_list_all_pages_without_overlap`, `test_fact_history_contract`, `test_allowlisted_instance_keeps_admins_apart`, `test_memories_survive_a_server_restart`, `test_concurrent_adds_lose_no_writes`, `test_concurrent_searches_never_cross_talk`, `test_unicode_emoji_code_and_zero_width_round_trip` | `test_shared_instance_rejects_other_namespaces`, `test_malformed_user_ids_are_rejected`, `test_delete_of_unknown_and_foreign_ids_is_indistinguishable`, `test_malformed_jsonrpc_frames_get_errors_and_server_survives`, `test_wrong_types_and_missing_args_are_tool_errors`, `test_extra_arguments_do_not_change_the_namespace`, `test_extreme_limits_are_clamped`, `test_out_of_range_offsets_are_rejected`, `test_huge_payload_is_bounded`, `test_chroma_outage_is_a_clean_error_not_a_crash`（legacy は xfail #142）, `test_delete_reaches_memories_beyond_the_first_hundred`（legacy は xfail #136、alpha は xfail #143） |
+| MCP streamable HTTP（生の JSON-RPC / SSE、`test_mem0e2e_mcp_http.py`） | `test_tools_are_advertised`, `test_add_search_list_delete_round_trip`, `test_list_all_pages_without_overlap`, `test_fact_history_contract`, `test_allowlisted_instance_keeps_admins_apart`, `test_memories_survive_a_server_restart`, `test_concurrent_adds_lose_no_writes`, `test_concurrent_searches_never_cross_talk`, `test_unicode_emoji_code_and_zero_width_round_trip` | `test_shared_instance_rejects_other_namespaces`, `test_malformed_user_ids_are_rejected`, `test_delete_of_unknown_and_foreign_ids_is_indistinguishable`, `test_malformed_jsonrpc_frames_get_errors_and_server_survives`, `test_wrong_types_and_missing_args_are_tool_errors`, `test_extra_arguments_do_not_change_the_namespace`, `test_extreme_limits_are_clamped`, `test_out_of_range_offsets_are_rejected`, `test_huge_payload_is_bounded`, `test_chroma_outage_is_a_clean_error_not_a_crash`（legacy は xfail #142）, `test_delete_reaches_memories_beyond_the_first_hundred`（#136 の回帰テスト。alpha は xfail #143） |
 | MCP stdio（bot の `_spawn_one` + 公式 `ClientSession`、`test_mem0e2e_mcp_stdio.py`） | `test_bot_config_derives_the_allow_list_from_admins`, `test_stdio_lists_tools_and_round_trips`, `test_stdio_serves_both_admins_without_cross_talk`, `test_stdio_survives_a_burst_of_calls` | `test_stdio_rejects_non_admin_namespaces`。プロセスが reap されたことは毎回確認する |
 | hook daemon（unix socket、`test_mem0e2e_surfaces.py`） | `test_hook_daemon_answers_queries_for_its_fixed_user`, `test_hook_daemon_concurrent_clients_get_their_own_answers`, `test_hook_search_client_against_daemon` | `test_hook_daemon_empty_line_and_garbage_return_empty`, `test_hook_daemon_slow_client_is_cut_off` |
 | `/ready` の mem0 subsystem | `test_ready_reports_reachable_chroma`, `test_ready_embedded_mode_checks_the_store_directory`（この PR で直した TypeError の回帰テスト） | `test_ready_reports_unreachable_chroma` |
-| slash command（`/remember` `/recall` `/forget`） | `test_recall_lists_only_the_callers_memories`, `test_remember_command_is_recalled_in_conversation`, `test_forget_by_id_removes_the_memory_from_store_and_recall`（legacy は xfail #141） | `test_nonadmin_is_refused_by_memory_commands`, `test_forget_refuses_another_users_memory_id`, `test_forget_reaches_memories_beyond_the_first_hundred`（legacy は xfail #136） |
+| slash command（`/remember` `/recall` `/forget`） | `test_recall_lists_only_the_callers_memories`, `test_remember_command_is_recalled_in_conversation`, `test_forget_by_id_removes_the_memory_from_store_and_recall`（legacy は xfail #141） | `test_nonadmin_is_refused_by_memory_commands`, `test_forget_refuses_another_users_memory_id`, `test_forget_reaches_memories_beyond_the_first_hundred`（#136 の回帰テスト） |
 | embedded chroma（`test_mem0e2e_embedded.py`） | `test_embedded_round_trip_namespaces_and_delete`, `test_embedded_store_lives_under_the_state_dir` | — |
 | kanae-daily-viewer | このリポジトリに無い（docs で言及されているだけ）ので対象外 | — |
 
@@ -95,10 +95,11 @@ HOME と `MEM0_DIR` は常に tmp です。
 
 ## この PR の時点で既知の不具合（strict xfail）
 
+#136（legacy の `get_all_memories()` が 100 件で切れる）は `fix/mem0-getall-limit-136` を merge したので、xfail ではなく回帰テストになっている。
+
 | issue | 経路 | 内容 |
 |---|---|---|
 | #115 | alpha | 429 が `""` → `truncated_extraction`（決定的な失敗扱い）になり、5 回で dead-letter される |
-| #136 | legacy | `get_all_memories()` が 100 件で切れる（MCP の delete と `/forget` が 101 件目以降に届かない） |
 | #140 | alpha | 記憶の scrub が legacy より弱い |
 | #141 | legacy | archive / delete した事実が BM25 経由で recall に戻ってくる |
 | #142 | legacy | grounding が無い、長文の末尾を切り捨てる、chroma 停止中の add が `stored 0` を返す |

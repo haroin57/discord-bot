@@ -25,7 +25,6 @@ pytestmark = [pytest.mark.mem0_e2e]
 
 HAROIN = support.HAROIN_ID
 B0N = support.B0NCHICHI_ID
-ISSUE_136 = "#136 legacy get_all_memories() silently caps at mem0's default 100 rows"
 ISSUE_LEGACY_INGEST = "#142"
 ISSUE_ALPHA_DELETE = "#143 alpha delete reports failure while lineage discovery pages past 100 rows"
 
@@ -158,8 +157,8 @@ def test_delete_of_unknown_and_foreign_ids_is_indistinguishable(mcp_multi):
 
 
 def test_delete_reaches_memories_beyond_the_first_hundred(mcp, http_world, request):
-    request.applymarker(pytest.mark.xfail(
-        strict=True, reason=ISSUE_136 if http_world["path"] == "legacy" else ISSUE_ALPHA_DELETE))
+    if http_world["path"] == "alpha":
+        request.applymarker(pytest.mark.xfail(strict=True, reason=ISSUE_ALPHA_DELETE))
     batch = mark("BULK")
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(lambda i: add(mcp, f"先輩の大量メモ {batch} の{i}番目は {mark('X')} です。"), range(110)))

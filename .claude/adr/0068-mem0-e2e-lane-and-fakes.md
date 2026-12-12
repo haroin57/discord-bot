@@ -30,7 +30,7 @@ Mem0 の不具合は、これまで sandbox の手動 E2E（#135 のコメント
 - 共通の root conftest は、テストごとにプロセスの状態を snapshot する。module fixture はそれより先に動くので、bot の import（約 4 秒）は module ごとに 1 回で済む。
 
 **不具合の扱い**
-小さくて範囲内のものは直した（`/ready` の embedded モードで `str / "mem0_db"` が TypeError になる件）。それ以外は issue を立てて `xfail(strict=True, reason="#N")` にした（#140〜#143、既存の #115、#136）。strict なので、直ると XPASS になって失敗し、xfail を外し忘れることがない。
+小さくて範囲内のものは直した（`/ready` の embedded モードで `str / "mem0_db"` が TypeError になる件）。それ以外は issue を立てて `xfail(strict=True, reason="#N")` にした（#140〜#143、既存の #115）。#136 は修正ブランチを merge 済みなので回帰テストにした。strict なので、直ると XPASS になって失敗し、xfail を外し忘れることがない。
 
 ## Consequences:
 - 実際の呼び出し元から store までを、ネットワークなしで約 2 分（`-n 4`）で通せるようになった。CI の `mem0-e2e` job が release gate の必須条件になる。
