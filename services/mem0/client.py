@@ -562,7 +562,8 @@ async def get_all_memories(user_id: str, limit: int | None = None, *, strict: bo
     `limit` is forwarded to Mem0 / ChromaDB so the underlying query can stop
     early instead of fetching the entire collection and slicing in Python.
     Pass None (default) to fetch all (used by the weekly housekeeping cron;
-    avoid on hot paths).
+    avoid on hot paths). ``limit`` is always passed: mem0ai's ``get_all``
+    defaults to 100, so omitting it silently truncated "fetch all" (#136).
     ``strict=True`` distinguishes backend unavailability from an empty namespace
     for explicit correction and deletion receipts. The alpha facade has the same API.
     """
@@ -574,19 +575,30 @@ async def get_all_memories(user_id: str, limit: int | None = None, *, strict: bo
             raise RuntimeError("Mem0 is unavailable")
         return []
     try:
+        # Same contract as llm_mem0.client.mem_get_all: Chroma supports None as
+        # an unbounded query, so pass it rather than inheriting the SDK default.
+        if limit is not None and (not isinstance(limit, int) or limit < 1):
+            raise ValueError("limit must be a positive integer or None")
         await _refresh_token_if_available()
         _refresh_mem0_client_token()
-        kwargs: dict = {"user_id": user_id}
-        if limit is not None:
-            kwargs["limit"] = limit
-        raw = await asyncio.to_thread(mem.get_all, **kwargs)
+        started = time.monotonic()
+        raw = await asyncio.to_thread(mem.get_all, user_id=user_id, limit=limit)
         if strict and not (isinstance(raw, list) or (isinstance(raw, dict) and isinstance(raw.get("results"), list))):
             raise RuntimeError("Mem0 returned an invalid memory listing")
-        return (
+        rows = (
             raw.get("results", [])
             if isinstance(raw, dict)
             else (raw if isinstance(raw, list) else [])
         )
+        if limit is None:
+            # Full scans grow with the namespace; keep their cost visible and
+            # attribute the record to the caller (decay / replay / core / ...).
+            log.info(
+                "Mem0 get_all full scan: user=%s rows=%d elapsed_ms=%.0f",
+                user_id, len(rows), (time.monotonic() - started) * 1000,
+                stacklevel=2,
+            )
+        return rows
     except Exception as exc:
         log.warning("Mem0 get_all error: %s", exc)
         if strict:

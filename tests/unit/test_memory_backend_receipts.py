@@ -27,4 +27,5 @@ async def test_strict_listing_empty_is_a_verified_result(monkeypatch):
     monkeypatch.setattr(client, "ensure_valid_token", AsyncMock())
     monkeypatch.setattr(client, "_refresh_mem0_client_token", Mock())
     assert await client.get_all_memories("owner", strict=True) == []
-    backend.get_all.assert_called_once_with(user_id="owner")
+    # limit=None is explicit: omitting it inherits mem0ai's silent 100-row default (#136).
+    backend.get_all.assert_called_once_with(user_id="owner", limit=None)
