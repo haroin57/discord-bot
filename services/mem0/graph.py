@@ -629,6 +629,9 @@ def get_top_entities(user_id: str, limit: int = 30) -> list[str]:
         ).fetchall()
     names = [r["canonical_name"] for r in rows]
     with _top_entities_lock:
+        # Expired entries were only skipped on read, never removed (#145).
+        for stale in [k for k, (exp, _) in _top_entities_cache.items() if exp <= now]:
+            del _top_entities_cache[stale]
         _top_entities_cache[key] = (now + _TOP_ENTITIES_TTL_SEC, list(names))
     return names
 

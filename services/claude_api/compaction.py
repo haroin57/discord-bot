@@ -48,6 +48,7 @@ import json
 import logging
 import re
 import time
+import weakref
 from dataclasses import dataclass
 
 from config import (
@@ -558,7 +559,11 @@ class CompactionResult:
 # Per-channel serialization + background dispatch. One compaction per channel
 # at a time: a background boundary run, an in-loop proactive fold, and /compact
 # must never double-summarize the same window (the LLM call costs minutes).
-_compact_locks: dict[int, asyncio.Lock] = {}
+# Weak values: a channel's lock lives only while a compaction holds or waits on
+# it, so the map does not keep one Lock per channel ever compacted (#145).
+_compact_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
 _bg_tasks: dict[int, asyncio.Task] = {}
 
 
