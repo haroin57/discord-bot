@@ -712,6 +712,12 @@ async def on_ready():
         gc.collect()
         gc.freeze()
         _track_task(_periodic_memory_trim(), name="memory_trim")
+        # Opt-in heap profiler (#145, ADR-0069). Gate on the env var before the
+        # import so a disabled bot never loads tracemalloc or starts a task.
+        if os.environ.get("KANAE_MEMPROFILE", "").strip() == "1":
+            from services import memprofile
+
+            _track_task(memprofile.run(), name="memprofile")
         _track_task(r2_archive.archive_worker(), name="r2_archive")
         _track_task(_replay_turn_outbox(), name="turn_outbox_replay")
         _track_task(bot_record.alpha_recovery_worker(
