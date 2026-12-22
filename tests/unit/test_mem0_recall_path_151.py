@@ -836,3 +836,24 @@ async def test_double_timeout_returns_gated_memories_inside_the_total_budget(
     (line,) = _timing_lines(caplog)
     assert line["rerank_failopen"] in ("failed", "budget")
     assert line["rerank_gated"] == "1/2"
+
+
+# ---------------------------------------------------------------------------
+# 10. The kept cheap-first rerank expands the episode bundle like the full path
+# ---------------------------------------------------------------------------
+async def test_kept_cheap_rerank_matches_the_full_rerank_path(search, doubles, monkeypatch):
+    async def bundle(reranked, user_id, current_channel_id):
+        reranked.append({"id": "ep1", "memory": "episode sibling", "metadata": {},
+                         "_episode_bundle": True})
+        return 1
+
+    monkeypatch.setattr(search, "_expand_episode_bundle", bundle)
+    doubles.distance = 0.2  # the cheap tier is confident
+    doubles.rerank_top = [2]
+    full = await search.search_memories_smart(_QUERY, _USER, limit=3)
+    monkeypatch.setenv("MEM0_CHEAP_FIRST_ENABLED", "1")
+    monkeypatch.setenv("MEM0_CHEAP_FIRST_KEEP_RERANK", "1")
+    doubles.llm_calls.clear()
+    kept = await search.search_memories_smart(_QUERY, _USER, limit=3)
+    assert doubles.llm_calls == ["search.rerank"]  # answered by the cheap tier
+    assert [r["id"] for r in kept] == [r["id"] for r in full] == ["m2", "ep1"]

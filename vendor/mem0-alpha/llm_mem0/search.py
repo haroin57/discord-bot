@@ -1705,7 +1705,9 @@ async def _cheap_first_recall(
         _timing_set(rerank_in=len(cheap_candidates), rerank_model=settings.MEM0_RERANK_MODEL)
         filtered = await _timed(
             "rerank_ms", _rerank_memories(query, cheap_candidates, top_k=limit))
-        _log_smart_metrics(query, cheap_candidates, len(filtered), 0, rerank=True)
+        # Same episode-bundle expansion as the full rerank path.
+        bundle_added = await _expand_episode_bundle(filtered, user_id, current_channel_id)
+        _log_smart_metrics(query, cheap_candidates, len(filtered), bundle_added, rerank=True)
     else:
         _apply_reinforcement_boost(cheap_candidates)
         max_distance = settings.MEM0_RELEVANCE_MAX_DISTANCE
