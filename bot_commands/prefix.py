@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable, Collection
 
 import discord
 
@@ -26,9 +27,13 @@ async def handle_prefix_commands(
     bare_text: str,
     is_dm: bool,
     caller_is_admin: bool,
+    protected_message_ids: Callable[[], Collection[int]] | None = None,
 ) -> bool:
     """Handle !delete / !purge family. Returns True when the message was a
-    prefix command (processed or rejected) and on_message must stop."""
+    prefix command (processed or rejected) and on_message must stop.
+
+    ``protected_message_ids`` returns the IDs held by turns that are still
+    generating; the purge family never deletes those (#125)."""
 
     # --- Quick command: delete replied-to message (admin only) ---
     if (
@@ -91,9 +96,17 @@ async def handle_prefix_commands(
 
     MAX_PURGE = 200
     _me_id = bot.user.id
+    _skipped_live: set[int] = set()
 
     def _is_bot_msg(m: "discord.Message") -> bool:
-        return m.author.id == _me_id
+        if m.author.id != _me_id:
+            return False
+        # Re-read per message: a running turn keeps posting (spinner
+        # re-positions, new chunks) while the purge iterates.
+        if protected_message_ids is not None and m.id in protected_message_ids():
+            _skipped_live.add(m.id)
+            return False
+        return True
 
     try:
         after_dt = None
@@ -189,14 +202,16 @@ async def handle_prefix_commands(
         except discord.errors.HTTPException:
             pass
         log.info(
-            "Purged %d bot message(s) (mode=%s, admin=%s)",
+            "Purged %d bot message(s) (mode=%s, admin=%s, skipped_live=%d)",
             deleted,
             _purge_mode,
             message.author.id,
+            len(_skipped_live),
         )
-        note = await message.channel.send(
-            f"🧹 かなえの投稿を **{deleted}件** 削除しました。"
-        )
+        note_text = f"🧹 かなえの投稿を **{deleted}件** 削除しました。"
+        if _skipped_live:
+            note_text += f"\n-# 生成中の応答 {len(_skipped_live)}件 は残しています"
+        note = await message.channel.send(note_text)
         await asyncio.sleep(5)
         try:
             await note.delete()

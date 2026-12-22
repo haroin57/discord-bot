@@ -121,6 +121,15 @@ class RuntimeResources:
         self._ensure_open()
         self._renderers[id(renderer)] = renderer
 
+    def live_message_ids(self) -> set[int]:
+        """Message IDs held by the turns that are still running (#125)."""
+        ids: set[int] = set()
+        for renderer in list(self._renderers.values()):
+            held = getattr(renderer, "held_message_ids", None)
+            if held is not None:
+                ids.update(held())
+        return ids
+
     def register_job(
         self,
         job: Any,

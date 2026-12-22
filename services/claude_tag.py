@@ -38,6 +38,7 @@ from config import (
     speaker_label,
 )
 from services.claude_api import call_with_tools
+from utils.discord_edit import RepostBudget, edit_or_repost
 from services.prompt_builder import PromptBuilder
 from services.sentinel import sanitize_untrusted_text
 from services.job_state import (
@@ -441,6 +442,7 @@ async def _process(
     """
     is_thread = isinstance(send_target, discord.Thread)
     last_edit = {"t": 0.0}
+    anchor_ref = _AnchorRef(anchor, send_target)
 
     async def status_callback(text: str) -> None:
         # Throttled, latest-dropped status edits. Fire-and-forget so the agent
@@ -450,7 +452,7 @@ async def _process(
             return
         last_edit["t"] = now
         body = _status_text(text)
-        deps.track_task(_safe_edit(anchor, body[:1990]), name="claude_tag_status")
+        deps.track_task(anchor_ref.edit(body[:1990]), name="claude_tag_status")
 
     provider_call = call_with_tools
     from config import DEFAULT_LLM_PROVIDER
@@ -471,12 +473,39 @@ async def _process(
 
     response_text = (response_text or "").strip()
     if not response_text:
-        await _safe_edit(anchor, "❌ 応答が空でした。もう一度試してください。")
+        await anchor_ref.edit("❌ 応答が空でした。もう一度試してください。")
         return False
 
-    await deps.send_segmented(anchor, response_text, [])
-    await _safe_edit(anchor, "-# ✅ タスク処理完了")
+    # The response replies to the anchor, and a reply to a deleted message is
+    # rejected — so touch the anchor first: if it was deleted mid-task this
+    # re-posts it and the reply targets the live copy (#125).
+    await anchor_ref.edit(_status_text("応答を送信しています…"))
+    await deps.send_segmented(anchor_ref.msg, response_text, [])
+    await anchor_ref.edit("-# ✅ タスク処理完了")
     return True
+
+
+class _AnchorRef:
+    """The task's status anchor. Status edits are serialized, and a deleted
+    anchor is re-posted into the task thread and swapped in (#125)."""
+
+    def __init__(self, msg: discord.Message, channel) -> None:
+        self.msg = msg
+        self._channel = channel
+        self._budget = RepostBudget()
+        self._lock = asyncio.Lock()
+
+    async def edit(self, content: str) -> None:
+        async with self._lock:
+            result = await edit_or_repost(
+                self.msg,
+                channel=self._channel,
+                budget=self._budget,
+                label="claude_tag anchor",
+                content=content,
+            )
+            if result is not None:
+                self.msg = result
 
 
 # ---------------------------------------------------------------------------
@@ -486,8 +515,8 @@ async def _process(
 async def _safe_edit(msg: discord.Message, content: str) -> None:
     try:
         await msg.edit(content=content)
-    except discord.HTTPException:
-        pass
+    except discord.HTTPException as exc:
+        log.warning("claude_tag: edit of %s failed: %s", getattr(msg, "id", None), exc)
 
 
 async def _safe_add_reaction(msg: discord.Message, emoji: str) -> None:
