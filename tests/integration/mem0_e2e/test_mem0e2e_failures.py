@@ -7,8 +7,8 @@ means a failed ingest is retained or dead-lettered, never silently acked.
 
 from __future__ import annotations
 
+import asyncio
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -23,11 +23,19 @@ def batch_files(state_dir: str, sub: str) -> list[Path]:
     return sorted((Path(state_dir) / sub).glob("*")) if (Path(state_dir) / sub).exists() else []
 
 
-async def recover(world, user_id: int, *, times: int = 1) -> None:
+# The fake 429 carries ``retry-after: 1`` (_mem0e2e_fakes). Since #115 / ADR-0064
+# a rate-limited batch is not re-offered before that, whatever backoff the
+# caller asks for, so a recovery that should make progress waits it out first.
+RETRY_AFTER_S = 1.0
+
+
+async def recover(world, user_id: int, *, times: int = 1, after_retry_after: bool = False) -> None:
     import bot_record
     from config import STATE_DIR
 
     for _ in range(times):
+        if after_retry_after:
+            await asyncio.sleep(RETRY_AFTER_S + 0.2)
         await bot_record.recover_alpha_batches_once(
             add_memories=world.mem0.add_memories, allowed_user_ids=[str(user_id)],
             state_dir=STATE_DIR, max_age_seconds=0, max_batches=10,
@@ -83,21 +91,31 @@ async def test_store_exception_during_ingest_keeps_the_batch(discord, world, ids
     assert any(value in t for t in await world.texts(ids.haroin)), "failed batch was not retried"
 
 
-async def test_one_429_is_absorbed_by_the_extraction_retry(discord, world, ids, script):
+async def test_one_429_defers_the_batch_until_retry_after(discord, world, ids, script):
     if not world.alpha:
-        pytest.skip("legacy extraction has no per-call retry")
+        pytest.skip("legacy extraction has no retry contract")
+    from config import STATE_DIR
+
     value = mark("RATE")
-    script.add("extract", error="429", times=1)
+    rule = script.add("extract", error="429", times=1)
     turn = await discord.send(ids.haroin, f"かなえ 覚えておいて。先輩は {value} に行きます。")
     assert turn.reached
+    # ADR-0064: a 429 is not re-asked inside the same extraction (that only
+    # burns quota); the batch is kept and offered again after Retry-After.
+    assert rule.used == 1
+    assert not any(value in t for t in await world.texts(ids.haroin))
+    assert not batch_files(STATE_DIR, "mem0_batch_deadletter")
+    await recover(world, ids.haroin)
+    assert not any(value in t for t in await world.texts(ids.haroin)), "re-offered before Retry-After"
+    await recover(world, ids.haroin, after_retry_after=True)
     assert any(value in t for t in await world.texts(ids.haroin))
 
 
 async def test_429_for_a_whole_drain_is_retried_not_lost(discord, world, ids, script):
     value = mark("RATE")
-    # Every extraction attempt of the first drain is rate limited.
-    attempts = int(os.environ.get("MEM0_EXTRACT_MAX_ATTEMPTS", "2"))
-    script.add("extract", error="429", times=attempts)
+    # The turn's own drain and the first recovery are both rate limited (one
+    # extraction call each: a 429 ends the attempt loop, ADR-0064).
+    script.add("extract", error="429", times=2)
     turn = await discord.send(ids.haroin, f"かなえ 覚えておいて。先輩は {value} に行きます。")
     assert turn.reached
     if not world.alpha:
@@ -107,24 +125,28 @@ async def test_429_for_a_whole_drain_is_retried_not_lost(discord, world, ids, sc
 
     assert not any(value in t for t in await world.texts(ids.haroin))
     assert not batch_files(STATE_DIR, "mem0_batch_deadletter")
-    await recover(world, ids.haroin)
+    await recover(world, ids.haroin, after_retry_after=True)
+    assert not any(value in t for t in await world.texts(ids.haroin))
+    assert not batch_files(STATE_DIR, "mem0_batch_deadletter")
+    await recover(world, ids.haroin, after_retry_after=True)
     assert any(value in t for t in await world.texts(ids.haroin))
 
 
-async def test_sustained_429_never_deadletters_a_healthy_batch(discord, world, ids, script, request):
+async def test_sustained_429_never_deadletters_a_healthy_batch(discord, world, ids, script):
+    """Regression test for #115: 429 used to be swallowed into '' ->
+    truncated_extraction (deterministic) and dead-lettered after 5 tries."""
     if not world.alpha:
         pytest.skip("alpha batch contract only")
-    request.applymarker(pytest.mark.xfail(
-        strict=True, reason="#115 429 is swallowed into '' -> truncated_extraction -> deterministic"))
     from config import MEM0_BATCH_MAX_DETERMINISTIC_FAILURES, STATE_DIR
 
     value = mark("RATE")
     outage = script.add("extract", error="429")
     await discord.send(ids.haroin, f"かなえ 覚えておいて。先輩は {value} に行きます。")
-    await recover(world, ids.haroin, times=MEM0_BATCH_MAX_DETERMINISTIC_FAILURES)
+    await recover(world, ids.haroin, times=MEM0_BATCH_MAX_DETERMINISTIC_FAILURES, after_retry_after=True)
+    assert outage.used == 1 + MEM0_BATCH_MAX_DETERMINISTIC_FAILURES, "a recovery did not reach the provider"
     script.rules.remove(outage)
     assert not batch_files(STATE_DIR, "mem0_batch_deadletter"), "a rate-limited batch was dead-lettered"
-    await recover(world, ids.haroin)
+    await recover(world, ids.haroin, after_retry_after=True)
     assert any(value in t for t in await world.texts(ids.haroin))
 
 
