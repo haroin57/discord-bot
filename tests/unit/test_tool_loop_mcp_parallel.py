@@ -22,6 +22,7 @@ SEARCH_X = "mcp__x-scraper__search_x"
 BRAVE = "mcp__brave-search__brave_web_search"
 QUOTE = "mcp__yfj-quote__get_quote"
 MEM0_ADD = "mcp__mem0__add"
+GET_TWEET = "mcp__x-scraper__get_tweet"  # same server as SEARCH_X, no override
 
 
 def _safe(name: str) -> bool:
@@ -95,9 +96,17 @@ def _use(i: int, name: str):
 class _Tracker:
     """Stands in for McpPool.call_tool and records overlap per server."""
 
-    def __init__(self, delay: float = 0.03, delays: dict | None = None) -> None:
+    def __init__(
+        self,
+        delay: float = 0.03,
+        delays: dict | None = None,
+        gates: dict[int, asyncio.Event] | None = None,
+    ) -> None:
         self.delay = delay
         self.delays = delays or {}
+        # A gated call runs until its event is set (never, if nobody sets it).
+        self.gates = gates or {}
+        self.started: dict[int, asyncio.Event] = {}
         self.active: dict[str, int] = {}
         self.peak: dict[str, int] = {}
         self.total = 0
@@ -111,13 +120,21 @@ class _Tracker:
         self.total += 1
         self.peak_total = max(self.peak_total, self.total)
         self.events.append(("start", args["i"]))
+        self.started_event(args["i"]).set()
         try:
-            await asyncio.sleep(self.delays.get(args["i"], self.delay))
+            gate = self.gates.get(args["i"])
+            if gate is not None:
+                await gate.wait()
+            else:
+                await asyncio.sleep(self.delays.get(args["i"], self.delay))
         finally:
             self.active[server] -= 1
             self.total -= 1
         self.events.append(("end", args["i"]))
         return f"r{args['i']}"
+
+    def started_event(self, i: int) -> asyncio.Event:
+        return self.started.setdefault(i, asyncio.Event())
 
     def at(self, kind: str, i: int) -> int:
         return self.events.index((kind, i))
@@ -264,13 +281,15 @@ async def test_evidence_seq_follows_block_order_under_cap(
 
 async def test_timeout_override(watchdog, monkeypatch: pytest.MonkeyPatch) -> None:
     assert tool_concurrency.TOOL_TIMEOUT_OVERRIDES[SEARCH_X] == 120
-    monkeypatch.setitem(tool_concurrency.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.05)
+    monkeypatch.setitem(tool_concurrency.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.1)
     blocks = [_use(0, SEARCH_X), _use(1, QUOTE)]
 
-    results = await _run(blocks, _Tracker(delay=0.3), watchdog)
+    # Call 0 never finishes by itself: only its 0.1 s override can end it.
+    tracker = _Tracker(delay=0.0, gates={0: asyncio.Event()})
+    results = await _run(blocks, tracker, watchdog)
     assert results[0]["is_error"] is True
     assert results[0]["content"] == (
-        f"<tool_use_error>{SEARCH_X} timed out after 0.05s</tool_use_error>"
+        f"<tool_use_error>{SEARCH_X} timed out after 0.1s</tool_use_error>"
     )
     assert results[1]["content"] == "r1"  # no override: global timeout
 
@@ -282,59 +301,104 @@ async def test_timeout_override(watchdog, monkeypatch: pytest.MonkeyPatch) -> No
 async def test_queue_wait_does_not_count_toward_tool_timeout(
     watchdog, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Cap 2: calls 2 and 3 wait one full call (0.25 s) before they start, so
-    # queue plus run (0.5 s) is past the 0.4 s timeout but the run alone is not.
-    monkeypatch.setitem(tool_concurrency.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.4)
-    tracker = _Tracker(delay=0.25)
-    results = await _run([_use(i, SEARCH_X) for i in range(4)], tracker, watchdog)
+    # Cap 2: two get_tweet calls (no override) hold both x-scraper slots for
+    # twice search_x's 0.5 s override. The two search_x calls queued behind
+    # them then run at once and must not count the queue.
+    monkeypatch.setitem(tool_concurrency.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.5)
+    release = asyncio.Event()
+    tracker = _Tracker(delay=0.0, gates={0: release, 1: release})
+    blocks = [_use(0, GET_TWEET), _use(1, GET_TWEET), _use(2, SEARCH_X), _use(3, SEARCH_X)]
+    run = asyncio.create_task(_run(blocks, tracker, watchdog))
+    await asyncio.wait_for(
+        asyncio.gather(tracker.started_event(0).wait(), tracker.started_event(1).wait()), 5,
+    )
+    await asyncio.sleep(1.0)  # a slow machine only makes the queue longer
+    assert ("start", 2) not in tracker.events
+    assert ("start", 3) not in tracker.events
+    release.set()
+    results = await asyncio.wait_for(run, 5)
     assert [r["content"] for r in results] == ["r0", "r1", "r2", "r3"]
     assert tracker.peak["x-scraper"] == 2
 
 
 async def test_timed_out_call_frees_its_slot(watchdog, monkeypatch: pytest.MonkeyPatch) -> None:
+    # One x-scraper slot. Call 0 never finishes and is ended by its 0.2 s
+    # override; call 1 (no override) runs only if that gave the slot back.
     monkeypatch.setenv("TOOL_PARALLEL_MCP_CAP_X_SCRAPER", "1")
-    monkeypatch.setitem(tool_concurrency.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.1)
-    tracker = _Tracker(delay=0.01, delays={0: 5.0})
-    results = await _run([_use(0, SEARCH_X), _use(1, SEARCH_X)], tracker, watchdog)
-    assert "timed out after 0.1s" in results[0]["content"]
+    monkeypatch.setitem(tool_concurrency.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.2)
+    tracker = _Tracker(delay=0.0, gates={0: asyncio.Event()})
+    results = await _run([_use(0, SEARCH_X), _use(1, GET_TWEET)], tracker, watchdog)
+    assert results[0]["content"] == (
+        f"<tool_use_error>{SEARCH_X} timed out after 0.2s</tool_use_error>"
+    )
     assert results[1]["content"] == "r1"
     assert tracker.peak["x-scraper"] == 1
 
 
-async def test_call_queued_at_backstop_reports_it_never_ran(
+async def test_call_without_a_slot_did_not_run() -> None:
+    # Called directly, with no outer timeout: only the queue limit (the 0.5 s
+    # backstop minus its margin) can end the wait.
+    slot = asyncio.Semaphore(1)
+    await slot.acquire()  # another call holds the only slot
+    calls: list[int] = []
+
+    async def call() -> str:
+        calls.append(1)
+        return "r"
+
+    with pytest.raises(tool_concurrency.McpToolNotRun) as info:
+        await tool_concurrency.call_mcp_limited(
+            lambda _name: slot, BRAVE, call, backstop_s=0.5,
+        )
+    assert str(info.value) == f"{BRAVE} did not run: no free slot on its server within 0.45s"
+    assert calls == []
+    # It gave back nothing: one release and one acquire leave the slot taken.
+    slot.release()
+    await slot.acquire()
+    assert slot.locked()
+
+
+async def test_loop_reports_a_call_that_never_got_a_slot(
     watchdog, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The loop's backstop is 0.5 s. Call 0 holds the only brave-search slot
-    # past it; call 1 never gets the slot.
-    monkeypatch.setattr(tool_loop, "TOOL_CALL_TIMEOUT_S", 0.5)
+    # The slot stays taken. The queue limit comes from a 0.5 s backstop while
+    # the loop's own backstop stays at 5 s, so only the queue limit can fire.
+    held = asyncio.Semaphore(1)
+    await held.acquire()
+    monkeypatch.setattr(entry, "mcp_server_limiter", lambda: (lambda _name: held))
     monkeypatch.setattr(tool_concurrency, "TOOL_CALL_TIMEOUT_S", 0.5)
-    tracker = _Tracker(delay=0.05, delays={0: 5.0})
-    execute = _executor(tracker)
-    results = await _run([_use(0, BRAVE), _use(1, BRAVE)], tracker, watchdog, execute)
+    tracker = _Tracker()
+    results = await _run([_use(0, BRAVE)], tracker, watchdog)
     assert results[0]["is_error"] is True
-    assert "timed out after 0.5s" in results[0]["content"]
-    assert results[1]["is_error"] is True
-    assert f"{BRAVE} did not run" in results[1]["content"]
-    assert "timed out" not in results[1]["content"]
-    assert ("start", 1) not in tracker.events
-
-    # Call 0 gave its slot back and call 1 gave back nothing: one slot, free.
-    tracker.peak.clear()
-    done = await asyncio.wait_for(
-        asyncio.gather(execute(BRAVE, {"i": 2}), execute(BRAVE, {"i": 3})), 0.4,
+    assert results[0]["content"] == (
+        f"<tool_use_error>{BRAVE} did not run: no free slot on its server "
+        "within 0.45s</tool_use_error>"
     )
-    assert done == ["r2", "r3"]
-    assert tracker.peak == {"brave-search": 1}
+    assert tracker.events == []
+
+
+async def test_timeout_error_raised_by_the_call_is_not_ours() -> None:
+    slot = asyncio.Semaphore(1)
+
+    async def call() -> str:
+        raise TimeoutError("upstream read timed out")
+
+    # McpToolTimeout is not a TimeoutError, so this also proves no relabel.
+    with pytest.raises(TimeoutError, match="upstream read timed out"):
+        await tool_concurrency.call_mcp_limited(
+            lambda _name: slot, SEARCH_X, call, backstop_s=5,
+        )
+    assert not slot.locked()
 
 
 async def test_cancellation_frees_slots() -> None:
-    tracker = _Tracker(delay=0.02, delays={0: 10.0, 1: 10.0})
+    tracker = _Tracker(delay=0.02, gates={0: asyncio.Event(), 1: asyncio.Event()})
     execute = _executor(tracker)
     running = asyncio.create_task(execute(BRAVE, {"i": 0}))
     queued = asyncio.create_task(execute(BRAVE, {"i": 1}))
-    while ("start", 0) not in tracker.events:
-        await asyncio.sleep(0)
-    await asyncio.sleep(0.01)
+    # Call 0 holds the only slot; call 1 was scheduled before this resumes,
+    # so it is waiting for the slot.
+    await asyncio.wait_for(tracker.started_event(0).wait(), 5)
     queued.cancel()
     running.cancel()
     for task in (queued, running):
@@ -344,7 +408,7 @@ async def test_cancellation_frees_slots() -> None:
 
     tracker.peak.clear()
     done = await asyncio.wait_for(
-        asyncio.gather(execute(BRAVE, {"i": 2}), execute(BRAVE, {"i": 3})), 0.4,
+        asyncio.gather(execute(BRAVE, {"i": 2}), execute(BRAVE, {"i": 3})), 5,
     )
     assert done == ["r2", "r3"]
     assert tracker.peak == {"brave-search": 1}
