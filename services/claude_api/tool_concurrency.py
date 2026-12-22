@@ -151,10 +151,13 @@ async def call_mcp_limited(
 
     The tool loop already bounds the whole call with ``TOOL_CALL_TIMEOUT_S``
     (``backstop_s``), queueing included. The per-tool timeout starts only once
-    a slot is held. Queueing stops a little before the backstop, so a call
-    that never ran says so instead of reporting the backstop's timeout. A slot
-    is released on every exit, including timeout and cancellation; a call
-    that never got one releases nothing.
+    a slot is held; a tool without an override gets the backstop itself, so
+    for it the loop's backstop still counts the queue. Queueing stops a
+    little before the backstop, so a call that never ran says so instead of
+    reporting the backstop's timeout. Only this function's own deadline
+    becomes ``McpToolTimeout``; a ``TimeoutError`` raised by ``call()``
+    itself propagates unchanged. A slot is released on every exit, including
+    timeout and cancellation; a call that never got one releases nothing.
     """
     if backstop_s is None:
         backstop_s = TOOL_CALL_TIMEOUT_S
@@ -170,9 +173,13 @@ async def call_mcp_limited(
             ) from None
     try:
         timeout_s = tool_timeout_s(tool_name, backstop_s)
+        deadline = asyncio.timeout(timeout_s)
         try:
-            return await asyncio.wait_for(call(), timeout_s)
+            async with deadline:
+                return await call()
         except TimeoutError:
+            if not deadline.expired():
+                raise  # raised inside the call, not by our deadline
             raise McpToolTimeout(f"{tool_name} timed out after {timeout_s:g}s") from None
     finally:
         if slot is not None:
