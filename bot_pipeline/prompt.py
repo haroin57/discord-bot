@@ -66,6 +66,9 @@ class PromptInput:
     history_embed_task: Any
     skill_overrides: dict[tuple[int, int], object]
     attachment_artifacts: AttachmentArtifacts | None = None
+    # Ledger images of this channel, newest first, already visibility-filtered
+    # for the caller (services.image_history.history_view, #107).
+    history_images: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -260,6 +263,43 @@ def _append_attachments_by_provenance(
     )
 
 
+def _append_history_images(
+    parts: list[str],
+    untrusted_parts: list[str],
+    breakdown: dict[str, int | str],
+    *,
+    data: PromptInput,
+    sanitize: Callable[[str], str],
+) -> None:
+    """Emit ``<history_images>`` split by the image author's trust.
+
+    For an admin caller, admin-authored images sit inside the trusted block
+    and everything else (incl. its caption) inside the untrusted block. A
+    non-admin's whole prompt is untrusted and only ever receives
+    non-admin-authored images.
+    """
+    if not data.history_images:
+        return
+    from services.image_history import render_history_images
+
+    if data.caller_is_admin:
+        groups = (
+            (parts, [i for i in data.history_images if i.trusted], "trusted_"),
+            (untrusted_parts, [i for i in data.history_images if not i.trusted], "untrusted_"),
+        )
+    else:
+        groups = (
+            (parts, [i for i in data.history_images if not i.trusted], ""),
+        )
+    for target, images, prefix in groups:
+        block = render_history_images(
+            images, sanitize=sanitize, include_paths=data.caller_is_admin
+        )
+        if block:
+            target.append(block)
+            breakdown[f"{prefix}history_images"] = len(block)
+
+
 def _partition_context(
     value: str | ContextBlock,
     *,
@@ -388,6 +428,13 @@ async def _build_base_prompt(
             data=data,
             sanitize=deps.sanitize,
         )
+        _append_history_images(
+            parts,
+            untrusted_attachment_parts,
+            breakdown,
+            data=data,
+            sanitize=deps.sanitize,
+        )
         user_block = deps.wrap_user_input(
             "\n\n".join(parts),
             is_admin=data.caller_is_admin,
@@ -483,6 +530,13 @@ async def _build_base_prompt(
         data=data,
         sanitize=deps.sanitize,
     )
+    _append_history_images(
+        parts,
+        untrusted_attachment_parts,
+        breakdown,
+        data=data,
+        sanitize=deps.sanitize,
+    )
 
     user_block = deps.wrap_user_input(
         "\n\n".join(parts),
@@ -561,7 +615,10 @@ async def build_prompt(
         data = replace(data, conv_context=filtered_context(data.conv_context),
             cross_thread_context=filtered_context(data.cross_thread_context),
             reply_context=sanitize_derived(data.reply_context),
-            forwarded_context=sanitize_derived(data.forwarded_context))
+            forwarded_context=sanitize_derived(data.forwarded_context),
+            # Ledger rows are not owner-filtered; keep them out of private
+            # conversations rather than risk mixing scopes.
+            history_images=())
 
     prompt, path_label = await _build_base_prompt(
         data,

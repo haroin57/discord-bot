@@ -12,6 +12,7 @@ from bot_commands import (
     archive,
     btw,
     free_code_slash,
+    images,
     mcp,
     memory,
     misc,
@@ -30,6 +31,7 @@ def register_all(tree, deps: CommandDeps) -> None:
     memory.register(tree, deps)
     session_cmds.register(tree, deps)
     archive.register(tree, deps)
+    images.register(tree, deps)
     model_cmds.register(tree, deps)
     btw.register(tree, deps)
     free_code_slash.register(tree, deps)

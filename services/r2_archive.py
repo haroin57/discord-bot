@@ -56,7 +56,15 @@ _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SQLITE_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 _TRANSIENT_NAMES = {"bot.pid", "spinner_emoji.txt"}
 _TRANSIENT_SUFFIXES = {".lock", ".wal", ".shm", "-wal", "-shm"}
-_EXCLUDED_TOP_DIRS = {"r2_archive", "eval", "agy_workdir", "codex_workdir"}
+# image_store (#107) is a bulk image archive, not state; P4 mirrors it
+# explicitly instead of re-uploading every image as a state blob.
+_EXCLUDED_TOP_DIRS = {
+    "r2_archive",
+    "eval",
+    "agy_workdir",
+    "codex_workdir",
+    "image_store",
+}
 
 
 @dataclass(frozen=True)

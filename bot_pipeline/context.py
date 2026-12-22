@@ -58,6 +58,10 @@ class ContextDeps:
     download_arbitrary_attachments: Callable[..., Any]
     classify_attachment_rejections: Callable[..., Any] | None = None
     create_task: Callable[..., asyncio.Task] | None = None
+    # Image history ledger (#107). None keeps the pre-ledger behaviour.
+    ingest_turn_images: Callable[..., Any] | None = None
+    history_view: Callable[..., Any] | None = None
+    should_include_history: Callable[..., bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,7 @@ class ContextResult:
     history_search_task: Any
     history_embed_task: Any
     task_owner: Any
+    history_images: tuple = ()
 
     async def close(self) -> None:
         """Release preprocessing tasks that were not consumed downstream."""
@@ -120,6 +125,84 @@ def build_forwarded_context(message: Any, sanitize: Callable[[str], str]) -> str
                 )
             parts.append("[Forwarded attachment metadata]\n" + "\n".join(metadata))
     return "\n\n".join(parts)
+
+
+async def _ingest_group(
+    ingest: Callable[..., Any],
+    paths: list[str],
+    attachments: list,
+    *,
+    message: Any,
+    source: AttachmentProvenance,
+    reference_message_id: Any,
+) -> list[str]:
+    """Move one provenance group's downloads into the image ledger."""
+    if source.origin == "discord-reply":
+        owner_id = reference_message_id
+        author_name = ""
+        created_at = None
+    else:
+        owner_id = getattr(message, "id", None)
+        author = getattr(message, "author", None)
+        author_name = str(getattr(author, "display_name", "") or "")
+        created = getattr(message, "created_at", None)
+        created_at = created.isoformat() if hasattr(created, "isoformat") else None
+    if not isinstance(owner_id, int) or isinstance(owner_id, bool):
+        return paths
+    try:
+        return await ingest(
+            paths,
+            attachments,
+            channel_id=message.channel.id,
+            message_id=owner_id,
+            author_id=source.sender_id,
+            author_name=author_name,
+            created_at=created_at,
+        )
+    except Exception as exc:
+        log.warning("image ledger ingest failed (non-fatal): %s", exc)
+        return paths
+
+
+async def _apply_history_view(
+    deps: ContextDeps,
+    *,
+    message: Any,
+    caller_is_admin: bool,
+    raw_user_text: str,
+    history_fetched: bool,
+    image_paths: list[str],
+    artifacts: AttachmentArtifacts,
+) -> tuple:
+    """Fetch ledger images for the prompt and auto-promote referenced ones."""
+    assert deps.history_view is not None
+    try:
+        view = await deps.history_view(
+            message,
+            caller_is_admin=caller_is_admin,
+            raw_user_text=raw_user_text,
+            has_current_images=bool(image_paths),
+            history_fetched=history_fetched,
+            should_include=deps.should_include_history,
+        )
+    except Exception as exc:
+        log.warning("image history view failed (non-fatal): %s", exc)
+        return ()
+    for image in view.promoted:
+        if image.path in image_paths:
+            continue
+        image_paths.append(image.path)
+        artifacts.images.append(
+            ImageArtifact(
+                path=image.path,
+                provenance=AttachmentProvenance(
+                    sender_id=image.author_id,
+                    origin="image-ledger",
+                    trusted=bool(image.trusted),
+                ),
+            )
+        )
+    return tuple(view.images)
 
 
 async def prepare_context(
@@ -184,6 +267,8 @@ async def prepare_context(
             reply_context, reference_attachments, reply_is_trusted = reply_result
             reference_author_id = getattr(launched, "reply_author_id", None)
 
+        reference = getattr(message, "reference", None)
+        reference_message_id = getattr(reference, "message_id", None)
         direct_attachments = list(message.attachments)
         reference_attachments = list(reference_attachments)
         all_attachments = direct_attachments + reference_attachments
@@ -258,11 +343,10 @@ async def prepare_context(
                     http_session,
                     attachments,
                 )
+                # Register for turn-end cleanup immediately; ledgered paths are
+                # swapped in place below and are skipped by the cleanup.
+                group_start = len(image_paths)
                 image_paths.extend(downloaded_images)
-                artifacts.images.extend(
-                    ImageArtifact(path=path, provenance=source)
-                    for path in downloaded_images
-                )
                 if downloaded_images:
                     inbound_metadata = deps.attachment_metadata_by_path(
                         attachments,
@@ -284,6 +368,20 @@ async def prepare_context(
                             len(refs),
                             message.id,
                         )
+                    if deps.ingest_turn_images is not None:
+                        downloaded_images = await _ingest_group(
+                            deps.ingest_turn_images,
+                            downloaded_images,
+                            attachments,
+                            message=message,
+                            source=source,
+                            reference_message_id=reference_message_id,
+                        )
+                        image_paths[group_start:] = downloaded_images
+                artifacts.images.extend(
+                    ImageArtifact(path=path, provenance=source)
+                    for path in downloaded_images
+                )
 
                 downloaded_texts = await deps.download_text_attachments(
                     http_session,
@@ -328,6 +426,17 @@ async def prepare_context(
         resolved_prompt = await launched.links
         conv_context = await launched.thread
         cross_thread_context = await launched.cross_thread
+        history_images: tuple = ()
+        if deps.history_view is not None:
+            history_images = await _apply_history_view(
+                deps,
+                message=message,
+                caller_is_admin=caller_is_admin,
+                raw_user_text=raw_user_text,
+                history_fetched=not launched.will_resume,
+                image_paths=image_paths,
+                artifacts=artifacts,
+            )
         return ContextResult(
             will_resume=launched.will_resume,
             reply_context=reply_context,
@@ -346,6 +455,7 @@ async def prepare_context(
             history_search_task=launched.history_search,
             history_embed_task=launched.history_embed,
             task_owner=launched,
+            history_images=history_images,
         )
     except BaseException:
         close = getattr(launched, "close", None)

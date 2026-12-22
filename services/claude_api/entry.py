@@ -523,7 +523,9 @@ async def call_with_tools(
         prompt_text = prompt
         image_blocks: list[dict] = []
         if has_image_attachment:
-            prompt_text, image_blocks = _extract_attached_image_blocks(prompt)
+            prompt_text, image_blocks = _extract_attached_image_blocks(
+                prompt, channel_id=channel_id, restricted=restricted
+            )
 
         # 2. MCP selection (admin only).
         if restricted:

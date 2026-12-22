@@ -10,6 +10,7 @@ import discord
 
 from utils.cache import TTLLRUCache
 from utils import context_gateway
+from services import image_history
 from services.guild_context import can_view
 
 from config import (
@@ -208,9 +209,15 @@ def _format_msg_body(msg: discord.Message) -> str:
         if formatted:
             extras.append(formatted)
     for att in msg.attachments:
-        extras.append(f"[Attachment: {att.filename}]")
+        # Ledgered images carry their img# id and cached caption (#107).
+        extras.append(image_history.attachment_label(msg, att))
     body = content + ("\n" + "\n".join(extras) if extras else "")
     return body.strip()
+
+
+async def _prepare_history_images(messages: list, channel) -> None:
+    """Lazy-fetch hook: ledger mention-less images before formatting (#107)."""
+    await image_history.prepare_history_images(messages, channel=channel)
 
 
 def _build_layered_lines(
@@ -297,6 +304,7 @@ async def fetch_thread_context(
         format_body=_format_msg_body,
         build_lines=_build_layered_lines,
         max_context_chars=MAX_CONTEXT_CHARS,
+        prepare_messages=_prepare_history_images,
     )
 
 
@@ -330,6 +338,7 @@ async def fetch_channel_context(
         format_body=_format_msg_body,
         build_lines=_build_layered_lines,
         max_context_chars=MAX_CONTEXT_CHARS,
+        prepare_messages=_prepare_history_images,
     )
 
 
