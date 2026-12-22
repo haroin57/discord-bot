@@ -4,29 +4,51 @@
 
 ## Context:
 #151 の B5。
-- 応答の effort は top-level の `output_config.effort`（`CLAUDE_EFFORT`、既定 medium）で全ターン共通。ターンごとに top-level を変えると messages の cache が無効になるので、変えてはいけない。
-- per-message effort（beta `mid-conversation-output-config-2026-07-01`）は、`{"role": "system", "content": [], "output_config": {"effort": X}}` を新しい入力のある user ターンの直後に置くと、その応答から次の marker まで X で動く。marker を後から挿入・移動・削除すると履歴の改変になり、後ろの thinking block が無効になる。そのため、ライブで送った位置とバイト列を replay で必ず再現する必要がある。
-- bot の既定モデル `claude-opus-4-8`（refusal fallback 先も同じ）は per-message effort に対応していない（400）。
+- 応答の effort は top-level の `output_config.effort`（`CLAUDE_EFFORT`、既定 medium）で全ターン共通。ターンごとに top-level を変えると messages の cache が切れる（下の実測 6）。
+- per-message effort は `{"role": "system", "content": [], "output_config": {"effort": X}}`（marker）を user ターンの直後に置くと、その応答から次の marker まで X で動く。
+- 実 API での確認（2026-12-22、claude-opus-5-5、小さい request 20 件）:
+  1. 既存の `MODEL_BETAS`（`per-turn-control-2026-07-01` を含む）のままで marker は HTTP 200。新しい beta は要らない。
+  2. `effort: "bogus"` は 400 invalid_request_error。message は `messages.1.output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'`。
+  3. thinking を含む出力 token: top-level high が 674・747（n=2）、marker low が 481・497（n=2）、top-level low が 474（n=1）。
+  4. marker 自体は cache key を壊さない。marker を残した 2 ターン目は cache_read 8178/8178。3 ターン目に 2 個目の marker（high）を足すと 8194。後ろに thinking のない最初の marker を消すと 8209 で全部 read。
+  5. thinking block を持つ assistant ターンの前に marker を挿入すると、200 だが thinking が黙って落ち（drop_block）、その後ろの prefix が作り直される（cache_create 15 → 212、モデルが考え直して出力 175 token）。送ったものを送ったとおりに replay しないと、400 ではなく thinking の連続性と cache を失う。
+  6. top-level を high → low → high と変えると、3 ターン目の read は 903 以上のうち 530 だけ。3 ターン目も low なら 903 を read。
+- 未確認: beta がない場合・非対応モデルでの 400 の文言、他のモデル、server-side `fallbacks` と marker の併用、日付付き id、長い tool loop。
 
 ## Decision:
-**判定: `EFFORT_ROUTER_ENABLED`（config、既定 false）**
-- `router.route_effort()`（純関数）は、次をすべて満たすときだけ `EFFORT_ROUTER_LOW_EFFORT`（既定 low）を返し、それ以外は None（設定値のまま）を返す。添付なし、本文が `EFFORT_ROUTER_MAX_CHARS`（既定 200）字以下、`route_request(auto_enabled=True)` の score が 0 で judgment なし、`pick_mcp_servers()` が BASE 以外を選ばない、`should_use_memory_llm_mode` が false、`is_investment_query` が false、tier が deliberate でない。
-- 判定は `bot_pipeline/model.py` で、Claude provider のときだけ行う。`/effort` の override があるときは router を呼ばない。結果は ContextVar で entry に渡すので、Codex の経路と `call_with_tools` の引数は変わらない。判定したターンごとに INFO を 1 行出す（level・各条件の真偽・文字数だけ）。
+**判定（`EFFORT_ROUTER_ENABLED`、既定 false）**
+- `bot_pipeline/model.py` が Claude provider のときだけ `router.effort_route_checks()` を呼ぶ。`/effort` の override があるときは呼ばない。結果（`EffortRoute`: level・文字数・各条件）は ContextVar で entry に渡す。Codex の経路と `call_with_tools` の引数は変えない。
+- whitelist。すべて満たしたときだけ `EFFORT_ROUTER_LOW_EFFORT`（既定 low）にする。条件は次のとおり。
+  - 添付がない。
+  - 長さが `EFFORT_ROUTER_MAX_CHARS`（既定 200）以下。長さは本文に channel delta の行を足して数える。
+  - URL・コード（fence、traceback、例外名、プロンプト行）がない。
+  - 返信（`message.reference`）でも転送（`message_snapshots`）でもない。形が読めないときは両方とみなす。
+  - 「続けて」「はい」「ok」「go」「2番で」のような継続・相づちではない。
+  - 英語・日本語の作業の合図（deploy/fix/run、して/直して/回して/どうなった/あれ など）がない。
+  - 従来の条件（score 0、MCP が BASE だけ、recall なし、投資でない、deliberate でない）を満たす。
+  - entry で、replay の直前のターンが tool（`tool_use`/`server_tool_use`）を使わず、checkpoint・auto-resume でもない。
+  low は tool loop 全体に効くので、迷うものは low にしない。
 
-**marker**
-- ターンが求める level は `/effort` > router > なし。user 行の `effort` に保存する。marker 自体は保存しない（永続化前に expansion から除く）。
-- 規則は `effort_markers.next_effort_marker` の 1 つだけ。窓の先頭では「現在値＝設定値」から始め、level があってそれが現在値と違えば marker を置く。level のない行で現在値が設定値と違えば、設定値に戻す marker を置く。replay の walk（`load_api_replay_channel`）はこれを行ごとに適用する。ライブのターンは `ReplayLoad.effort_current` から同じ一歩を進める。`/effort` のターンも保存した level で walk されるので、`/effort` が常に勝つ。
-- ライブの marker は、`run_agent_loop` が user ターンを追加した直後に置く。ContextVar `live_effort_marker` 経由で渡し、各リクエストの最初の loop 呼び出しにだけ付ける。署名は互換テストで固定されているので変えない。auto-resume / revision の user ターンには付けない（replay でも付かない）。loop が読んだ時点で消費するので、tool から起動した Agent の subagent にも付かない。`/btw` の side question は、replay が残した level を自分の effort に戻す。
-- 送信: `_normalize_history_for_api` は marker をそのまま通す。cache breakpoint は user message にしか付かない。`_build_stream_kwargs_impl` は、marker があり、モデルが対応表（Fable 5.2/5.1、Mythos 5.2/5.1、Opus 5.5、Opus 5、Sonnet 5.5、Haiku 5.5）にあるときだけ marker と beta を送る。それ以外では marker を外すので、Opus 4.8 宛ての request は router なしと同じになる。top-level の effort は変えない。
-- fail-safe: marker を含む request が 400 で、本文が `messages.N.output_config: Extra inputs are not permitted`、`output_config.effort requires a model that supports per-turn effort`、または output_config/effort と thinking を併記したエラーのとき、プロセス内で marker を止め（ログは 1 回）、marker なしで 1 回だけ再送する。以後は保存済みの level を無視し、新しい行にも書かない。
-- `_sanitize_replay_messages`（expansion に紛れた marker は落ちる）、`_prune_orphan_tool_blocks`、要約による fold、microcompact、stable replay window、`fix_history_integrity` で、marker が自分のターンと一緒に残るか落ちるかをテストで確認した。
+**marker（送ったとおりに保存し、そのまま replay する）**
+- user 行の `effort_marker` には、その request に marker が実際に入っていたときだけ `output_config` を保存する。replay は保存した marker を user message の直後にそのまま戻し、何も導出しない。ADR-0078 の `sent_content` がある行では、逐語の user ターンの直後に来る。
+- ライブのターンは、組み立て中の request の marker を top-level の effort（`/effort` の level か `CLAUDE_EFFORT`）から順にたどり、いま効いている level を求める。求める level（`/effort` > router > top-level）と違うときだけ marker を 1 個置く。router が low でないのに replay の low が効いているときは、top-level に戻す marker になる。
+- 置き場所は `run_agent_loop` が user ターンを足した直後（ContextVar `live_effort_marker`、loop が読んだ時点で消費）。auto-resume・revision・Agent の subagent には付かない。breakpoint は user message にしか付かないので、marker に `cache_control` は付かない。prefix audit は message の `output_config` を hash に含める。
+- 送ってよいのは次の 3 つを満たすときだけ。それ以外の request からは replay の marker も外す。
+  - 主モデルと refusal fallback 先（server-side の `fallbacks` も client 側の再送も同じ履歴を送る）が、すべて対応表の id そのもの（日付 `-YYYYMMDD` は付いてよい）である。
+  - fail-safe で止まっていない。
+  - `EFFORT_MARKERS_REPLAY` が 0 でない。
+- fail-safe: marker を含む request が 400 で、エラーの message 欄が `^messages\.\d+\.output_config`、または文書にある非対応モデルの文言で始まるとき、そのモデル id だけをプロセス内で止める（WARNING 1 回）。そのうえで marker なしで 1 回だけ再送する。関係のない 400 では止めない。
+- `/btw` は送れるときは自分の effort に戻す marker を付け、送れないときは marker を外す（保存しない）。
+- INFO ログは router を呼んだか marker を送ったターンだけに出す。中身は `sent`・`marker`・`reason`（routed/forced/restore/in_force/unsendable/previous_turn/checks）・level・文字数・各条件の真偽で、本文は出さない。
+- protected の変更は `tool_loop.py`（marker を足すだけ）と `message_codec.py`（正規化で通すだけ）に絞った。`request_shape.py` と `client.py` は変えていない。この PR の最後の commit で manifest と `PROTECTED_EVIDENCE_DIGEST` を再固定した。兄弟 PR（MCP 読み取りツールの並列実行）も `tool_loop.py` を再固定するので、後からマージする方が manifest の行と digest を計算し直す。
 
 ## Consequences:
-- 既定 env では #153 とバイト単位で同じ。新しいフィールド・marker・beta は出ず、保存済みの `effort` も無視する。
-- 既定モデル（Opus 4.8）のまま flag を on にしても、行に `effort` が付くだけで request は変わらない。効くのは対応モデルを使うときだけ。
-- on から off に戻すと、replay から marker が消える。最初の marker の位置から prefix が変わるので、cache の作り直しが 1 回起きる。その後ろの thinking block は改変された履歴として扱われる（opus-5-5 は drop_block。他モデルでの扱いは未確認）。
-- fail-safe はプロセスが再起動すると解除される。API が拒否し続けるなら、起動ごとに 400 が 1 回出る。止めるには flag を off にする。
-- ターン中の compaction（in-loop fold）が起きたターンは、fold 前の状態で marker を決めている。そのため次のリクエストで、その位置だけ作り直しが 1 回余分に起きることがある。
-- 未確認（実 API で要確認）: bot の認証経路がこの beta を受け付けるか。`MODEL_BETAS` に既にある `per-turn-control-2026-07-01` が同じ機能の別名かどうか。beta を足したときに cache に影響するか。server-side `fallbacks`（Opus 4.8 宛て）と marker の併用。thinking 無効時のエラー文言（推測）。対応モデル表（文書による）。
-- low effort での回答品質は評価していない。flag は opt-in のまま。
-- `message_codec.py` / `request_shape.py` / `tool_loop.py` は release gate の tool-loop protected subset に入っている。この PR では protected evidence manifest を再固定していないので、`test_tool_loop_protected_subset_matches_immutable_evidence` はレビュー後に owner が再固定するまで落ちる。
+- 既定 env では #153 とバイト単位で同じ。router は off、保存済みの marker もないので、system message も行のフィールドも出ない。
+- flag は既定 off のまま。既定の `FABLE_REFUSAL_FALLBACK_MODEL`（claude-opus-4-8、非対応）では marker は 1 個も出ない。使うときは、fallback 先を対応表の id にするか `FABLE_REFUSAL_FALLBACK_ENABLED=0` にする。
+- on にしたら最初にターンごとの `cache_read` を見る。次に実測 5 の thinking 落ちを見る（marker の後で cache_create や出力 token が跳ねていないか）。
+- router を off に戻しても、保存済みの marker は replay され続ける（バイトは安定）。次のターンで top-level に戻す marker が 1 個付く。`EFFORT_MARKERS_REPLAY=0` は全部外すので、channel ごとに cache の作り直しが 1 回起き、外した marker の後ろの thinking は落ちうる。
+- 非対応モデルに切り替えたターンは marker なしで送る（モデルが変わると cache はどのみち切れる）。対応モデルに戻ると、保存済みの marker がそのまま戻る。fail-safe はプロセス内だけで、再起動すると marker が戻り、作り直しが 1 回起きる。拒否が続くなら、プロセスとモデルごとに 400 と再送が 1 回ずつ出る。
+- 窓のスライドや要約で行が抜けると、その行の marker も一緒に抜け、残りのターンで効く level が変わる（prefix はどのみち作り直し）。ターン中の compaction は、そのターンの残りの level を変えることがある。
+- api_messages の展開を持たない古い行では tool の使用が見えないので、直前ターンの判定は甘くなる。
+- 同じ channel のターンは `bot.py` の channel ごとの FIFO（`_get_channel_sema`）で直列になるので、walk と保存は競合しない。`/btw` はここを通らないが、何も保存しない。
+- low での回答品質は評価していない。未確認の項目は Context に書いたとおり。
