@@ -857,3 +857,112 @@ async def test_kept_cheap_rerank_matches_the_full_rerank_path(search, doubles, m
     kept = await search.search_memories_smart(_QUERY, _USER, limit=3)
     assert doubles.llm_calls == ["search.rerank"]  # answered by the cheap tier
     assert [r["id"] for r in kept] == [r["id"] for r in full] == ["m2", "ep1"]
+
+
+# ---------------------------------------------------------------------------
+# 11. Defaults, cancellation and concurrency
+# ---------------------------------------------------------------------------
+_GOLDEN_ROWS = [
+    {"id": "g1", "memory": "the striped umbrella is in the hall closet", "score": 0.31,
+     "metadata": {"scope": "global", "valid_from": 1700000000}},
+    {"id": "g2", "memory": ("long context. " * 120) + "the striped umbrella was lent to a friend"
+     + (" more." * 200), "score": 0.42,
+     "metadata": {"condition": "only on rainy days " * 40}},
+    {"id": "g3", "memory": "umbrella {braces} test", "score": 0.95,
+     "metadata": {"created_at_unix": 1690000000}},
+]
+# Captured from the pre-#151 code (63e2c6d) with this input and these doubles.
+# With default settings #151 may only change latency, so the sub-queries and
+# the rerank prompt must be byte-identical to that capture.
+_GOLDEN_RERANK_PROMPT = (1834, "cf28e028a87022dbc4222a17015b5f69400fee80baf0421aabfc8b6c9cbf6a5e")
+
+
+async def test_defaults_keep_the_pre_151_sub_queries_and_rerank_prompt(
+        search, doubles, known_variants, monkeypatch):
+    import hashlib
+
+    async def multi(queries, user_id, *, limit, apply_distance_filter, current_channel_id=None):
+        doubles.fanout_sets.append(list(queries))
+        return [dict(row, metadata=dict(row["metadata"])) for row in _GOLDEN_ROWS]
+
+    monkeypatch.setattr(search, "_search_multi_hybrid", multi)
+    result = await search.search_memories_smart(_QUERY, _USER, limit=3)
+    assert doubles.fanout_sets == [_KNOWN + _LLM_VARIANTS]
+    prompt = doubles.prompts["search.rerank"]
+    assert (len(prompt), hashlib.sha256(prompt.encode()).hexdigest()) == _GOLDEN_RERANK_PROMPT
+    assert [r["id"] for r in result] == ["g1", "g2"]
+
+
+async def test_cancel_while_the_early_prewarm_blocks_a_recall_worker(
+        search, doubles, known_variants, monkeypatch, caplog):
+    import threading
+
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    entered, release = threading.Event(), threading.Event()
+    embedder = FakeEmbedder()
+    create = embedder.client.embeddings.create
+
+    def blocking_create(**kwargs):
+        entered.set()
+        release.wait(10)
+        return create(**kwargs)
+
+    embedder.client.embeddings.create = blocking_create
+    mem = type("Mem", (), {"embedding_model": embedder})()
+    monkeypatch.setattr(search, "_get_mem0", lambda: mem)
+    monkeypatch.setenv("MEM0_QUERY_EMBED_CACHE_TTL_S", "60")
+    doubles.gate = asyncio.Event()  # the trio is in flight as well
+    before = set(asyncio.all_tasks())
+    task = asyncio.create_task(search.search_memories_smart(_QUERY, _USER, limit=3))
+    try:
+        for _ in range(400):
+            if entered.is_set() and len(doubles.llm_calls) == 3:
+                break
+            await asyncio.sleep(0.005)
+        assert entered.is_set()  # the early prewarm holds a mem0-recall worker
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=2)
+        # The recall ends at once although its worker thread is still blocked.
+        assert task in done and task.cancelled()
+        assert doubles.cancelled == 3
+        await asyncio.sleep(0)
+        assert {t for t in asyncio.all_tasks() if not t.done()} - before == set()
+        (line,) = _timing_lines(caplog)
+        assert line["path"] == "cancelled"
+    finally:
+        release.set()
+    # Once the worker returns, the pool and the embedding cache serve the next recall.
+    doubles.gate = None
+    result = await asyncio.wait_for(search.search_memories_smart(_QUERY, _USER, limit=3), 5)
+    assert [r["id"] for r in result] == ["m1", "m2"]
+
+
+async def test_concurrent_recalls_share_the_bounded_pool(search, doubles, monkeypatch):
+    import threading
+    import time as _time
+
+    monkeypatch.setenv("MEM0_HYBRID_ENABLED", "0")
+    monkeypatch.setattr(search, "_search_multi_hybrid", doubles.originals["_search_multi_hybrid"])
+    monkeypatch.setattr(search, "_get_mem0", lambda: object())
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+    names: set[str] = set()
+
+    def mem_search(mem, *, query, user_id, limit):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            names.add(_thread_name())
+        _time.sleep(0.02)
+        with lock:
+            state["active"] -= 1
+        return {"results": [_row(f"m{user_id}", 0.3)]}
+
+    monkeypatch.setattr(search, "mem_search", mem_search)
+    users = [str(111000 + i) for i in range(24)]
+    results = await asyncio.wait_for(asyncio.gather(*(
+        search.search_memories_smart(_QUERY, user, limit=3) for user in users)), 30)
+    assert [[r["id"] for r in rows] for rows in results] == [[f"m{u}"] for u in users]
+    assert search._RECALL_EXECUTOR._max_workers == 8  # the default
+    assert 2 <= state["peak"] <= 8
+    assert names and all(name.startswith("mem0-recall") for name in names)
