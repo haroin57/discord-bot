@@ -19,7 +19,7 @@
 ## Decision:
 **判定（`EFFORT_ROUTER_ENABLED`、既定 false）**
 - `bot_pipeline/model.py` が Claude provider のときだけ `router.effort_route_checks()` を呼ぶ。`/effort` の override があるときは呼ばない。結果（`EffortRoute`: level・文字数・各条件）は ContextVar で entry に渡す。Codex の経路と `call_with_tools` の引数は変えない。
-- 判定は 2 段。`EFFORT_ROUTER_STRICT`（既定 true）のときは、下の否定条件に加えて、本文が雑談の語彙（`router._CHAT_LEXICON`: 挨拶、お礼と謝罪、相づち、反応と気持ち）だけでできていることを求める（`lexicon_only`）。空白・句読点・絵文字・長音と波線・文末の助詞（ね/よ/な/わ など）を除いて判定し、知らない語は設定どおりの effort に倒す。「やって」「進めて」「いいよ」のような着手の語は語彙に入れない。
+- 判定は 2 段。`EFFORT_ROUTER_STRICT`（既定 true）のときは、下の否定条件に加えて、本文が雑談の語彙（`router._CHAT_LEXICON`: 挨拶、お礼と謝罪、相づち、反応と気持ち）だけでできていることを求める（`lexicon_only`）。空白・句読点・絵文字・波線・語末の長音・文末の助詞（ね/よ/な/わ など）を除いて判定し（語の中の長音は残す。落とすと「マージ」が「マジ」に読める）、知らない語は設定どおりの effort に倒す。「やって」「進めて」「いいよ」のような着手の語は語彙に入れない。
   - 理由: 否定の cue を並べる方式は、3 回のレビューで収束しなかった（「明日の天気」のような裸の名詞は開いた集合）。代償として、low になるターンはずっと少なくなる（未計測）。`false` にすると否定条件だけの緩い判定になる（opt-in）。
 - 否定条件（両方のモード。すべて満たしたときだけ `EFFORT_ROUTER_LOW_EFFORT`、既定 low。cue は NFKC にしてから照合する）:
   - 添付がない。

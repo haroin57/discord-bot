@@ -905,21 +905,47 @@ async def test_unrouted_turn_logs_nothing_without_a_marker(monkeypatch, provider
     assert "no_url=False" in lines[0]
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["マージ", "了解、マージ", "すごい、マージ", "サーバー", "コード", "データ", "おはよう、メール"],
+)
+def test_long_vowel_inside_a_word_is_not_dropped_by_the_lexicon_gate(text):
+    # "マージ" (merge) must not be read as the reaction "マジ".
+    checks = router.effort_route_checks(
+        text, has_attachments=False, user_id=1, max_chars=200, strict=True
+    )
+    assert checks["lexicon_only"] is False
+
+
+@pytest.mark.parametrize(
+    "text", ["やったー", "へー", "ふーん", "すげー", "ただいま〜", "ありがとー", "すごーい", "マジ"]
+)
+def test_elongated_chit_chat_still_passes_the_lexicon_gate(text):
+    checks = router.effort_route_checks(
+        text, has_attachments=False, user_id=1, max_chars=200, strict=True
+    )
+    assert checks["lexicon_only"] is True
+
+
 @pytest.mark.asyncio
 async def test_forced_effort_live_and_replay(monkeypatch, provider):
+    # The forced level must differ from the configured one (CLAUDE_EFFORT can
+    # be set in the developer's shell), or the turn after it needs no marker.
+    level = "high" if TOP != "high" else "xhigh"
+    marker = {"role": "system", "content": [], "output_config": {"effort": level}}
     _, first = await turn(monkeypatch, "hello", h.end_turn("hi"), route=ROUTED)
     _, forced = await turn(
         monkeypatch, "think hard", h.end_turn("deep", thinking="f"),
-        forced_effort_override="high",
+        forced_effort_override=level,
     )
-    # Top level is high for /effort, but the replayed low would win: undo it.
-    assert forced[0]["output_config"] == {"effort": "high"}
-    assert forced[0]["messages"][-1] == HIGH
+    # Top level is the /effort level, but the replayed low would win: undo it.
+    assert forced[0]["output_config"] == {"effort": level}
+    assert forced[0]["messages"][-1] == marker
     _, after = await turn(monkeypatch, "ok", h.end_turn("ok"))
     assert after[0]["output_config"] == OUTPUT_CONFIG
-    assert markers_in(after[0]) == ["low", "high", TOP]
+    assert markers_in(after[0]) == ["low", level, TOP]
     assert [row.get("effort_marker") for row in stored_rows() if row["role"] == "user"] == [
-        {"effort": "low"}, {"effort": "high"}, {"effort": TOP},
+        {"effort": "low"}, {"effort": level}, {"effort": TOP},
     ]
     # Replay carries the forced turn's marker exactly where it was sent.
     assert_prefix(forced[0], after[0])

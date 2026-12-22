@@ -220,7 +220,9 @@ _FRAGMENT_RE = re.compile(
 # EFFORT_ROUTER_STRICT (default): a turn routes low only when it consists of
 # nothing but these chit-chat words (greetings, thanks / apologies,
 # acknowledgements, reactions and feelings) after dropping whitespace,
-# punctuation, emoji, long-vowel / tilde marks and sentence-final particles.
+# punctuation, emoji, tildes, trailing long-vowel marks and sentence-final
+# particles. A long-vowel mark inside a word is part of the word: dropping it
+# would turn "マージ" (merge) into "マジ".
 # Any word not listed fails safe to the configured effort. Go-ahead words
 # (やって, 進めて, いいよ, sure, go ...) are deliberately absent; bare acks
 # ("はい", "ok") stay blocked by the continuation check, and an ack after a
@@ -241,7 +243,7 @@ _CHAT_LEXICON = (
     "ほんと", "ほんとに", "まじ", "マジ", "へえ", "へー", "ふーん", "たしかに", "確かに",
     "ok", "okay", "yes", "yep", "yeah", "yup", "cool", "got", "it",
     # reactions / feelings
-    "草", "笑", "w", "すごい", "すご", "すげー", "えらい", "かわいい", "可愛い", "やった",
+    "草", "笑", "w", "すごい", "すごーい", "すご", "すげー", "えらい", "かわいい", "可愛い", "やった",
     "やったー", "よかった", "良かった", "嬉しい", "うれしい", "楽しい", "たのしい",
     "眠い", "ねむい", "ねむ", "疲れた", "つかれた", "おつかれ", "お疲れ", "おつかれさま",
     "お疲れ様", "お疲れさま", "おつ", "乙", "最高", "天才", "はは", "あはは", "ふふ", "えへへ",
@@ -249,14 +251,20 @@ _CHAT_LEXICON = (
 )
 _CHAT_FILLERS = (
     "ね", "よ", "な", "わ", "ぞ", "ぜ", "さ", "っ", "ぁ", "ぃ", "ぅ", "ぇ", "ぉ",
-    "です", "でした", "っす", "ございます", "w", "笑",
+    "です", "でした", "っす", "ございます", "w", "笑", "ー",
 )
 _ELONGATION_RE = re.compile(r"[ー〜~～]+")
 
 
-def _chat_core(text: str) -> list[str]:
-    """Words of ``text`` without punctuation, symbols, emoji and elongation."""
-    text = _ELONGATION_RE.sub("", unicodedata.normalize("NFKC", text).lower())
+def _chat_core(text: str, *, keep_long_vowel: bool = False) -> list[str]:
+    """Words of ``text`` without punctuation, symbols, emoji and elongation.
+
+    ``keep_long_vowel`` leaves "ー" in place (tildes still go): the lexicon
+    gate must not read a different word after dropping it.
+    """
+    text = unicodedata.normalize("NFKC", text).lower()
+    if not keep_long_vowel:
+        text = _ELONGATION_RE.sub("", text)
     kept = "".join(
         " " if unicodedata.category(ch)[0] in "PSZC" or unicodedata.category(ch) == "Mn"
         else ch
@@ -266,7 +274,9 @@ def _chat_core(text: str) -> list[str]:
 
 
 def _alternation(words: tuple[str, ...]) -> str:
-    unique = {_ELONGATION_RE.sub("", w) for w in words}
+    # A trailing long-vowel mark is matched as a filler ("やったー" is
+    # "やった" + "ー"); one inside a word ("ふーん") stays literal.
+    unique = {w.rstrip("ー") or w for w in words}
     return "|".join(re.escape(w) for w in sorted(unique, key=len, reverse=True))
 
 
@@ -277,7 +287,7 @@ _CHAT_WORD_RE = re.compile(
 
 
 def _lexicon_only(text: str) -> bool:
-    words = _chat_core(text)
+    words = _chat_core(text, keep_long_vowel=True)
     return bool(words) and all(_CHAT_WORD_RE.fullmatch(word) for word in words)
 
 
