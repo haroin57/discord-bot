@@ -57,3 +57,15 @@
 - cgroup の `memory.current + memory.swap.current` は、swap から戻ったあと swap cache に残るページを二重に数える。swap の圧力が高いときは増加の指標にならない（2回目は +111MB に見えた）。増加はプロセスの `RssAnon+VmSwap` で判断する。
 - 上限は初期案の `MemoryHigh=450M` / `MemoryMax=600M` のままにする（観測したピークは 289MiB）。
 - 別の発見: 長く使われていないあと、最初のクエリが 33〜42 秒かかった（swap からの読み戻し）。Mac の hook は 5 秒で諦めるので、間が空いた後の最初のプロンプトには記憶が入らない。これは今回の変更前（v2 と hook daemon、どちらもほぼ全部 swap に出ている）も同じ。
+
+**本番**（2026-12-22 11:31、overlay v3、impl `5d46051`）:
+- `deploy.sh` は DEPLOY OK、`--verify` は VERIFY OK。
+- Mac の本物の hook と、Claude Code からの MCP `search`（通常と smart）が、どちらも記憶を返した。
+- デプロイ後の1時間:
+  - Traceback / ERROR / WARNING は 0。
+  - session の作成ログは 0。
+  - NRestarts は 0。
+- 1分ごとに61回測った値（anon+swap）は、265 → 272MB だった（途中のピークは 302MB で、そこから戻っている）。スレッドは 10→11、fd は 73〜78。
+  - 計測した時間帯の検索は 14回と少ない。実際のトラフィックでの長期の傾向は、引き続き見る。
+- 2プロセス合計の anon+swap は、約 782MB から1プロセス約 270MB になった。
+- 再起動の直後に、すでにつながっていたクライアントの再接続で `POST /mcp` 400 が 10件出た。どれも再 initialize して 200 に戻っている。400 は v2 のときから 1時間に 1件ほど出ている。
