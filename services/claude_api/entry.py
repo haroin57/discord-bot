@@ -355,6 +355,7 @@ from services.claude_api.session_store import (
     _called_mcp_keys,
     _record_called_mcp_key,
 )
+from services.claude_api.tool_concurrency import mcp_server_limiter
 
 
 def _eager_mcp_keys(chosen_mcp_cfg: dict[str, dict], always_keys: set[str]) -> list[str]:
@@ -830,13 +831,18 @@ async def call_with_tools(
                 "watchdog": None,
             }
 
+            # Parallel MCP reads of this turn share a cap per server
+            # (TOOL_PARALLEL_MCP_PER_SERVER); serial calls never wait on it.
+            _mcp_limit = mcp_server_limiter()
+
             async def _execute_tool(name: str, args: dict) -> str:
                 if name.startswith("mcp__"):
                     # Called servers are never evicted by MCP_SESSION_KEYS_MAX.
                     _parts = name.split("__", 2)
                     if len(_parts) == 3 and not restricted:
                         _record_called_mcp_key(channel_id, user_id, _parts[1])
-                    return await pool.call_tool(name, args)
+                    async with _mcp_limit(name):
+                        return await pool.call_tool(name, args)
                 return await execute_builtin_tool(name, args, tool_ctx)
 
             # 7. API client
