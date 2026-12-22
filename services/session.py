@@ -1311,16 +1311,58 @@ class ReplayLoad(tuple):
     ``reanchored`` (ADR-0078) is True when the stable replay window moved its
     first row on this load (first sight included): the cached message prefix
     is rebuilt anyway. False when the window kept its anchor or is not in use.
+    ``sent_user_texts`` (ADR-0078) are the stored sent turns replayed verbatim.
     """
 
     coverage: "WindowCoverage | None"
     reanchored: bool
+    sent_user_texts: tuple[str, ...]
 
-    def __new__(cls, messages, snapshot, snapshot_ts, coverage=None, reanchored=False):
+    def __new__(
+        cls, messages, snapshot, snapshot_ts, coverage=None, reanchored=False,
+        sent_user_texts=(),
+    ):
         instance = super().__new__(cls, (messages, snapshot, snapshot_ts))
         instance.coverage = coverage
         instance.reanchored = reanchored
+        instance.sent_user_texts = tuple(sent_user_texts)
         return instance
+
+
+def replay_sent_user_turns() -> bool:
+    """Read-side switch for stored sent turns (ADR-0078).
+
+    HISTORY_REPLAY_SENT_USER_TURN=0 replays every row in its compact form even
+    when it stored ``sent_content`` (one cache rebuild), so a bad stored turn
+    can be taken out of replay without touching the JSONL. Default 1.
+    """
+    return os.environ.get("HISTORY_REPLAY_SENT_USER_TURN", "1") != "0"
+
+
+def snapshot_in_replayed_sent_turn(
+    snapshot: str, history: list[dict], sent_user_texts: tuple[str, ...],
+) -> bool:
+    """True when a replayed sent turn still in ``history`` carries ``snapshot``.
+
+    entry.py re-injects the latest Mem0 snapshot into a follow-up turn whose
+    prompt has none. A stored sent turn (ADR-0078) already holds the recall
+    block it went out with, so re-injecting would send it twice. The stored
+    snapshot is truncated at COMPACT_HISTORY_CONTEXT_SNAPSHOT_CHARS, so a turn
+    matches when it contains the snapshot or yields it on extraction.
+    """
+    if not snapshot or not isinstance(sent_user_texts, tuple) or not sent_user_texts:
+        return False
+    carrying = {
+        text for text in sent_user_texts
+        if snapshot in text or extract_context_snapshot(text) == snapshot
+    }
+    if not carrying:
+        return False
+    return any(
+        message.get("role") == "user" and message.get("content") in carrying
+        for message in history
+        if isinstance(message.get("content"), str)
+    )
 
 
 def _stable_anchor(channel_id: int) -> str | None:
@@ -1401,6 +1443,8 @@ def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
     rows = rows[start:]
 
     messages: list[dict] = []
+    replay_sent = replay_sent_user_turns()
+    sent_texts: list[str] = []
     for row in rows:
         if row["role"] == "assistant":
             # Self-heal: never replay a persisted sentinel/error reply — it
@@ -1453,11 +1497,13 @@ def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
         # ADR-0078: a row that recorded the turn as sent replays those exact
         # bytes — the sent turn already carries the speaker header and the
         # channel delta, so neither prefix is added again. Honoured whatever
-        # HISTORY_PERSIST_SENT_USER_TURN says now: flipping the flag off must
-        # not rewrite rows already in the cached prefix.
-        sent = row.get("sent_content")
+        # HISTORY_PERSIST_SENT_USER_TURN says now: flipping the write flag off
+        # must not rewrite rows already in the cached prefix. The read-side
+        # switch HISTORY_REPLAY_SENT_USER_TURN=0 ignores stored turns.
+        sent = row.get("sent_content") if replay_sent else None
         if isinstance(sent, str) and sent:
             messages.append({"role": "user", "content": sent})
+            sent_texts.append(sent)
             continue
         content = row["content"]
         author = row.get("author")
@@ -1478,6 +1524,7 @@ def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
     messages = _prune_orphan_tool_blocks(messages)
     return ReplayLoad(
         messages, latest_snapshot, latest_snapshot_ts, coverage, reanchored,
+        tuple(sent_texts),
     )
 
 
