@@ -54,7 +54,7 @@ def test_mark_is_first_write_wins(monkeypatch):
         token = turn_timing.begin(_snowflake_now())
         assert token is not None
         clock = iter([1000.0, 2000.0])
-        monkeypatch.setattr(turn_timing.time, "time", lambda: next(clock))
+        monkeypatch.setattr(turn_timing.time, "monotonic", lambda: next(clock))
         turn_timing.mark("admitted")
         turn_timing.mark("admitted")
         turn_timing.record("first_draft_rest_ms", 12)
@@ -315,3 +315,168 @@ async def test_unaddressed_message_logs_no_line(harness_bot, timing_log):
     )
     assert not result.reached
     assert _lines(timing_log) == []
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups: clock steps, concurrency, failure paths, hook robustness.
+# ---------------------------------------------------------------------------
+
+
+def test_a_wall_clock_step_does_not_distort_the_intervals(monkeypatch, timing_log):
+    def body():
+        token = turn_timing.begin(_snowflake_now())
+        real_time = time.time
+        # An NTP step one hour back after begin(): intervals use monotonic.
+        monkeypatch.setattr(turn_timing.time, "time", lambda: real_time() - 3600)
+        turn_timing.mark("admitted")
+        turn_timing.finish(token)
+
+    _run_in_fresh_context(body)
+    fields = _fields(_lines(timing_log)[0])
+    entry = int(fields["entry"])
+    assert 0 <= entry < 60_000
+    assert 0 <= int(fields["admitted"]) - entry < 5_000
+    assert 0 <= int(fields["end"]) - int(fields["admitted"]) < 5_000
+
+
+@pytest.mark.asyncio
+async def test_concurrent_turns_on_one_shared_client_count_their_own_calls(timing_log):
+    import httpx
+
+    release = asyncio.Event()
+    all_in_flight = asyncio.Event()
+    seen: list[object] = []
+
+    async def handler(request):
+        seen.append(request)
+        if len(seen) == 4:
+            all_in_flight.set()
+        await release.wait()
+        return httpx.Response(200, json={})
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        event_hooks={
+            "request": [turn_timing.httpx_request_hook],
+            "response": [turn_timing.httpx_response_hook],
+        },
+    )
+
+    async def turn(calls: int, started: asyncio.Event):
+        token = turn_timing.begin(_snowflake_now())
+        posts = [
+            asyncio.create_task(client.post("https://api.example.test/v1/messages"))
+            for _ in range(calls)
+        ]
+        started.set()
+        await asyncio.gather(*posts)
+        turn_timing.finish(token)
+
+    try:
+        started = [asyncio.Event(), asyncio.Event()]
+        turns = [
+            asyncio.create_task(turn(1, started[0])),
+            asyncio.create_task(turn(3, started[1])),
+        ]
+        # Both turns' requests are in flight on the one client at once.
+        await asyncio.wait_for(all_in_flight.wait(), timeout=10)
+        release.set()
+        await asyncio.gather(*turns)
+    finally:
+        await client.aclose()
+    counts = sorted(_fields(line)["api_calls"] for line in _lines(timing_log))
+    assert counts == ["1", "3"]
+
+
+@pytest.mark.asyncio
+async def test_background_task_marking_after_emit_leaves_the_line_unchanged(timing_log):
+    later = asyncio.Event()
+    late_task: list[asyncio.Task] = []
+
+    async def body():
+        token = turn_timing.begin(_snowflake_now())
+
+        async def outlives_the_turn():
+            await later.wait()
+            turn_timing.mark("first_draft_sent")
+            turn_timing.incr("api_calls")
+            turn_timing.record("first_draft_rest_ms", 5)
+            turn_timing.emit()
+
+        late_task.append(asyncio.create_task(outlives_the_turn()))
+        turn_timing.mark("admitted")
+        turn_timing.finish(token)
+
+    await asyncio.create_task(body())
+    before = _lines(timing_log)
+    later.set()
+    await late_task[0]
+    assert _lines(timing_log) == before and len(before) == 1
+    fields = _fields(before[0])
+    assert "first_draft_sent" not in fields
+    assert "api_calls" not in fields and "first_draft_rest_ms" not in fields
+
+
+@pytest.mark.asyncio
+async def test_hooks_never_raise_on_malformed_requests_or_responses(timing_log):
+    import httpx
+
+    async def body():
+        token = turn_timing.begin(_snowflake_now())
+        await turn_timing.httpx_request_hook(object())  # no url, no method
+        await turn_timing.httpx_request_hook(MagicMock(method="POST", url=None))
+        await turn_timing.httpx_response_hook(object())
+        # httpx raises RuntimeError when a response has no request attached.
+        await turn_timing.httpx_response_hook(httpx.Response(200))
+        turn_timing.finish(token)
+
+    await asyncio.create_task(body())
+    fields = _fields(_lines(timing_log)[0])
+    assert "api_calls" not in fields and "first_byte" not in fields
+
+
+@pytest.mark.asyncio
+async def test_exception_inside_on_message_still_logs_one_line(
+    harness_bot, timing_log, monkeypatch,
+):
+    from tests._e2e_harness import ADMIN_ID, WAKE_KEYWORD, ensure_bot_module, make_message
+
+    bot = ensure_bot_module()
+
+    async def broken_initial_reply(*_args, **_kwargs):
+        raise RuntimeError("status reply failed")
+
+    monkeypatch.setattr(bot.bot_ui.StatusController, "initial_reply", broken_initial_reply)
+    message = make_message(
+        author_id=ADMIN_ID, content=f"{WAKE_KEYWORD} boom", message_id=_snowflake_now(),
+    )
+    with pytest.raises(RuntimeError, match="status reply failed"):
+        await bot.bot.on_message(message)
+    lines = _lines(timing_log)
+    assert len(lines) == 1
+    assert "admitted" in _fields(lines[0])
+
+
+@pytest.mark.asyncio
+async def test_cancelled_turn_still_logs_one_line(harness_bot, timing_log, monkeypatch):
+    from tests._e2e_harness import ADMIN_ID, WAKE_KEYWORD, ensure_bot_module, make_message
+
+    bot = ensure_bot_module()
+    entered = asyncio.Event()
+
+    async def stuck(*_args, **_kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("bot.call_with_tools", stuck)
+    message = make_message(
+        author_id=ADMIN_ID, content=f"{WAKE_KEYWORD} cancel me", message_id=_snowflake_now(),
+    )
+    turn = asyncio.create_task(bot.bot.on_message(message))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    turn.cancel()
+    await asyncio.gather(turn, return_exceptions=True)
+    lines = _lines(timing_log)
+    assert len(lines) == 1
+    fields = _fields(lines[0])
+    assert "admitted" in fields and "end" in fields
