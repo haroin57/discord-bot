@@ -98,6 +98,24 @@ def has_gap(channel_id: int, anchor_id: int | None) -> bool:
     return snowflake_ms(anchor_id) < _live_since_ms
 
 
+def _describe(exc: BaseException) -> str:
+    """Log text for an exception. Passing the exception object itself as a
+    log argument pins its traceback frames (and every Discord object in
+    them) for as long as a handler keeps the record."""
+    return f"{type(exc).__name__}: {exc}"
+
+
+def is_transcript_channel(channel_id: Any) -> bool:
+    """Whether ``channel_id`` can own a JSONL transcript at all."""
+    from services.session import _validate_channel_id
+
+    try:
+        _validate_channel_id(channel_id)
+    except ValueError:
+        return False
+    return True
+
+
 def note_indexed(channel_id: int, message_id: int) -> bool:
     """Claim ``message_id`` for a channel row. False when already written.
 
@@ -712,10 +730,12 @@ async def collect_channel_delta(
     if not (caller_is_admin and CHANNEL_DELTA_ENABLED):
         return None
     channel_id = channel.id
+    if not is_transcript_channel(channel_id):
+        return None
     try:
         tail = await asyncio.to_thread(scan_channel_tail, channel_id)
     except Exception as exc:  # noqa: BLE001 — continuity must never block a turn
-        log.warning("channel delta scan failed ch=%s: %s", channel_id, exc)
+        log.warning("channel delta scan failed ch=%s: %s", channel_id, _describe(exc))
         return None
     if not tail.has_turn:
         return ChannelDelta(has_transcript=False)
@@ -747,7 +767,7 @@ async def collect_channel_delta(
             tail = await asyncio.to_thread(scan_channel_tail, channel_id)
         except Exception as exc:  # noqa: BLE001
             fill_failed = True
-            log.warning("channel delta gap fill failed ch=%s: %s", channel_id, exc)
+            log.warning("channel delta gap fill failed ch=%s: %s", channel_id, _describe(exc))
     return delta_from_tail(
         tail,
         current_message_id=message.id,
@@ -887,7 +907,7 @@ async def backfill_active_channels(
                 if CHANNEL_BACKFILL_NOTIFY_PENDING and result.newest_pending is not None:
                     await _notify_pending(result)
             except Exception as exc:  # noqa: BLE001 — never fail startup
-                log.warning("channel backfill failed ch=%s: %s", channel_id, exc)
+                log.warning("channel backfill failed ch=%s: %s", channel_id, _describe(exc))
     return results
 
 
@@ -901,4 +921,4 @@ async def _notify_pending(result: BackfillResult) -> None:
             allowed_mentions=discord.AllowedMentions.none(),
         )
     except Exception as exc:  # noqa: BLE001
-        log.warning("pending-mention notice failed: %s", exc)
+        log.warning("pending-mention notice failed: %s", _describe(exc))

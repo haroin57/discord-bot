@@ -620,7 +620,10 @@ async def build_prompt(
                 legacy_context=data.conv_context,
             )
         except Exception as exc:  # continuity never fails a turn
-            log.warning("channel delta render failed (non-fatal): %s", exc)
+            log.warning(
+                "channel delta render failed (non-fatal): %s: %s",
+                type(exc).__name__, str(exc),
+            )
 
     prompt, path_label = await _build_base_prompt(
         data,

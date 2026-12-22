@@ -1371,7 +1371,9 @@ async def on_message(message: discord.Message):
                 forced_effort=_forced_effort,
                 active_skill_prompt=_active_skill_prompt,
                 tier_overrides=_TIER_OVERRIDES,
-                channel_delta_record=prompt_result.channel_delta_record,
+                channel_delta_record=getattr(
+                    prompt_result, "channel_delta_record", None,
+                ),
             ),
             config=bot_model.ModelConfig(
                 scratchpad_stream_enabled=SCRATCHPAD_STREAM_ENABLED,

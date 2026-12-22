@@ -343,7 +343,10 @@ async def prepare_context(
             try:
                 channel_delta = await delta_task
             except Exception as exc:  # continuity never fails a turn
-                log.warning("channel delta collection failed: %s", exc)
+                log.warning(
+                    "channel delta collection failed: %s: %s",
+                    type(exc).__name__, str(exc),
+                )
         return ContextResult(
             will_resume=launched.will_resume,
             reply_context=reply_context,
