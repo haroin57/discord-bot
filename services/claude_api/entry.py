@@ -94,6 +94,7 @@ from services.session import (
     load_history_channel,
     prompt_has_context_snapshot,
     set_session,
+    snapshot_in_replayed_sent_turn,
     storable_sent_content,
 )
 
@@ -1125,8 +1126,16 @@ async def call_with_tools(
                         # follow-up after a MEM0_MIN_QUERY_LENGTH-gated
                         # turn). Done once per request, not once per JSONL
                         # row, so we don't accumulate stale recall.
-                        if latest_context_snapshot and not prompt_has_context_snapshot(
-                            prompt_text
+                        # ADR-0078: a replayed sent turn that already carries
+                        # this snapshot means it is in the history; skip.
+                        if (
+                            latest_context_snapshot
+                            and not prompt_has_context_snapshot(prompt_text)
+                            and not snapshot_in_replayed_sent_turn(
+                                latest_context_snapshot,
+                                history_for_loop,
+                                getattr(loaded_replay, "sent_user_texts", ()),
+                            )
                         ):
                             user_content_for_loop = _prepend_context_snapshot(
                                 user_content_for_loop, latest_context_snapshot

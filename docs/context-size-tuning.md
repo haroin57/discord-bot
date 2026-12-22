@@ -28,6 +28,7 @@
 `HISTORY_COMPACT_PCT_OVERRIDE=10` だけを入れると、tool を多く使うターンが 100k を超えた時点で、応答を止める要約（1〜2 分）がターンの途中で走る。
 `PROACTIVE_COMPACT_HARD_PCT` を明示すると、ターン中のしきい値は `窓 × pct` になり、境界のしきい値から切り離される。
 大きくすると、途中で止まる回数が減る代わりに、tool の反復ごとに送るトークンが増える。
+使える値は (0, 100] の数。それ以外（`inf`・`nan`・範囲外・数値でない値）は未設定と同じ扱いになる。境界のしきい値より低くなる値は使えるが、WARNING が 1 回出る。
 
 ## 落とし穴 2: 文字数のゲートが compaction を止める
 境界 compaction は「前のターンのトークン数がしきい値を超えている」かつ「replay の文字数が `HISTORY_COMPACT_TRIGGER_CHARS` を超えている」ときだけ動く。
@@ -47,3 +48,13 @@
 送った user ターンをそのまま残すと、ターンごとの Mem0 / state / shared context のブロックも replay に残る（guild context だけで最大 24,000 字）。
 これは文脈を縮める方向と逆に働く。
 有効にする前に、`[PROMPT_BREAKDOWN ...] persist_user_turn: sent_chars=… raw_chars=…` のログで、1 行あたりの増分（`sent_chars − raw_chars`）を測っておく。
+
+**前提: `CLAUDE_API_REPLAY_EXTRA_BYTES` を上げてから有効にする。**
+stable replay window の余分な先頭行は `max_extra_bytes=100_000` に収まる分しか残らない。
+`sent_content` の行はすぐこれを超えるので、窓は最小の tail に戻り、毎ターン re-anchor する（prefix が毎ターン作り直される。C3 の狙いと逆）。
+`MICROCOMPACT_ON_REANCHOR=1` なら、そのたびに microcompact も走る。
+上限を env で変える `CLAUDE_API_REPLAY_EXTRA_BYTES` は兄弟 PR `perf/151-small-fixes` で入る。その PR が入るまで C3 は有効にしない。
+
+- `COMPACT_HISTORY_SENT_USER_CHARS` は文字数の上限。超えたターンは従来の形で保存されるので、cache の挙動はターンごとに 2 通りに分かれる。
+- C3 で安定するのは user ターンだけ。tool_result 本文は `COMPACT_HISTORY_TOOL_RESULT_CHARS` で切って保存され、breakpoint は tool ターンでは tool_result の message に付く。効果が出るのは、tool を使わないか結果が小さいターン。ターンごとの `cache_read` で確かめる。
+- 保存したターンを replay から外すときは `HISTORY_REPLAY_SENT_USER_TURN=0`（cache の作り直し 1 回）。書き込みの flag を off にするだけでは、保存済みの行は replay され続ける。

@@ -8,6 +8,7 @@ import pytest
 
 import config
 from services import session
+from services.claude_api import compaction
 from services.claude_api import microcompact as mc
 from services.claude_api.compaction import (
     compact_threshold_tokens,
@@ -30,6 +31,7 @@ def _env(monkeypatch):
     monkeypatch.setattr(config, "CLAUDE_MAX_TOKENS", 64000)
     monkeypatch.setattr(config, "HISTORY_COMPACT_PCT_OVERRIDE", 0)
     monkeypatch.setattr(mc, "_sticky", type(mc._sticky)())
+    monkeypatch.setattr(compaction, "_hard_pct_warned", set())
 
 
 # --- in-loop threshold -------------------------------------------------------
@@ -49,11 +51,37 @@ def test_explicit_hard_pct_decouples_in_loop_from_boundary(monkeypatch):
     assert proactive_hard_threshold_tokens() == 194_000
 
 
-@pytest.mark.parametrize("raw", ["", "0", "-5", "abc"])
+@pytest.mark.parametrize(
+    "raw",
+    ["", "0", "-5", "abc", "inf", "-inf", "nan", "1e999", "100.5", "150"],
+)
 def test_unusable_hard_pct_falls_back_to_delegation(monkeypatch, raw):
     monkeypatch.setattr(config, "HISTORY_COMPACT_PCT_OVERRIDE", 10)
     monkeypatch.setenv("PROACTIVE_COMPACT_HARD_PCT", raw)
     assert proactive_hard_threshold_tokens() == 100_000
+
+
+def test_full_window_hard_pct_is_honoured(monkeypatch):
+    monkeypatch.setenv("PROACTIVE_COMPACT_HARD_PCT", "100")
+    assert proactive_hard_threshold_tokens() == 1_000_000
+
+
+def test_hard_pct_below_boundary_warns_once_and_is_honoured(monkeypatch, caplog):
+    monkeypatch.setenv("PROACTIVE_COMPACT_HARD_PCT", "50")
+    with caplog.at_level("WARNING", logger=compaction.__name__):
+        assert proactive_hard_threshold_tokens() == 500_000
+        assert proactive_hard_threshold_tokens() == 500_000
+    warnings = [r for r in caplog.records if "PROACTIVE_COMPACT_HARD_PCT" in r.message]
+    assert len(warnings) == 1
+    assert "below boundary compaction (967000)" in warnings[0].getMessage()
+
+
+def test_hard_pct_above_boundary_does_not_warn(monkeypatch, caplog):
+    monkeypatch.setattr(config, "HISTORY_COMPACT_PCT_OVERRIDE", 10)
+    monkeypatch.setenv("PROACTIVE_COMPACT_HARD_PCT", "97")
+    with caplog.at_level("WARNING", logger=compaction.__name__):
+        assert proactive_hard_threshold_tokens() == 970_000
+    assert not [r for r in caplog.records if "PROACTIVE_COMPACT_HARD_PCT" in r.message]
 
 
 # --- re-anchor detection ------------------------------------------------------
