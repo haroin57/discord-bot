@@ -98,6 +98,7 @@ from services.skills import SkillError, render_active_skill_prompt
 from services.oauth_manager import OAuthRefreshFailed
 from services import claude_tag
 from services import r2_archive
+from services import turn_timing
 from services.mem0 import (
     add_memories,
     delete_memory,
@@ -892,10 +893,15 @@ def _conversation_scoped(handler):
     async def wrapped(message):
         from services.work_context import current_conversation
         token = current_conversation.set(None)
+        # #151: one [TURN_TIMING] line per admitted turn (TURN_TIMING_LOG_ENABLED).
+        timing_token = turn_timing.begin(getattr(message, "id", None))
         try:
             await handler(message)
         finally:
-            current_conversation.reset(token)
+            try:
+                turn_timing.finish(timing_token, require="admitted")
+            finally:
+                current_conversation.reset(token)
     return wrapped
 
 
@@ -960,6 +966,7 @@ async def on_message(message: discord.Message):
     )
     if admitted is None:
         return
+    turn_timing.mark("admitted")
     if not _runtime_resources.accepting_jobs:
         try:
             await message.channel.send(
@@ -1067,6 +1074,7 @@ async def on_message(message: discord.Message):
                 pass
         await ticket.wait()
         sema_acquired = True
+        turn_timing.mark("fifo_acquired")
     except asyncio.CancelledError as _cancel:
         # Cancellation while still queued — the semaphore is NOT held here, so
         # there is nothing to release.
@@ -1176,6 +1184,7 @@ async def on_message(message: discord.Message):
                 "direction": "outbound",
             },
         )
+        turn_timing.mark("staged")
         job.phase = JobPhase.PREPROCESSING
         from services.work_context import current_conversation
         privacy = current_conversation.get()

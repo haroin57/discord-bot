@@ -21,6 +21,7 @@ import discord
 from services.claude_api.progress import ProgressSpinner, _fmt_tokens, SPINNER_EMOJI
 from services.correlation import get_request_id
 from services.job_state import JobPhase
+from services import turn_timing
 from utils.discord_edit import RepostBudget, edit_or_repost
 from utils.markdown_parser import (
     TableSegment,
@@ -616,10 +617,15 @@ class LiveRenderer:
         try:
             if not self._first_reply["done"]:
                 self._first_reply["done"] = True
+                rest_start = time.monotonic()
                 m = await (
                     self.message.reply(file=file)
                     if file is not None
                     else self.message.reply(text)
+                )
+                turn_timing.mark("first_draft_sent")
+                turn_timing.record(
+                    "first_draft_rest_ms", int((time.monotonic() - rest_start) * 1000)
                 )
             else:
                 m = await (
@@ -921,6 +927,7 @@ class LiveRenderer:
         # In-progress text of the CURRENT turn appended to everything
         # already committed. Throttled (the turn-final incremental_send
         # forces a render; the post-stream final flush is authoritative).
+        turn_timing.mark("first_text_delta")
         sep = "\n\n" if self._acc["committed"] else ""
         await self.render_incremental(
             self._acc["committed"] + sep + (partial_turn_text or ""),
@@ -1059,6 +1066,7 @@ class LiveRenderer:
         deliberate planning/verification. Throttled the same as scratch; a
         single message is edited in place. Raw reasoning shows live, then
         ``plan_finalize`` collapses it into a capped 1-line subtext summary."""
+        turn_timing.mark("first_thinking_delta" if kind == "計画" else "first_verify_delta")
         now_mono = time.monotonic()
         if (now_mono - self._plan_state["last_edit"]) < self.STREAM_EDIT_INTERVAL_S:
             return

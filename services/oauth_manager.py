@@ -866,9 +866,18 @@ def _shared_nodejs_ssl_context():
 def _make_http_client_with_hook():
     import httpx
     from services.claude_api.attestation import cch_request_hook
+    from services import turn_timing
 
     return httpx.AsyncClient(
-        event_hooks={"request": [_sanitize_outgoing_request, cch_request_hook]},
+        event_hooks={
+            "request": [
+                _sanitize_outgoing_request,
+                cch_request_hook,
+                # #151: per-turn API call count / first byte (no-op outside a turn).
+                turn_timing.httpx_request_hook,
+            ],
+            "response": [turn_timing.httpx_response_hook],
+        },
         timeout=600.0,
         http2=True,
         verify=_shared_nodejs_ssl_context(),
