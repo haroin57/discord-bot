@@ -125,7 +125,7 @@ from services.claude_api.request_shape import (
     get_metadata,
 )
 from services.claude_api.stall import StallWatchdog
-from services.effort_markers import live_effort_marker
+from services.effort_markers import live_effort_marker, messages_for_model
 from services.claude_api.status import _safe_status, _tool_input_hint
 from services.claude_api.tool_display import (
     _TOOL_DETAIL_FIELD_CAP,
@@ -711,6 +711,9 @@ async def run_agent_loop(
         messages = _normalize_history_for_api(
             history, strip_tool_search=not tool_search_enabled,
         )
+        # ADR-0079: after a switch to a model without per-message effort (the
+        # refusal fallback), its requests go without effort markers.
+        messages = messages_for_model(messages, current_model)
         messages = _inject_cache_breakpoints(messages)
         cached_system = _build_cached_system(system_prompt, messages)
 

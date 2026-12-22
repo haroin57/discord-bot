@@ -1214,9 +1214,10 @@ async def call_with_tools(
                         effective_model = forced_model or sticky_model or MODEL
                         # Agent tool subagent はこの effective_model を継承する。
                         _agent_dispatch["model"] = effective_model
-                        # ADR-0079: markers go only to a model (and refusal
+                        # ADR-0079: markers go only to a model (and server-side
                         # fallback) that takes them. Otherwise the replayed
-                        # ones come out of this request and none is added.
+                        # ones come out of this request and none is added. A
+                        # client-side refusal retry drops them in the loop.
                         _effort_model = effective_model
                         _effort_marker = None
                         if not restricted:

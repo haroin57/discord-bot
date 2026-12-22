@@ -44,8 +44,9 @@ _MODEL_RE = re.compile(
 )
 
 # 400 messages (the error's ``message`` field) that mean the API refused a
-# marker. The first is the shape seen on 2026-12-22; the second is the
-# documented unsupported-model text. Anything else is not ours to handle.
+# marker. Both were seen on 2026-12-22: an invalid marker value, and a marker
+# sent to a model without per-turn effort (claude-opus-4-8). Anything else is
+# not ours to handle.
 _REJECTIONS = (
     re.compile(r"^messages\.\d+\.output_config\b"),
     re.compile(r"^output_config\.effort requires a model that supports per-turn effort"),
@@ -173,9 +174,9 @@ def markers_disabled_for(model: str | None) -> bool:
 def markers_sendable(model: str | None, fallback_models: tuple[str, ...] = ()) -> bool:
     """True when a request to ``model`` may carry markers.
 
-    Every model the request can end up on (the primary and each refusal
-    fallback, server-side or client-side) must take them, and none may have
-    been refused by the fail-safe. EFFORT_MARKERS_REPLAY=0 turns them all off.
+    ``model`` and every model the server may switch the same request to
+    (``fallback_models``) must take them, and none may have been refused by
+    the fail-safe. EFFORT_MARKERS_REPLAY=0 turns them all off.
     """
     if not markers_replay_enabled():
         return False
@@ -185,15 +186,39 @@ def markers_sendable(model: str | None, fallback_models: tuple[str, ...] = ()) -
     )
 
 
-def refusal_fallback_models(model: str | None) -> tuple[str, ...]:
-    from config import refusal_fallback_target
+def server_fallback_models(model: str | None) -> tuple[str, ...]:
+    """Models the server may answer a request to ``model`` with.
 
-    target = refusal_fallback_target(model)
-    return (target,) if target else ()
+    Mirrors the ``fallbacks`` body field the request declares (only for
+    families that accept it). The client-side refusal retry is not here: it
+    sends its own request, and the loop drops markers from it when the
+    retry model does not take them (``messages_for_model``).
+    """
+    import config
+
+    target = config.refusal_fallback_target(model)
+    if (
+        target
+        and config.SERVER_SIDE_FALLBACK_ENABLED
+        and config.server_side_fallback_supported(model)
+    ):
+        return (target,)
+    return ()
 
 
 def request_markers_sendable(model: str | None) -> bool:
-    return markers_sendable(model, refusal_fallback_models(model))
+    return markers_sendable(model, server_fallback_models(model))
+
+
+def messages_for_model(messages: list[dict], model: str | None) -> list[dict]:
+    """``messages`` as sent to ``model``: without markers if it cannot take them.
+
+    The history itself is not changed, so the marker the turn sent to its
+    primary model is still stored as sent.
+    """
+    if not has_effort_markers(messages) or markers_sendable(model):
+        return messages
+    return strip_effort_markers(messages)
 
 
 def rejection_message(exc: BaseException) -> str:

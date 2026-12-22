@@ -473,8 +473,9 @@ CLAUDE_EFFORT = os.environ.get(
 # attachments, reply, forward, URL, code, continuation or task cue, and the
 # previous turn used no tools) asks for EFFORT_ROUTER_LOW_EFFORT through a
 # per-message effort marker; the top-level effort above never varies. Off
-# (default): nothing is routed. A marker is sent only to a model (and refusal
-# fallback model) documented to take it, and stored on the row only when sent.
+# (default): nothing is routed. A marker is sent only to a model (and server-side
+# fallback model) documented to take it, and stored on the row only when sent;
+# a client-side refusal retry on a model without it goes out without markers.
 # Rows that stored markers replay them as sent; EFFORT_MARKERS_REPLAY=0 drops
 # every marker from requests (one cache rebuild per such channel).
 EFFORT_ROUTER_ENABLED = os.environ.get("EFFORT_ROUTER_ENABLED", "false").lower() == "true"

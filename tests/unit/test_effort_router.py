@@ -16,7 +16,8 @@ import config
 from bot_pipeline import model as bot_model
 from services import effort_markers as em
 from services import session
-from services.claude_api import entry, prefix_audit, router
+from services.claude_api import entry, prefix_audit, router, session_store
+from services.claude_api import tool_loop as tool_loop_module
 from services.claude_api.client import OUTPUT_CONFIG
 from services.claude_api.loop_contracts import AUTO_RESUME_DIRECTIVE, _CHECKPOINT_NOTE
 from services.claude_api.message_codec import _normalize_history_for_api
@@ -40,6 +41,11 @@ HIGH = {"role": "system", "content": [], "output_config": {"effort": "high"}}
 RESTORE = {"role": "system", "content": [], "output_config": {"effort": TOP}}
 ROUTED = em.EffortRoute("low", 5, {"short": True, "no_url": True})
 NOT_ROUTED = em.EffortRoute(None, 5, {"short": True, "no_url": False})
+# Both seen on 2026-12-22: an invalid value, and a marker sent to Opus 4.8.
+OPUS_48_400 = (
+    "output_config.effort requires a model that supports per-turn effort; "
+    "this model does not"
+)
 PROBE_400 = (
     "messages.1.output_config.effort: Input should be 'low', 'medium', 'high', "
     "'xhigh' or 'max'"
@@ -64,6 +70,7 @@ def _state(tmp_state_dir, monkeypatch):
         session, "_stable_api_replay_window", StableReplayWindow(max_channels=8),
     )
     monkeypatch.setattr("services.claude_api.retry._retry_budget", {})
+    monkeypatch.setattr(session_store, "_session_sticky_model", {})
     assert TOP != "low"
 
 
@@ -72,9 +79,11 @@ def enable(monkeypatch) -> None:
 
 
 def supported_model(monkeypatch) -> None:
-    """Primary model takes markers and no refusal fallback is in play."""
+    """Primary model takes markers; the shipped refusal fallback (Opus 4.8)."""
     monkeypatch.setattr(entry, "MODEL", SUPPORTED)
-    monkeypatch.setattr(config, "FABLE_REFUSAL_FALLBACK_ENABLED", False)
+    monkeypatch.setattr(config, "FABLE_REFUSAL_FALLBACK_ENABLED", True)
+    monkeypatch.setattr(config, "FABLE_REFUSAL_FALLBACK_MODEL", UNSUPPORTED)
+    monkeypatch.setattr(config, "SERVER_SIDE_FALLBACK_ENABLED", True)
 
 
 def persist(raw: str, *, marker=None, api_messages=None, channel: int = CHANNEL):
@@ -327,15 +336,35 @@ def test_sendable_needs_every_fallback_and_is_disabled_per_model(monkeypatch, ca
     assert not em.markers_sendable(SUPPORTED)
 
 
-def test_request_sendable_follows_the_refusal_fallback(monkeypatch):
+def test_request_sendable_follows_only_the_server_side_fallback(monkeypatch):
+    fable = "claude-fable-5-2"
     monkeypatch.setattr(config, "FABLE_REFUSAL_FALLBACK_ENABLED", True)
     monkeypatch.setattr(config, "FABLE_REFUSAL_FALLBACK_MODEL", UNSUPPORTED)
-    assert not em.request_markers_sendable(SUPPORTED)
+    monkeypatch.setattr(config, "SERVER_SIDE_FALLBACK_ENABLED", True)
+    monkeypatch.setattr(config, "SERVER_SIDE_FALLBACK_MODEL_PREFIXES", ("claude-fable",))
+    # The client-side retry does not count: Opus 5.5 declares no `fallbacks`.
+    assert em.server_fallback_models(SUPPORTED) == ()
+    assert em.request_markers_sendable(SUPPORTED)
+    # Fable declares `fallbacks` to Opus 4.8, which the server may answer with.
+    assert em.server_fallback_models(fable) == (UNSUPPORTED,)
+    assert not em.request_markers_sendable(fable)
     monkeypatch.setattr(config, "FABLE_REFUSAL_FALLBACK_MODEL", "claude-opus-5")
-    assert em.request_markers_sendable(SUPPORTED)
-    monkeypatch.setattr(config, "FABLE_REFUSAL_FALLBACK_ENABLED", False)
-    assert em.request_markers_sendable(SUPPORTED)
+    assert em.request_markers_sendable(fable)
+    monkeypatch.setattr(config, "FABLE_REFUSAL_FALLBACK_MODEL", UNSUPPORTED)
+    monkeypatch.setattr(config, "SERVER_SIDE_FALLBACK_ENABLED", False)
+    assert em.request_markers_sendable(fable)
     assert not em.request_markers_sendable(UNSUPPORTED)
+
+
+def test_messages_for_model_drops_markers_only_for_models_without_them():
+    messages = [{"role": "user", "content": "a"}, dict(LOW)]
+    assert em.messages_for_model(messages, SUPPORTED) is messages
+    assert em.messages_for_model(messages, UNSUPPORTED) == messages[:1]
+    assert messages[1] == LOW  # the history itself is untouched
+    plain_only = [{"role": "user", "content": "a"}]
+    assert em.messages_for_model(plain_only, UNSUPPORTED) is plain_only
+    em.disable_effort_markers(SUPPORTED, "api_rejected")
+    assert em.messages_for_model(messages, SUPPORTED) == messages[:1]
 
 
 def _api_error(cls, status: int, message: str | None):
@@ -352,9 +381,7 @@ def _api_error(cls, status: int, message: str | None):
     (_api_error(anthropic.BadRequestError, 400, PROBE_400), True),
     (_api_error(anthropic.BadRequestError, 400,
                 "messages.3.output_config: Extra inputs are not permitted"), True),
-    (_api_error(anthropic.BadRequestError, 400,
-                "output_config.effort requires a model that supports per-turn effort"),
-     True),
+    (_api_error(anthropic.BadRequestError, 400, OPUS_48_400), True),
     (_api_error(anthropic.BadRequestError, 400, "prompt is too long: 9 tokens > 1 maximum"),
      False),
     (_api_error(anthropic.BadRequestError, 400,
@@ -749,12 +776,50 @@ async def test_model_switch_leaves_earlier_history_byte_identical(monkeypatch, p
 
 
 @pytest.mark.asyncio
-async def test_refusal_fallback_that_cannot_take_markers_blocks_them(monkeypatch, provider):
-    monkeypatch.setattr(config, "FABLE_REFUSAL_FALLBACK_ENABLED", True)
-    monkeypatch.setattr(config, "FABLE_REFUSAL_FALLBACK_MODEL", UNSUPPORTED)
+async def test_default_config_sends_a_marker_for_a_routed_turn(monkeypatch, provider):
+    # Shipped defaults: refusal fallback on, to Opus 4.8 (no per-turn effort).
+    assert config.FABLE_REFUSAL_FALLBACK_ENABLED
+    assert config.refusal_fallback_target(SUPPORTED) == UNSUPPORTED
     _, calls = await turn(monkeypatch, "hello", h.end_turn("hi"), route=ROUTED)
-    assert markers_in(calls[0]) == []
-    assert "effort_marker" not in stored_rows()[0]
+    assert calls[0]["messages"][-1] == LOW
+    assert stored_rows()[0]["effort_marker"] == {"effort": "low"}
+
+
+def refusal() -> h.FakeStream:
+    return h.FakeStream(SimpleNamespace(
+        content=[], stop_reason="refusal", id="msg_refused",
+        usage=SimpleNamespace(
+            input_tokens=10, output_tokens=0,
+            cache_read_input_tokens=0, cache_creation_input_tokens=0,
+        ),
+    ))
+
+
+@pytest.mark.asyncio
+async def test_refusal_retry_on_the_fallback_drops_markers(monkeypatch, provider):
+    monkeypatch.setattr(tool_loop_module, "_capture_refusal_request", lambda *a: None)
+    text, first = await turn(
+        monkeypatch, "hello", refusal(), h.end_turn("fine"), route=ROUTED,
+    )
+    assert "fine" in text
+    assert first[0]["model"] == SUPPORTED and first[0]["messages"][-1] == LOW
+    # The retry on Opus 4.8 is the same request without the marker.
+    assert first[1]["model"] == UNSUPPORTED
+    assert not any(m["role"] == "system" for m in first[1]["messages"])
+    assert plain(first[1]["messages"]) == plain(first[0]["messages"][:-1])
+    # The marker went to the primary, so the row stores it as sent.
+    assert stored_rows()[0]["effort_marker"] == {"effort": "low"}
+    # While the session is pinned to the fallback: no marker sent or stored.
+    assert session_store._get_sticky_model(CHANNEL, 111) == UNSUPPORTED
+    _, pinned = await turn(monkeypatch, "next", h.end_turn("ok"), route=ROUTED)
+    assert pinned[0]["model"] == UNSUPPORTED
+    assert not any(m["role"] == "system" for m in pinned[0]["messages"])
+    assert "effort_marker" not in stored_rows()[2]
+    # Pin gone (it lapses with the session): the stored marker is back verbatim.
+    session_store._session_sticky_model.clear()
+    _, back = await turn(monkeypatch, "again", h.end_turn("ok"), route=ROUTED)
+    assert back[0]["model"] == SUPPORTED
+    assert_prefix(first[0], back[0])
 
 
 @pytest.mark.asyncio
@@ -833,7 +898,7 @@ async def test_side_question_restores_its_own_effort_or_strips(monkeypatch):
         sq, "load_api_replay_channel",
         lambda _ch: session.ReplayLoad(list(prior), "", ""),
     )
-    monkeypatch.setattr(config, "FABLE_REFUSAL_FALLBACK_ENABLED", False)
+    supported_model(monkeypatch)
     client, calls = _client(h.end_turn("answer"))
     await sq.answer_side_question(CHANNEL, "q", client, model=SUPPORTED)
     assert shape(calls[0]["messages"]) == ["user", "low", "assistant", "user", TOP]
