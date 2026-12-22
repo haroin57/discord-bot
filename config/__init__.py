@@ -403,6 +403,8 @@ CHECKPOINT_AUTO_RESUME_BUDGET_MAX = int(
 # while keeping ~500K headroom for output reserve + next input under the 1M
 # limit. WITHOUT the 1M beta the window is 200K and this MUST be lowered back to
 # ~180K or requests overflow before compaction fires.
+# No longer read (#151): the boundary gate and /context use
+# compaction.compact_threshold_tokens().
 HISTORY_COMPACT_TRIGGER_TOKENS = int(
     os.environ.get("HISTORY_COMPACT_TRIGGER_TOKENS", "500000")
 )
@@ -418,6 +420,8 @@ PROACTIVE_COMPACT_ENABLED = os.environ.get("PROACTIVE_COMPACT_ENABLED", "1") not
     "False",
     "",
 )
+# No longer read (#151): the in-loop fold uses compaction.proactive_hard_threshold_tokens().
+# tool_loop.py still imports it unused (that file is hash-pinned by the release gate).
 PROACTIVE_COMPACT_TRIGGER_TOKENS = int(
     os.environ.get("PROACTIVE_COMPACT_TRIGGER_TOKENS", "500000")
 )
@@ -498,6 +502,7 @@ SUBAGENT_ENABLED = os.environ.get("SUBAGENT_ENABLED", "true").lower() == "true"
 SUBAGENT_DEFAULT_TYPE = os.environ.get("SUBAGENT_DEFAULT_TYPE", "general-purpose")
 # 1 親 agent_loop ターン内で同時に走らせる subagent 数の上限（model が Promise.all 風に
 # Agent() を複数撃った時の律速）。CLI 純正に近づけつつ subscriber bucket を圧迫しない値。
+# No longer read (#151): nothing caps subagent fan-out with this value.
 SUBAGENT_MAX_PARALLEL = int(os.environ.get("SUBAGENT_MAX_PARALLEL", "4"))
 # 親→子→孫…の再帰深さ上限。これを超えたら Agent ツールを子の広告から外して止める。
 SUBAGENT_MAX_DEPTH = int(os.environ.get("SUBAGENT_MAX_DEPTH", "2"))
@@ -703,6 +708,7 @@ COMPACT_HISTORY_TOOL_RESULT_CHARS = int(
 # kanae_state timestamp bucket. Floors `now.minute` to this width so the
 # rendered <kanae_state> block stays byte-identical across short bursts,
 # preserving the upstream prompt cache boundary.
+# No longer read (#151): nothing renders a <kanae_state> block any more.
 KANAE_STATE_TIME_BUCKET_MIN = int(os.environ.get("KANAE_STATE_TIME_BUCKET_MIN", "5"))
 
 # Mem0 auto-record throttle. The host writes a turn into Mem0 only when
