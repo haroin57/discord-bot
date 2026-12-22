@@ -19,15 +19,18 @@
 ## Decision:
 **判定（`EFFORT_ROUTER_ENABLED`、既定 false）**
 - `bot_pipeline/model.py` が Claude provider のときだけ `router.effort_route_checks()` を呼ぶ。`/effort` の override があるときは呼ばない。結果（`EffortRoute`: level・文字数・各条件）は ContextVar で entry に渡す。Codex の経路と `call_with_tools` の引数は変えない。
-- whitelist。すべて満たしたときだけ `EFFORT_ROUTER_LOW_EFFORT`（既定 low）にする。条件は次のとおり。
+- 判定は 2 段。`EFFORT_ROUTER_STRICT`（既定 true）のときは、下の否定条件に加えて、本文が雑談の語彙（`router._CHAT_LEXICON`: 挨拶、お礼と謝罪、相づち、反応と気持ち）だけでできていることを求める（`lexicon_only`）。空白・句読点・絵文字・長音と波線・文末の助詞（ね/よ/な/わ など）を除いて判定し、知らない語は設定どおりの effort に倒す。「やって」「進めて」「いいよ」のような着手の語は語彙に入れない。
+  - 理由: 否定の cue を並べる方式は、3 回のレビューで収束しなかった（「明日の天気」のような裸の名詞は開いた集合）。代償として、low になるターンはずっと少なくなる（未計測）。`false` にすると否定条件だけの緩い判定になる（opt-in）。
+- 否定条件（両方のモード。すべて満たしたときだけ `EFFORT_ROUTER_LOW_EFFORT`、既定 low。cue は NFKC にしてから照合する）:
   - 添付がない。
   - 長さが `EFFORT_ROUTER_MAX_CHARS`（既定 200）以下。長さは本文に channel delta の行を足して数える。
   - URL・コード（fence、traceback、例外名、プロンプト行）がない。
   - 返信（`message.reference`）でも転送（`message_snapshots`）でもない。形が読めないときは両方とみなす。
-  - 「続けて」「はい」「ok」「go」「2番で」のような継続・相づちではない。文中の確認・選択（それで/やっといて/進めて/もう一回/お願い、do that、the second option）もない。
-  - 作業の合図（deploy/fix/run、して/直して/回して/どうなった/あれ など）、運用・診断の語（ログ/本番/反映/デプロイ/エラー/バグ/原因/遅い/落ち/直/動かない/デッドロック、error/bug/log/slow、why/なんで/なぜ/どうして）、記憶の動詞（忘れて/消して/覚えて、forget/remember）がない。
+  - 「続けて」「はい」「ok」「go」「2番で」のような継続・相づちではない。文中の着手の語（確認・選択、やり直し・取り消し、中止: それで/やっといて/進めて/もう一回/もっかい/再度/キャンセル/やめて、do that、the second option、revert/undo/retry/again）もない。
+  - 作業の合図（deploy/fix/run、して/直して/回して/どうなった/あれ など）、運用・診断・死活の語（ログ/本番/反映/エラー/バグ/原因/遅い/落ち/直/動い/止ま/壊れ/おかしい/つながらない/リスタート/デッドロック、error/bug/stuck/hung/timeout/not working/how come、why/なんで/なぜ/どうして）、調べものの語（天気/何時/まとめ/メモ/予定/ビットコイン、pls/tldr）、記憶の動詞（忘れて/消して/覚えて、forget/remember）がない。
+  - 疑問（？、何/いつ/どこ/誰/どれ/どう、what/when/where/who/which/how/why）と依頼の形（〜て で終わる、てくれ/ください/といて/とって/して/お願い、please）がない。「それ」「ん」「うーん、それ」のような指示語だけの断片でもない。
   - 従来の条件（score 0、MCP が BASE だけ、recall なし、投資でない、deliberate でない）を満たす。
-  - entry で、replay の直前のターンが tool（`tool_use`/`server_tool_use`）を使わず、checkpoint・auto-resume でもない。その回答の最後の行が質問・提案（？、よろしいですか、しますか、shall I、want me to など）で終わらず、番号付き・箇条書きの行もない（短い返事がその答えになり、作業が始まるため）。
+  - entry で、replay の直前のターンが tool（`tool_use`/`server_tool_use`）を使わず、checkpoint・auto-resume でもない。その回答の最後の行が ？ で終わらず、提案・質問の語（よろしいですか/ますか/ましょうか/でしょうか/どちら/どれ/いかが/教えてください/A案、shall I/want me to/let me know/what do you think など）も含まない。番号付き・箇条書きの行もない（短い返事がその答えになり、作業が始まるため）。
   low は tool loop 全体に効くので、迷うものは low にしない。
 
 **marker（送ったとおりに保存し、そのまま replay する）**
@@ -53,7 +56,7 @@
 - router を off に戻したとき（flag off でも #153 と同じにならない例外）: on の間に書いた行の marker は replay され続け（バイトは安定）、次のターンで top-level に戻す marker が 1 個送られて、その行に保存される。完全に止めるスイッチは `EFFORT_MARKERS_REPLAY=0`。全部外すので、channel ごとに cache の作り直しが 1 回起き、外した marker の後ろの thinking は落ちうる。
 - 非対応モデルに切り替えたターンは marker なしで送る（モデルが変わると cache はどのみち切れる）。対応モデルに戻ると、保存済みの marker がそのまま戻る。fail-safe はプロセス内だけで、再起動すると marker が戻り、作り直しが 1 回起きる。拒否が続くなら、プロセスとモデルごとに 400 と再送が 1 回ずつ出る。
 - 窓のスライドや要約で行が抜けると、その行の marker も一緒に抜け、残りのターンで効く level が変わる（prefix はどのみち作り直し）。ターン中の proactive compaction が、ライブのターンが頼っていた marker（replay の low）を落とすと、そのターンの残りは top-level の effort で動く（安全な側）。
-- api_messages の展開を持たない古い行では tool の使用が見えないので、直前ターンの判定は甘くなる。逆に、回答が質問で終わる雑談の後は low にならないので、routed の割合は下がる（未計測）。
+- api_messages の展開を持たない古い行では tool の使用が見えないので、直前ターンの判定は甘くなる。逆に、strict の語彙の gate と、回答が質問で終わる雑談の後を low にしない条件で、routed の割合は大きく下がる（未計測）。
 - auto-resume と revision の loop の中で起きた marker の拒否は fail-safe を通らない（WARNING を出して checkpoint・下書きを残す既存の処理で終わる）。そのモデルの marker は、次に主 request で拒否されたときに止まる。
 - 同じ channel のターンは `bot.py` の channel ごとの FIFO（`_get_channel_sema`）で直列になるので、walk と保存は競合しない。`/btw` はここを通らないが、何も保存しない。
 - low での回答品質は評価していない。未確認の項目は Context に書いたとおり。
