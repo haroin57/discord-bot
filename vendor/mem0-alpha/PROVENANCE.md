@@ -94,3 +94,21 @@ to the add result; `batch.retry_batch()` gains a defaulted `min_delay_seconds`
 backoff floor (see ADR-0064). Existing callers are unchanged. `SNAPSHOT.sha256`
 re-pins only the files changed here; the pre-existing drift of `client.py`,
 `dedup.py`, `search.py` and `settings.py` is still left as found.
+
+The seventh quality patch set is `0.3.2+botquality.7` (2026-12-22, issue #151;
+`.6` belongs to a separate, concurrent patch set). Recall-path latency, see
+ADR-0075. `search.py` logs one `[MEM0_RECALL_TIMING ...]` line per smart
+recall (stage milliseconds, counts, model names; no query/memory text or user
+ids), embeds the query variants known before the helper trio while the trio
+runs, passes a recall-only `timeout_s` (`MEM0_RECALL_HELPER_TIMEOUT_S`,
+default 8 s) to the four recall helper calls (`complete_json` already accepted
+it), runs the smart recall's fan-out on a bounded `mem0-recall` thread pool,
+and adds default-off knobs: a sub-query cap, a speculative helper trio and a
+kept rerank for cheap-first, a rerank candidate cap and snippet budget, and a
+switch for the LLM keyword helper. `settings.py` declares the new settings;
+`query_embed_cache.py` serialises `install()` with a lock. Existing callers
+are unchanged. `SNAPSHOT.sha256` re-pins only the files changed here
+(`search.py`, `settings.py`, `query_embed_cache.py`, `pyproject.toml`).
+`query_embed_cache.py` was tracked but unlisted and is now listed; re-pinning
+`search.py` and `settings.py` ends their drift, while that of `client.py` and
+`dedup.py` is still left as found.

@@ -37,10 +37,27 @@ botの人格・システムプロンプト、認証・モデルは変更して�
 | `MEM0_BATCH_RECOVERY_SCAN_FILES` | 100 | 1周期のqueue JSON読取上限です。 |
 | `MEM0_BATCH_RETRY_BASE_S` / `MEM0_BATCH_RETRY_MAX_S` | 30 / 600 | background失敗の指数backoffです。 |
 | `MEM0_HELPER_TIMEOUT_S` | 60 | 1回の補助LLM処理の期限です。0超〜600秒を受理します。 |
+| `MEM0_RECALL_TIMING_LOG` | true | recall ごとに `[MEM0_RECALL_TIMING ...]` を1行出します（段ごとのms・経路・件数のみ。本文とuser idは出しません）。結果は変わりません。 |
+| `MEM0_PREWARM_OVERLAP_ENABLED` | true | rewrite時、元クエリ・alias・morphoのembeddingを補助LLM 3本と並行して始めます。falseで3本の後に一括します。 |
+| `MEM0_RECALL_HELPER_TIMEOUT_S` | 8 | recallの補助LLM（rewrite / HyDE / keywords / rerank）1回の期限です。0以下・不正値・600超は `MEM0_HELPER_TIMEOUT_S` を継承します。期限切れはfail-openです（rerankは距離ゲート無しのベクトル順上位）。 |
+| `MEM0_RECALL_THREADS` | 8 | smart recall内のfan-outを動かす専用スレッド数です。起動後最初の利用時に1度だけ読みます。0で既定executor（`asyncio.to_thread`）に戻ります。 |
+| `MEM0_QUERY_VARIANTS_MAX` | 0 | sub-query数の上限です。0は上限無し。正の値では元クエリ > morpho > HyDE > keywords > rewrite > aliasの順に残します。 |
+| `MEM0_CHEAP_FIRST_SPECULATIVE` | false | `MEM0_CHEAP_FIRST_ENABLED` 有効時のみ。cheap判定と並行して補助LLM 3本を先に始め、確信ありなら取り消し、escalateなら結果を使います。 |
+| `MEM0_CHEAP_FIRST_KEEP_RERANK` | false | `MEM0_CHEAP_FIRST_ENABLED` 有効時のみ。確信ありの経路でもcheap候補をrerankします。 |
+| `MEM0_LLM_KEYWORDS_ENABLED` | true | LLMによるkeyword抽出（3本のうち1本）を行います。falseでJanomeのmorpho variantだけになります。 |
+| `MEM0_RERANK_MAX_CANDIDATES` | 0 | rerankに渡す候補数の上限です（boost後の上位。`top_k` 未満にはしません）。0は上限無し。 |
+| `MEM0_RERANK_SNIPPET_CHARS` | 1300 | rerankの1候補あたりの文字数予算です。400〜1300に丸めます。 |
+| `MEM0_ADMIN_FORCE_LLM_MODE`（bot側 `config`） | true | adminのターンを常にrewrite+rerankにします。falseではadminも想起意図のある発言だけになります。 |
 
 正常に進んだ長文continuationは障害backoffを増やさず、次の上限付き周期で継続します。未完了のbatchをACKしません。foregroundの「次の発言で再試行する」旧互換動作は保持します。各triggerで失敗は1回であり、backgroundが記録したbackoffはforegroundにも適用されます。すべての手動再送に待機を強制する変更ではありません。
 
 長文のdirect呼出しで安定IDがない場合は、未保存の応答に `continuation_id` を返します。同じ入力・出典を、そのIDを `request_id` として再送します。同じIDで入力を変更すると拒否します。MCPはこの再試行方法を応答に含めます。
+
+`MEM0_RECALL_TIMING_LOG` から `MEM0_ADMIN_FORCE_LLM_MODE` までは #151（recallの応答時間、ADR-0075）で追加しました。既定値で挙動が変わるのは `MEM0_PREWARM_OVERLAP_ENABLED`（embeddingの開始が早まるだけで、返る記憶は同じです）、`MEM0_RECALL_HELPER_TIMEOUT_S`、`MEM0_RECALL_THREADS` です。品質に効くノブは既定で無効です。
+
+rewriteとrerankのモデル（A5）: vendored版の `MEM0_REWRITE_MODEL` と `MEM0_RERANK_MODEL` の既定値は、すでに小型のhelperモデル（`settings.py` の `DEFAULT_HELPER_MODEL`）です。これを大きなモデルで上書きした配備では、#151の計測でrecall 1回あたりrewriteで約0.65秒、rerankで約0.3秒が増えていました。戻す操作はenv 2行と再起動です。小型モデルのrerank品質は、6件の合成チェック以上には評価していません。どちらを使うかは運用者の判断であり、無条件に小型モデルへ切り替える推奨ではありません。
+
+`MEM0_QUERY_SINGLEFLIGHT_ENABLED` を読むのはlegacyの `services/mem0/search.py` だけです。alpha経路（`MEM0_ALPHA_ENABLED=1`）では効果がありません。
 
 ## 検証
 
