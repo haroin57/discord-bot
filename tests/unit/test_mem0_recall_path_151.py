@@ -125,7 +125,8 @@ def doubles(search, monkeypatch):
                  "MEM0_QUERY_VARIANTS_MAX", "MEM0_RECALL_HELPER_TIMEOUT_S",
                  "MEM0_RECALL_THREADS", "MEM0_HYBRID_ENABLED", "MEM0_PREWARM_OVERLAP_ENABLED",
                  "MEM0_QUERY_EMBED_CACHE_TTL_S", "MEM0_RERANK_FAILOPEN_GATED",
-                 "MEM0_RELEVANCE_MAX_DISTANCE", "MEM0_HELPER_TIMEOUT_S"):
+                 "MEM0_RELEVANCE_MAX_DISTANCE", "MEM0_HELPER_TIMEOUT_S",
+                 "MEM0_RECALL_TOTAL_BUDGET_S"):
         monkeypatch.delenv(name, raising=False)
     return d
 
@@ -410,6 +411,8 @@ _RECALL_CALLERS = ("search.rewrite_query", "search.hyde", "search.keyword_extrac
     ("601", None), ("eight", None),
 ])
 async def test_recall_helpers_get_their_own_budget(search, doubles, monkeypatch, raw, expected):
+    # The per-call rule alone; section 9 covers it under the total budget.
+    monkeypatch.setenv("MEM0_RECALL_TOTAL_BUDGET_S", "0")
     if raw is None:
         monkeypatch.delenv("MEM0_RECALL_HELPER_TIMEOUT_S", raising=False)
     else:
@@ -743,3 +746,93 @@ def test_recall_helper_budget_accepts_int_seconds(search, monkeypatch, recall, s
     monkeypatch.setattr(search.settings, "MEM0_RECALL_HELPER_TIMEOUT_S", recall, raising=False)
     monkeypatch.setattr(search.settings, "MEM0_HELPER_TIMEOUT_S", shared, raising=False)
     assert search._recall_helper_timeout() == expected
+
+
+# ---------------------------------------------------------------------------
+# 9. One total budget per smart recall
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(("total", "low", "high"), [
+    (None, 8.0, 8.0),   # 16 s total: 8 s per call still fits
+    ("5", 3.0, 3.5),    # 5 s total - 1.5 s reserve: the room is the limit
+])
+async def test_helper_calls_get_the_smaller_of_budget_and_room(
+        search, doubles, monkeypatch, total, low, high):
+    if total is not None:
+        monkeypatch.setenv("MEM0_RECALL_TOTAL_BUDGET_S", total)
+    await search.search_memories_smart(_QUERY, _USER, limit=3)
+    assert set(doubles.timeouts) == set(_RECALL_CALLERS)
+    assert all(low <= value <= high for value in doubles.timeouts.values()), doubles.timeouts
+
+
+async def test_helpers_out_of_room_are_skipped(search, doubles, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    monkeypatch.setattr(search, "_HELPER_MIN_S", 100.0)  # more than the 16 s budget
+    result = await search.search_memories_smart(_QUERY, _USER, limit=3)
+    assert doubles.llm_calls == ["search.rerank"]
+    assert doubles.fanout_sets == [[_QUERY]]
+    assert [r["id"] for r in result] == ["m1", "m2"]
+
+
+async def test_rerank_out_of_room_is_skipped_and_gated(search, doubles, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    monkeypatch.setattr(search, "_RERANK_MIN_S", 100.0)
+    doubles.distance = 1.15  # m1 inside the 1.2 gate, m2 outside
+    result = await search.search_memories_smart(_QUERY, _USER, limit=3)
+    assert "search.rerank" not in doubles.llm_calls
+    assert [r["id"] for r in result] == ["m1"]
+    (line,) = _timing_lines(caplog)
+    assert (line["rerank_failopen"], line["rerank_gated"]) == ("budget", "1/2")
+    assert 14000 <= int(line["rerank_left_ms"]) <= 16000
+    assert "rerank_sent" not in line
+
+
+async def test_total_budget_off_keeps_per_call_budgets(search, doubles, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    monkeypatch.setenv("MEM0_RECALL_TOTAL_BUDGET_S", "0")
+    monkeypatch.setattr(search, "_HELPER_MIN_S", 100.0)
+    monkeypatch.setattr(search, "_RERANK_MIN_S", 100.0)
+    await search.search_memories_smart(_QUERY, _USER, limit=3)
+    assert doubles.timeouts == {caller: 8.0 for caller in _RECALL_CALLERS}
+    (line,) = _timing_lines(caplog)
+    assert "rerank_left_ms" not in line
+
+
+@pytest.mark.parametrize(("total", "outcome"), [("0.7", ["m1"]), ("0", "timeout")])
+async def test_double_timeout_returns_gated_memories_inside_the_total_budget(
+        search, doubles, monkeypatch, caplog, total, outcome):
+    """Trio and rerank both hang. With the total budget the recall ends
+    inside it with the gated plain result; without it, the two per-call
+    budgets back to back overrun the caller's deadline and the turn gets
+    nothing (the 20 s / 8 s / 16 s arithmetic, scaled down)."""
+    import time as _time
+
+    from llm_mem0 import auth
+    from llm_mem0.llm import complete_json
+
+    class HangingBackend:
+        async def complete(self, **kwargs):
+            await asyncio.Event().wait()
+
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    monkeypatch.setattr(search, "complete_json", complete_json)
+    monkeypatch.setattr(auth, "get_auth_backend", lambda: HangingBackend())
+    monkeypatch.setattr(search, "_RECALL_RESERVE_S", 0.05)
+    monkeypatch.setattr(search, "_RERANK_MIN_S", 0.1)
+    monkeypatch.setattr(search, "_HELPER_MIN_S", 0.02)
+    monkeypatch.setenv("MEM0_RECALL_HELPER_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("MEM0_RECALL_TOTAL_BUDGET_S", total)
+    doubles.distance = 1.15  # m1 inside the gate, m2 outside
+    caller_deadline = 0.9  # stands in for the bot's MEM0_RECALL_TIMEOUT_S
+    t0 = _time.perf_counter()
+    if outcome == "timeout":
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                search.search_memories_smart(_QUERY, _USER, limit=3), caller_deadline)
+        return
+    result = await asyncio.wait_for(
+        search.search_memories_smart(_QUERY, _USER, limit=3), caller_deadline)
+    assert _time.perf_counter() - t0 < caller_deadline
+    assert [r["id"] for r in result] == outcome
+    (line,) = _timing_lines(caplog)
+    assert line["rerank_failopen"] in ("failed", "budget")
+    assert line["rerank_gated"] == "1/2"

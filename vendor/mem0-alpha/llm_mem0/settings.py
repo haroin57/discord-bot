@@ -105,6 +105,11 @@ _SPECS: dict[str, _Spec] = {
     # slow helper fails open instead of losing the recall. <= 0, invalid or
     # > 600 = inherit MEM0_HELPER_TIMEOUT_S (the pre-#151 behaviour).
     "MEM0_RECALL_HELPER_TIMEOUT_S": _Spec(8.0, _parse_budget),
+    # #151: one deadline per smart recall, started at entry. Each recall
+    # helper call gets min(its budget, time left - a reserve); with too little
+    # time left the rerank is skipped (gated fail-open). <= 0 or non-finite =
+    # off: per-call budgets only, as before.
+    "MEM0_RECALL_TOTAL_BUDGET_S": _Spec(16.0, float),
 
     # Cooperative bot recovery; standalone callers opt into their own worker.
     "MEM0_BATCH_RECOVERY_ENABLED": _Spec(True, _parse_bool),

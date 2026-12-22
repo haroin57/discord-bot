@@ -34,7 +34,7 @@ _TIMING_FIELDS = (
     "rewrite_n", "hyde_n", "keywords_n", "rewrite_model", "hyde_model", "keywords_model",
     "get_mem0_ms", "embed_early_ms", "embed_ms", "fanout_ms", "graph_ms",
     "rerank_ms", "rerank_model", "rerank_in", "rerank_sent", "rerank_failopen",
-    "rerank_gated", "cheap", "cheap_ms",
+    "rerank_gated", "rerank_left_ms", "cheap", "cheap_ms",
     "core", "core_ms", "queries", "kept", "best_distance", "query_len",
 )
 
@@ -613,6 +613,30 @@ def _helper_seconds(value) -> float | None:
     return None
 
 
+# One deadline per smart recall (#151), set by search_memories_smart from
+# MEM0_RECALL_TOTAL_BUDGET_S (time.monotonic). None = no total budget.
+_RECALL_DEADLINE: ContextVar[float | None] = ContextVar("mem0_recall_deadline", default=None)
+_RECALL_RESERVE_S = 1.5  # kept back after a helper call for the stages after it
+_HELPER_MIN_S = 0.5      # less room than this: skip the trio helper (fail open)
+_RERANK_MIN_S = 2.0      # less room than this: skip the rerank (gated fail-open)
+
+
+def _recall_time_left() -> float | None:
+    deadline = _RECALL_DEADLINE.get()
+    return None if deadline is None else deadline - time.monotonic()
+
+
+def _recall_room() -> float | None:
+    """Seconds one helper call may still take inside the total budget."""
+    left = _recall_time_left()
+    return None if left is None else max(0.0, left - _RECALL_RESERVE_S)
+
+
+def _recall_out_of_room(minimum: float) -> bool:
+    room = _recall_room()
+    return room is not None and room < minimum
+
+
 def _recall_helper_timeout() -> float | None:
     """B2: per-call budget for the recall helpers; None = MEM0_HELPER_TIMEOUT_S.
 
@@ -625,7 +649,11 @@ def _recall_helper_timeout() -> float | None:
     shared = _helper_seconds(settings.MEM0_HELPER_TIMEOUT_S)
     if budget is not None and shared is not None:
         budget = min(budget, shared)
-    return budget
+    room = _recall_room()  # inside a smart recall with a total budget
+    cap = budget if budget is not None else shared
+    if room is None or cap is None:
+        return budget
+    return min(cap, room)
 
 
 async def _extract_keywords_via_llm(query: str) -> str:
@@ -635,6 +663,8 @@ async def _extract_keywords_via_llm(query: str) -> str:
     # B1 (#151): MEM0_LLM_KEYWORDS_ENABLED=false drops this helper (the morpho
     # variant still runs), mirroring MEM0_HYDE_ENABLED. true = as before.
     if len(q) < 8 or not settings.MEM0_LLM_KEYWORDS_ENABLED:
+        return ""
+    if _recall_out_of_room(_HELPER_MIN_S):
         return ""
     data = await complete_json(
         system=(
@@ -678,6 +708,8 @@ async def _generate_hypothetical_fact(query: str) -> str:
     q = (query or "").strip()
     if len(q) < 8 or not settings.MEM0_HYDE_ENABLED:
         return ""
+    if _recall_out_of_room(_HELPER_MIN_S):
+        return ""
     data = await complete_json(
         system=(
             "You generate a single hypothetical fact statement that "
@@ -695,6 +727,8 @@ async def _generate_hypothetical_fact(query: str) -> str:
 
 async def _rewrite_query(query: str) -> list[str]:
     """Expand a user query into canonical-keyword variants."""
+    if _recall_out_of_room(_HELPER_MIN_S):
+        return []
     data = await complete_json(
         system=(
             "You rewrite a user search query into canonical Mem0 keywords. "
@@ -758,6 +792,13 @@ async def _rerank_memories(query: str, memories: list[dict], top_k: int = 5) -> 
     # the boost sort, never fewer than top_k. 0 = every candidate, as before.
     cap = settings.MEM0_RERANK_MAX_CANDIDATES
     pool = memories[:max(cap, top_k)] if cap > 0 else memories
+    left = _recall_time_left()
+    if left is not None:
+        # Total recall budget: with too little time left, skip the call and
+        # take the gated fail-open now instead of being cut off by the host.
+        _timing_set(rerank_left_ms=round(left * 1000.0))
+        if _recall_out_of_room(_RERANK_MIN_S):
+            return _rerank_fail_open(pool, top_k, "budget")
     snippet_chars = _rerank_snippet_chars()
 
     # Reuse the existing Japanese content-word analysis for locating evidence;
@@ -1575,6 +1616,10 @@ async def search_memories_smart(
               if settings.MEM0_RECALL_TIMING_LOG else None)
     timing_token = _RECALL_TIMING.set(timing)
     recall_token = _IN_RECALL.set(True)  # C7: fan-out threads use the recall pool
+    total = settings.MEM0_RECALL_TOTAL_BUDGET_S
+    deadline_token = _RECALL_DEADLINE.set(
+        time.monotonic() + total
+        if isinstance(total, (int, float)) and math.isfinite(total) and total > 0 else None)
     # core memory はクエリ検索と独立なので並行に走らせる（TTL cache 命中時は即返る）。
     core_task = (
         asyncio.create_task(
@@ -1597,6 +1642,7 @@ async def search_memories_smart(
             if not core_task.done():
                 core_task.cancel()
             await asyncio.gather(core_task, return_exceptions=True)
+        _RECALL_DEADLINE.reset(deadline_token)
         _IN_RECALL.reset(recall_token)
         _RECALL_TIMING.reset(timing_token)
         if timing is not None:
