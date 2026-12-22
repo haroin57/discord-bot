@@ -206,7 +206,7 @@ class TestProjectionDelivery:
             )
             thread.start()
             time.sleep(0.05)
-        thread.join(1)
+        thread.join(10)
 
         assert ack_results == [False]
         assert repository.retry_outbox(lease, "expired") == "lost"
@@ -252,13 +252,13 @@ class TestProjectionDelivery:
         )
         thread.start()
         try:
-            assert entered.wait(1)
+            assert entered.wait(10)
             time.sleep(0.9)
             competing = repository.lease_outbox("competing-worker", limit=20)
             assert handled_ids[0] not in {lease.id for lease in competing}
         finally:
             release.set()
-            thread.join(1)
+            thread.join(10)
 
         assert not thread.is_alive()
         assert results[0]["acked"] == 1
@@ -1266,6 +1266,9 @@ def test_failed_redrive_opens_next_generation(repository):
     assert open_items[0]["generation"] == 1
 
 
+# The waits and shutdown timeouts in the consumer tests below are upper bounds:
+# they return as soon as the work is done, so a generous bound costs nothing on
+# a healthy run. 1-2 s was not enough on a loaded CI runner (run 51168424845).
 def test_projection_consumer_drains_startup_pending_and_stops(
     repository,
     projection_paths,
@@ -1277,12 +1280,12 @@ def test_projection_consumer_drains_startup_pending_and_stops(
         repository=repository,
         interval_seconds=0.01,
     )
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         if all(row["status"] == "acked" for row in repository.outbox_rows()):
             break
         time.sleep(0.01)
-    shutdown_projection_consumers(timeout=1)
+    shutdown_projection_consumers(timeout=10)
 
     assert all(row["status"] == "acked" for row in repository.outbox_rows())
     assert not consumer.alive
@@ -1292,14 +1295,14 @@ def test_projection_consumer_drains_pending_work_during_shutdown(
     repository,
     projection_paths,
 ):
-    shutdown_projection_consumers(timeout=1)
+    shutdown_projection_consumers(timeout=10)
     mem = FakeMem0()
     factory_entered = threading.Event()
     allow_factory = threading.Event()
 
     def mem_factory():
         factory_entered.set()
-        assert allow_factory.wait(1)
+        assert allow_factory.wait(10)
         return mem
 
     consumer = ensure_projection_consumer(
@@ -1307,11 +1310,11 @@ def test_projection_consumer_drains_pending_work_during_shutdown(
         repository=repository,
         interval_seconds=10,
     )
-    assert factory_entered.wait(1)
+    assert factory_entered.wait(10)
     repository.create_fact("u1", "pending", {}, fact_id="shutdown-drain")
     allow_factory.set()
 
-    shutdown_projection_consumers(timeout=2)
+    shutdown_projection_consumers(timeout=10)
 
     assert all(row["status"] == "acked" for row in repository.outbox_rows())
     assert not consumer.alive
@@ -1321,7 +1324,7 @@ def test_projection_consumer_join_timeout_preserves_registry_owner(
     repository,
     projection_paths,
 ):
-    shutdown_projection_consumers(timeout=1)
+    shutdown_projection_consumers(timeout=10)
 
     class BlockingMem0(FakeMem0):
         def __init__(self):
@@ -1331,7 +1334,7 @@ def test_projection_consumer_join_timeout_preserves_registry_owner(
 
         def add(self, messages, *, user_id, metadata, infer):
             self.entered.set()
-            assert self.release.wait(2)
+            assert self.release.wait(10)
             return super().add(
                 messages,
                 user_id=user_id,
@@ -1347,7 +1350,7 @@ def test_projection_consumer_join_timeout_preserves_registry_owner(
         interval_seconds=0.01,
     )
     try:
-        assert mem.entered.wait(1)
+        assert mem.entered.wait(10)
         shutdown_projection_consumers(timeout=0.01)
         assert consumer.alive
 
@@ -1359,7 +1362,7 @@ def test_projection_consumer_join_timeout_preserves_registry_owner(
         assert same_consumer is consumer
     finally:
         mem.release.set()
-        shutdown_projection_consumers(timeout=2)
+        shutdown_projection_consumers(timeout=10)
 
     assert not consumer.alive
 
@@ -1381,8 +1384,8 @@ def test_projection_consumer_alerts_open_dead_letter(repository):
         interval_seconds=0.01,
         notifier=notify,
     )
-    assert event.wait(1)
-    shutdown_projection_consumers(timeout=1)
+    assert event.wait(10)
+    shutdown_projection_consumers(timeout=10)
 
     assert notified[0]["last_error"] == "alert me"
     assert not consumer.alive
