@@ -14,6 +14,8 @@
 - ターンのスタックには pool ごとに callback を1つだけ積む。全 owner に停止を要求し（起動中ならその spawn をキャンセルする。部分的なスタックは owner タスク内で閉じる）、`await_cleanup_task` で全 owner の終了を待つ。終了処理は owner ごとに並行になる。閉じ始めた pool は新しい spawn を拒否する。
 - `spawn_eager` は `gather(..., return_exceptions=True)` で並行に起動し、失敗は key ごとにログする。handle は完了順に入るので、逐次 warmup と同じ順に並べ直す（live tool の広告順は cache prefix の一部）。
 - ログは `MCP spawned (eager|lazy): <key> (<n> tools) in <s>s`。eager 経路でも `(lazy)` と出ていた。旧文言を解析している script / docs / tests は無い。
+- 起動失敗（起動タイムアウトを含む）は `ensure_spawned` で `RuntimeError("MCP server '<key>' failed to start (<例外の型>)")` に包む。tool loop では「ツールが 360 s でタイムアウト」ではなく、サーバーが起動しなかったというツールエラーになる。元の例外は `__cause__` と owner のログ `MCP spawn (<reason>) failed for <key>: ...` に残し、メッセージには設定や env を入れない。
+- ready の後に owner が終わった（transport の異常終了など）サーバーの handle は使わない。同じターンの次の呼び出しで spawn し直す。失敗した呼び出し自体は再実行しない。
 - "0" で従来のインライン spawn（呼び出し元のタスクで入る）に戻る。このとき eager の gather、B の MCP 並列実行、C の持ち越しも強制的に OFF になる。
 
 **B. static schema があるサーバーの遅延 spawn（`MCP_LAZY_STATIC_SPAWN`、既定 "1"）** — `entry._eager_mcp_keys` は always-advertised に加えて `STATIC_MCP_TOOL_SCHEMAS` にあるサーバーも eager から外す。eager に残るのは static schema の無いサーバー（tavily、inshi-vault、evalsearch など）だけ。
@@ -24,7 +26,7 @@
   - Tool Search ON + `TOOL_HOT_SET_STABLE=0`: セッションの key に always 以外の static schema サーバーが含まれるとき変わる。tool が live ブロック（`list_tools` の文面、spawn 順）から static ブロック（dump の文面と「いつ呼ぶか」ヒント、ソート順）へ移る。チャンネルごとに cache の作り直しが1回起きる。
   - Tool Search OFF: 同じ条件で変わる。live の文面・eager 順から dump の文面・ソート順に変わり、作り直しが1回起きる。加えて、以前は spawn に失敗したサーバーの tool は広告されなかったが、今は広告され、呼び出しがツールエラーになる。
 
-**C. selector の地図語分割** — WEB の語は WEB から google-maps を除いた集合を選び、`_MAPS_TRIGGERS`（地図・経路・近くの 等）は google-maps を含む WEB 全体を選ぶ。B により誤選択のコストは schema のトークンだけなので、フラグは付けない。
+**C. selector の地図語分割** — WEB の語は WEB から google-maps を除いた集合を選び、`_MAPS_TRIGGERS`（地図・経路・近くの・距離・所要時間・標高・行き方・最寄り 等。英語の distance / route / elevation は単語単位で照合し、router 等では選ばない）は google-maps を含む WEB 全体を選ぶ。B により誤選択のコストは schema のトークンだけなので、フラグは付けない。
 
 **D. セッションの MCP key の上限（`MCP_SESSION_KEYS_MAX`、既定 10、"0" で無制限）** — `_resolve_session` のマージ（tools prefix がどのみち変わる場所）でだけ適用する。always 以外の key が上限を超えたら、今ターン選ばれておらず、always でもなく、このセッションで一度も呼ばれていない key をソート順に外す。「呼ばれた」は `_execute_tool` から `session_store._record_called_mcp_key` でメモリに記録する（永続化なし、freshness と一緒に消える。タイムスタンプが付かなかったターンの記録は TTL 後に消える）。
 
@@ -32,19 +34,22 @@
 - 本番（STABLE=1）では、選ばれた static schema サーバーの spawn がターン準備から消え、tools prefix は変わらない。spawn は実際に呼ばれたときだけ起き、その分の待ちは最初の tool 呼び出しに移る。
 - Tool Search OFF / STABLE=0 の環境では、切替時に1回 cache が作り直される。広告文面が dump の文面になるので、サーバー更新時は `scripts/dump_mcp_tool_schemas.py` の再実行が前提。
 - 再起動後は「呼ばれた」記録が無いので、上限を超えたマージでは古い key が外れやすい。外れた key の tool_use が履歴に残っていても、30 分の TTL リセット後と同じ状態で、再生は従来どおり動く。
+- 上限の無い待ちが2つ残る（従来と同じで、今回は変えていない既知の挙動）。`spawn_eager` 全体には上限が無く、サーバーごとの startup timeout と後始末の時間だけ待つ。pool を閉じるときの `_wait_owners` にもタイムアウトが無く、owner の巻き戻りが止まれば閉じる処理も止まる。
 - owner タスクはターンのタスクとは別に生きるが、寿命は pool（= ターンのスタック）に縛られる。ターンのキャンセルで spawn も止まり、子プロセスも owner も残らないことをテストで固定した。
 
 ## Decision (追補 1): 読み取り専用 MCP ツールの並列実行（`TOOL_PARALLEL_MCP`、既定 "1"）
 - インストール済みの mcp SDK（1.30）は request id を同期的に採番し、応答をリクエストごとの stream に振り分ける。stdio transport の書き込みは writer タスク1本で直列化される。1つの session への同時呼び出しは安全。危険なのは gather の子タスクでの lazy spawn だけで、これは A の owner task で解消済み。`MCP_OWNER_TASKS=0` のときは MCP の並列を強制的に OFF にする。
 - `CONCURRENCY_SAFE_TOOLS` は変えない。`CONCURRENCY_SAFE_MCP_TOOLS` に完全修飾名で列挙し、通常経路と text-form rescue 経路の両方で `name in CONCURRENCY_SAFE_TOOLS or is_parallel_mcp_tool(name)` を使う。static schema に `readOnlyHint` は無く、live の x-scraper は削除系ツールも出すので、サーバー単位では許可しない。対象は brave-search の全 6 ツール、x-scraper の検索・取得 4 ツール、yfj-quote / nikkei-indexes / polymarket / minkabu-fx の全ツール（説明を確認し、すべて取得系）、context7 の 2 ツール、google-maps の `maps_*`、mem0 の `search` / `list_all` / `query_observations` / `daily_summary`。`fact_history` はサーバーにあるが static schema に無く広告されないので含めない。全名が static schema に存在することをテストで固定した。playwright・realestate・nature-remo・scholarly・mem0 の `add` / `delete` / `log_observation` は直列のまま。
-- 分割の意味は従来どおり。連続する safe ブロックを1バッチにして並列（全体 `Semaphore(10)`）、非 safe は単独で直列。結果の順序は tool_use の順。加えて、サーバーごとの上限を設ける（`TOOL_PARALLEL_MCP_PER_SERVER`、既定 4。x-scraper はコード内の上書きで 2。小さい方を採用）。上限はターンごとの limiter で、entry の `_execute_tool` が `pool.call_tool` を包む（rescue 経路も同じ関数を通る）。evidence の seq は `_run_one_tool` の冒頭で同期的に採番され、上限の待ちはその後なので、台帳の順序は崩れない。
-- `tool_execution` のタイムアウトは `min(TOOL_CALL_TIMEOUT_S, TOOL_TIMEOUT_OVERRIDES[name])`。初期値は `mcp__x-scraper__search_x: 120`（平均 34 s）。`TOOL_TIMEOUT_OVERRIDES_DISABLED=1` で無効。MCP クライアントはキャンセルをサーバーに送らないので、タイムアウト後も x-scraper はサーバー側でスクレイプを続ける。
-- `tool_loop.py` / `tool_execution.py` は release gate の protected manifest で固定されている。一覧・フラグ・limiter・タイムアウト表は新しい `services/claude_api/tool_concurrency.py` に置き、両ファイルの変更は import と呼び出し 3 か所に留めた。リポジトリ所有者の判断で、この2ファイルの manifest 行と `PROTECTED_EVIDENCE_DIGEST` を別コミットで再固定した（ADR-0054 と同じ形）。同じファイルを触る PR とはマージ時に再固定が要る。
+- 分割の意味は従来どおり。連続する safe ブロックを1バッチにして並列（全体 `Semaphore(10)`）、非 safe は単独で直列。結果の順序は tool_use の順。加えて、サーバーごとの上限を設ける（`TOOL_PARALLEL_MCP_PER_SERVER`、既定 4。コード内の上書きで x-scraper は 2、brave-search は 1。`TOOL_PARALLEL_MCP_CAP_<SERVER>`（例 `TOOL_PARALLEL_MCP_CAP_BRAVE_SEARCH=2`）で1サーバーの上書きを置き換えられる。全体の値が上限で、小さい方を採用）。上限はターンごとの limiter で、`entry._make_execute_tool` が作る executor が `pool.call_tool` を包む（rescue 経路も同じ executor を通る）。evidence の seq は `_run_one_tool` の冒頭で同期的に採番され、上限の待ちはその後なので、台帳の順序は崩れない。
+- ツールごとのタイムアウトは executor（`tool_concurrency.call_mcp_limited`）がかける。スロットを取ってから `asyncio.wait_for(pool.call_tool(...), tool_timeout_s(name, TOOL_CALL_TIMEOUT_S))` を実行するので、同じサーバーの前の呼び出しを待った時間は数えない。超えたら「`<tool> timed out after <N>s`」というツールエラーになる。`tool_execution` の `TOOL_CALL_TIMEOUT_S`（360 s）は待ちを含めた全体の上限として従来どおり残る。待ちはその少し手前（上限 − min(1 s, 上限の 10%)）で打ち切り、「`<tool> did not run: ...`」という別のエラーで一度も実行されなかったことを返す。スロットはタイムアウトでもキャンセルでも返し、取れなかった呼び出しは何も返さない。
+- `TOOL_TIMEOUT_OVERRIDES` の初期値は `mcp__x-scraper__search_x: 120`（平均 34 s）。これはそれ自体が挙動の変更で、従来この呼び出しの上限は 360 s だった。並列化とは独立していて、`TOOL_PARALLEL_MCP=0` でも直列の呼び出しに 120 s がかかる。戻すフラグは `TOOL_TIMEOUT_OVERRIDES_DISABLED=1`。MCP クライアントはキャンセルをサーバーに送らないので、タイムアウト後も x-scraper はサーバー側でスクレイプを続ける。
+- `tool_loop.py` / `tool_execution.py` は release gate の protected manifest で固定されている。一覧・フラグ・limiter・タイムアウトは新しい `services/claude_api/tool_concurrency.py` に置き、`tool_loop.py` の変更は import と呼び出し 2 か所に留めた。`tool_execution.py` は元のまま。リポジトリ所有者の判断で、`tool_loop.py` の manifest 行と `PROTECTED_EVIDENCE_DIGEST` を別コミットで再固定した（ADR-0054 と同じ形）。同じファイルを触る PR とはマージ時に再固定が要る。
 
 ## Consequences (追補 1)
 - 同じターンの複数検索・相場取得は最長の1本分の時間で返る。x-scraper の同時実行は 2 本までなので、サーバー側の共有状態（ブラウザ・レート制限）への負荷は限定される。
 - mem0 `search` は背景でヒットした記憶の再強化（metadata 書き込み）を起こす。1回の search 内でも既に並行で走る処理なので、並列化で新しい種類の競合は増えない。同じ記憶が同時に2回ヒットした場合、強化が1回分になることはありうる。
-- サーバー上限で待つ時間はそのツールのタイムアウトに含まれる（待ちは `execute_tool` の中）。x-scraper を 3 本以上同時に呼ぶと、3 本目以降は前の呼び出しの分だけ 120 s の枠を使う。
+- サーバー上限で待つ時間はツールごとのタイムアウトに含まれず、360 s の全体上限にだけ含まれる。x-scraper を 3 本以上同時に呼んでも、3 本目は自分の実行に 120 s を使える。
+- brave-search の上限 1 は、本番の契約プランの秒間レート制限を確認していない状態での安全側の値。brave-search 同士は並列にならず（他サーバーとは並列）、プランを確認したら `TOOL_PARALLEL_MCP_CAP_BRAVE_SEARCH` で上げる。
 
 ## Decision (追補 2): ターンをまたいだサーバーの持ち越し（`MCP_POOL_PERSIST`、既定 "1"）
 - `McpPool(persist=True)`（entry だけが指定）は、ターン終了時に「今ターン呼んだ・失敗していない・対象の」サーバーの owner を `_kept_servers` に引き渡す。次のターンは spawn の前にそこから借りる。サーバーは引き続き自分の owner タスクにいて、閉じるのは常に `request_stop()` 経由（その owner タスク内で巻き戻る）。

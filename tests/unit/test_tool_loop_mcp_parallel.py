@@ -8,13 +8,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from services.claude_api import tool_concurrency, tool_execution, tool_loop
+from services.claude_api import entry, tool_concurrency, tool_loop
 from services.claude_api.mcp_client import STATIC_MCP_TOOL_SCHEMAS
 from services.claude_api.stall import StallWatchdog
 from services.claude_api.tool_concurrency import (
     CONCURRENCY_SAFE_MCP_TOOLS,
     is_parallel_mcp_tool,
-    mcp_server_limiter,
+    mcp_server_cap,
 )
 from services.claude_api.tool_loop import CONCURRENCY_SAFE_TOOLS, run_agent_loop
 
@@ -35,9 +35,15 @@ def _flags(monkeypatch: pytest.MonkeyPatch):
         "TOOL_PARALLEL_MCP",
         "MCP_OWNER_TASKS",
         "TOOL_PARALLEL_MCP_PER_SERVER",
+        "TOOL_PARALLEL_MCP_CAP_BRAVE_SEARCH",
+        "TOOL_PARALLEL_MCP_CAP_X_SCRAPER",
         "TOOL_TIMEOUT_OVERRIDES_DISABLED",
     ):
         monkeypatch.delenv(name, raising=False)
+    # A short backstop, so a slot that is never given back fails a test in
+    # seconds instead of queueing for the production 360 s.
+    monkeypatch.setattr(tool_loop, "TOOL_CALL_TIMEOUT_S", 5)
+    monkeypatch.setattr(tool_concurrency, "TOOL_CALL_TIMEOUT_S", 5)
 
 
 @pytest.fixture
@@ -87,48 +93,49 @@ def _use(i: int, name: str):
 
 
 class _Tracker:
-    def __init__(self, delay: float = 0.03) -> None:
+    """Stands in for McpPool.call_tool and records overlap per server."""
+
+    def __init__(self, delay: float = 0.03, delays: dict | None = None) -> None:
         self.delay = delay
+        self.delays = delays or {}
         self.active: dict[str, int] = {}
         self.peak: dict[str, int] = {}
         self.total = 0
         self.peak_total = 0
         self.events: list[tuple[str, int]] = []
 
-    async def execute(self, name: str, args: dict) -> str:
-        server = name.split("__")[1] if name.startswith("mcp__") else name
+    async def call_tool(self, name: str, args: dict) -> str:
+        server = name.split("__")[1]
         self.active[server] = self.active.get(server, 0) + 1
         self.peak[server] = max(self.peak.get(server, 0), self.active[server])
         self.total += 1
         self.peak_total = max(self.peak_total, self.total)
         self.events.append(("start", args["i"]))
-        await asyncio.sleep(self.delay)
+        try:
+            await asyncio.sleep(self.delays.get(args["i"], self.delay))
+        finally:
+            self.active[server] -= 1
+            self.total -= 1
         self.events.append(("end", args["i"]))
-        self.active[server] -= 1
-        self.total -= 1
         return f"r{args['i']}"
 
     def at(self, kind: str, i: int) -> int:
         return self.events.index((kind, i))
 
 
-def _capped_execute(tracker: _Tracker):
-    # What entry._execute_tool does around pool.call_tool: one limiter per turn.
-    limit = mcp_server_limiter()
-
-    async def execute(name: str, args: dict) -> str:
-        async with limit(name):
-            return await tracker.execute(name, args)
-
-    return execute
+def _executor(tracker: _Tracker):
+    # The executor call_with_tools hands to the loop, with the tracker as pool.
+    return entry._make_execute_tool(
+        tracker, None, channel_id=111, user_id=222, restricted=True,
+    )
 
 
-async def _run(blocks, tracker: _Tracker, watchdog) -> list[dict]:
+async def _run(blocks, tracker: _Tracker, watchdog, execute=None) -> list[dict]:
     history: list[dict] = []
     await run_agent_loop(
         "go", channel_id=1, history=history, system_prompt="s",
         tools_for_api=[], can_use_tool=lambda *_: (True, ""),
-        execute_tool=_capped_execute(tracker), status_callback=None, max_turns=5,
+        execute_tool=execute or _executor(tracker), status_callback=None, max_turns=5,
         stall_watchdog=watchdog, api_client=_client(blocks),
         model="claude-opus-4-6", extra_betas=[],
     )
@@ -137,7 +144,7 @@ async def _run(blocks, tracker: _Tracker, watchdog) -> list[dict]:
 
 async def test_read_only_mcp_batch_runs_concurrently_in_order(watchdog) -> None:
     tracker = _Tracker()
-    results = await _run([_use(i, BRAVE) for i in range(3)], tracker, watchdog)
+    results = await _run([_use(i, QUOTE) for i in range(3)], tracker, watchdog)
     assert tracker.peak_total == 3
     assert [r["tool_use_id"] for r in results] == ["t0", "t1", "t2"]
     assert [r["content"] for r in results] == ["r0", "r1", "r2"]
@@ -157,17 +164,31 @@ async def test_mixed_batch_keeps_partitioning(watchdog) -> None:
 
 async def test_per_server_cap(watchdog, monkeypatch: pytest.MonkeyPatch) -> None:
     tracker = _Tracker()
-    blocks = [_use(i, SEARCH_X) for i in range(5)] + [_use(i, BRAVE) for i in range(5, 11)]
+    blocks = (
+        [_use(i, SEARCH_X) for i in range(5)]
+        + [_use(i, BRAVE) for i in range(5, 8)]
+        + [_use(i, QUOTE) for i in range(8, 14)]
+    )
     results = await _run(blocks, tracker, watchdog)
-    assert tracker.peak["x-scraper"] == 2
-    assert tracker.peak["brave-search"] == 4
-    assert [r["content"] for r in results] == [f"r{i}" for i in range(11)]
+    assert tracker.peak == {"x-scraper": 2, "brave-search": 1, "yfj-quote": 4}
+    assert [r["content"] for r in results] == [f"r{i}" for i in range(14)]
 
     monkeypatch.setenv("TOOL_PARALLEL_MCP_PER_SERVER", "1")
     tracker = _Tracker()
-    await _run([_use(i, SEARCH_X) for i in range(3)] + [_use(3, BRAVE)], tracker, watchdog)
-    assert tracker.peak == {"x-scraper": 1, "brave-search": 1}
+    await _run([_use(i, SEARCH_X) for i in range(3)] + [_use(3, QUOTE)], tracker, watchdog)
+    assert tracker.peak == {"x-scraper": 1, "yfj-quote": 1}
     assert tracker.peak_total == 2  # different servers still overlap
+
+
+def test_server_cap_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert (mcp_server_cap("brave-search"), mcp_server_cap("x-scraper")) == (1, 2)
+    assert mcp_server_cap("yfj-quote") == 4
+    monkeypatch.setenv("TOOL_PARALLEL_MCP_CAP_BRAVE_SEARCH", "3")
+    assert mcp_server_cap("brave-search") == 3
+    monkeypatch.setenv("TOOL_PARALLEL_MCP_PER_SERVER", "2")  # still the ceiling
+    assert mcp_server_cap("brave-search") == 2
+    monkeypatch.setenv("TOOL_PARALLEL_MCP_CAP_BRAVE_SEARCH", "x")  # unparsable: default
+    assert mcp_server_cap("brave-search") == 1
 
 
 @pytest.mark.parametrize(
@@ -178,7 +199,7 @@ async def test_kill_switches_make_mcp_serial(
 ) -> None:
     monkeypatch.setenv(env, value)
     tracker = _Tracker()
-    results = await _run([_use(i, BRAVE) for i in range(3)], tracker, watchdog)
+    results = await _run([_use(i, QUOTE) for i in range(3)], tracker, watchdog)
     assert tracker.peak_total == 1
     assert [r["content"] for r in results] == ["r0", "r1", "r2"]
     assert all(_safe(n) for n in ("Read", "Glob", "Grep", "Agent"))
@@ -233,7 +254,7 @@ async def test_evidence_seq_follows_block_order_under_cap(
     await run_agent_loop(
         "go", channel_id=1, history=history, system_prompt="s",
         tools_for_api=[], can_use_tool=lambda *_: (True, ""),
-        execute_tool=_capped_execute(tracker), status_callback=None, max_turns=5,
+        execute_tool=_executor(tracker), status_callback=None, max_turns=5,
         stall_watchdog=watchdog, api_client=_client([_use(i, SEARCH_X) for i in range(4)]),
         model="claude-opus-4-6", extra_betas=[], evidence=evidence,
     )
@@ -241,26 +262,112 @@ async def test_evidence_seq_follows_block_order_under_cap(
     assert tracker.peak["x-scraper"] == 2
 
 
-async def test_timeout_override(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_timeout_override(watchdog, monkeypatch: pytest.MonkeyPatch) -> None:
     assert tool_concurrency.TOOL_TIMEOUT_OVERRIDES[SEARCH_X] == 120
-    monkeypatch.setitem(tool_concurrency.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.01)
+    monkeypatch.setitem(tool_concurrency.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.05)
+    blocks = [_use(0, SEARCH_X), _use(1, QUOTE)]
 
-    async def slow(*_):
-        await asyncio.sleep(0.1)
-        return "late"
-
-    async def run(name: str) -> dict:
-        return await tool_execution._run_one_tool_inner(
-            SimpleNamespace(id="t", name=name, input={}),
-            can_use_tool=lambda *_: (True, ""), execute_tool=slow,
-            tool_schemas={}, status_callback=None, tool_invocation_callback=None,
-            turn=0, _tool_call_timeout_s=5,
-        )
-
-    timed_out = await run(SEARCH_X)
-    assert timed_out["is_error"] is True
-    assert "timed out after 0.01s" in timed_out["content"]
-    assert (await run(BRAVE))["content"] == "late"  # no override: global timeout
+    results = await _run(blocks, _Tracker(delay=0.3), watchdog)
+    assert results[0]["is_error"] is True
+    assert results[0]["content"] == (
+        f"<tool_use_error>{SEARCH_X} timed out after 0.05s</tool_use_error>"
+    )
+    assert results[1]["content"] == "r1"  # no override: global timeout
 
     monkeypatch.setenv("TOOL_TIMEOUT_OVERRIDES_DISABLED", "1")
-    assert (await run(SEARCH_X))["content"] == "late"
+    results = await _run(blocks, _Tracker(delay=0.3), watchdog)
+    assert [r["content"] for r in results] == ["r0", "r1"]
+
+
+async def test_queue_wait_does_not_count_toward_tool_timeout(
+    watchdog, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Cap 2: calls 2 and 3 wait one full call (0.25 s) before they start, so
+    # queue plus run (0.5 s) is past the 0.4 s timeout but the run alone is not.
+    monkeypatch.setitem(tool_concurrency.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.4)
+    tracker = _Tracker(delay=0.25)
+    results = await _run([_use(i, SEARCH_X) for i in range(4)], tracker, watchdog)
+    assert [r["content"] for r in results] == ["r0", "r1", "r2", "r3"]
+    assert tracker.peak["x-scraper"] == 2
+
+
+async def test_timed_out_call_frees_its_slot(watchdog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TOOL_PARALLEL_MCP_CAP_X_SCRAPER", "1")
+    monkeypatch.setitem(tool_concurrency.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.1)
+    tracker = _Tracker(delay=0.01, delays={0: 5.0})
+    results = await _run([_use(0, SEARCH_X), _use(1, SEARCH_X)], tracker, watchdog)
+    assert "timed out after 0.1s" in results[0]["content"]
+    assert results[1]["content"] == "r1"
+    assert tracker.peak["x-scraper"] == 1
+
+
+async def test_call_queued_at_backstop_reports_it_never_ran(
+    watchdog, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The loop's backstop is 0.5 s. Call 0 holds the only brave-search slot
+    # past it; call 1 never gets the slot.
+    monkeypatch.setattr(tool_loop, "TOOL_CALL_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(tool_concurrency, "TOOL_CALL_TIMEOUT_S", 0.5)
+    tracker = _Tracker(delay=0.05, delays={0: 5.0})
+    execute = _executor(tracker)
+    results = await _run([_use(0, BRAVE), _use(1, BRAVE)], tracker, watchdog, execute)
+    assert results[0]["is_error"] is True
+    assert "timed out after 0.5s" in results[0]["content"]
+    assert results[1]["is_error"] is True
+    assert f"{BRAVE} did not run" in results[1]["content"]
+    assert "timed out" not in results[1]["content"]
+    assert ("start", 1) not in tracker.events
+
+    # Call 0 gave its slot back and call 1 gave back nothing: one slot, free.
+    tracker.peak.clear()
+    done = await asyncio.wait_for(
+        asyncio.gather(execute(BRAVE, {"i": 2}), execute(BRAVE, {"i": 3})), 0.4,
+    )
+    assert done == ["r2", "r3"]
+    assert tracker.peak == {"brave-search": 1}
+
+
+async def test_cancellation_frees_slots() -> None:
+    tracker = _Tracker(delay=0.02, delays={0: 10.0, 1: 10.0})
+    execute = _executor(tracker)
+    running = asyncio.create_task(execute(BRAVE, {"i": 0}))
+    queued = asyncio.create_task(execute(BRAVE, {"i": 1}))
+    while ("start", 0) not in tracker.events:
+        await asyncio.sleep(0)
+    await asyncio.sleep(0.01)
+    queued.cancel()
+    running.cancel()
+    for task in (queued, running):
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert ("start", 1) not in tracker.events
+
+    tracker.peak.clear()
+    done = await asyncio.wait_for(
+        asyncio.gather(execute(BRAVE, {"i": 2}), execute(BRAVE, {"i": 3})), 0.4,
+    )
+    assert done == ["r2", "r3"]
+    assert tracker.peak == {"brave-search": 1}
+
+
+@pytest.mark.parametrize(("parallel", "peak"), [("1", 3), ("0", 1)])
+async def test_text_form_rescue_uses_the_same_rules(
+    monkeypatch: pytest.MonkeyPatch, parallel: str, peak: int,
+) -> None:
+    monkeypatch.setenv("TOOL_PARALLEL_MCP", parallel)
+    names = [QUOTE, QUOTE, SEARCH_X]
+    turn_text = "".join(
+        f'<invoke name="{name}">\n<parameter name="i">{i}</parameter>\n</invoke>\n'
+        for i, name in enumerate(names)
+    )
+    history: list[dict] = [{"role": "assistant", "content": turn_text}]
+    tracker = _Tracker()
+    results = await tool_loop._attempt_text_invoke_rescue(
+        turn_text, history=history,
+        tools_for_api=[{"name": QUOTE}, {"name": SEARCH_X}], tool_schemas={},
+        can_use_tool=lambda *_: (True, ""), execute_tool=_executor(tracker),
+        status_callback=None, tool_invocation_callback=None, channel_id=1, turn=0,
+    )
+    assert results is not None
+    assert [r["content"] for r in results] == ["r0", "r1", "r2"]
+    assert tracker.peak_total == peak

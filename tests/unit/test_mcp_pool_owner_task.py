@@ -31,6 +31,7 @@ class _Recorder:
         self.fail: Exception | None = None
         self.fail_names: set[str] = set()
         self.delays: dict[str, float] = {}
+        self.crash: asyncio.Event | None = None  # transport fails after ready
 
 
 def _task_name() -> str:
@@ -45,6 +46,11 @@ def _fake_server():
     @server.tool()
     def echo(text: str) -> str:
         return text
+
+    @server.tool()
+    async def slow(seconds: float) -> str:
+        await anyio.sleep(seconds)
+        return "done"
 
     return server._mcp_server
 
@@ -71,9 +77,16 @@ def rec(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
                 await recorder.server_gate.wait()
             await server.run(read, write, server.create_initialization_options())
 
+        async def crash_later() -> None:
+            assert recorder.crash is not None
+            await recorder.crash.wait()
+            raise RuntimeError("transport crashed")
+
         async with create_client_server_memory_streams() as (client, served):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(serve, served[0], served[1])
+                if recorder.crash is not None:
+                    tg.start_soon(crash_later)
                 try:
                     yield client
                 finally:
@@ -101,7 +114,7 @@ async def test_spawn_in_gather_child_and_close_from_parent(rec: _Recorder) -> No
     async with AsyncExitStack() as stack:
         pool = McpPool(stack=stack, available_configs=_configs("srv"))
         (handle,) = await asyncio.gather(pool.ensure_spawned("srv"))
-        assert [tool.name for tool in handle.tools] == ["echo"]
+        assert [tool.name for tool in handle.tools] == ["echo", "slow"]
         assert await pool.call_tool("mcp__srv__echo", {"text": "hi"}) == "hi"
 
     assert rec.entered_in == ["mcp-owner:srv"]
@@ -169,7 +182,13 @@ async def test_startup_failure_reaches_every_waiter(rec: _Recorder) -> None:
         await rec.started.wait()
         rec.gate.set()
         results = await asyncio.gather(*waiters, return_exceptions=True)
-        assert all(isinstance(r, RuntimeError) and str(r) == "boom" for r in results)
+        # Reported as a server that did not start, with the cause attached.
+        assert all(
+            isinstance(r, RuntimeError)
+            and str(r) == "MCP server 'srv' failed to start (RuntimeError)"
+            and str(r.__cause__) == "boom"
+            for r in results
+        )
         assert rec.entered_in == ["mcp-owner:srv"]
         assert "srv" not in pool.handles
 
@@ -202,8 +221,8 @@ async def test_spawn_log_label(rec: _Recorder, caplog: pytest.LogCaptureFixture)
         await pool.spawn_eager(["warm"])
         await pool.call_tool("mcp__cold__echo", {"text": "x"})
     messages = [r.getMessage() for r in caplog.records]
-    assert any(m.startswith("MCP spawned (eager): warm (1 tools) in ") for m in messages)
-    assert any(m.startswith("MCP spawned (lazy): cold (1 tools) in ") for m in messages)
+    assert any(m.startswith("MCP spawned (eager): warm (2 tools) in ") for m in messages)
+    assert any(m.startswith("MCP spawned (lazy): cold (2 tools) in ") for m in messages)
 
 
 async def test_flag_off_spawns_inline_in_caller_task(
@@ -222,7 +241,7 @@ async def test_flag_off_spawns_inline_in_caller_task(
     assert rec.entered_in == [caller, caller]
     assert rec.exited_in == [caller, caller]
     assert any(
-        r.getMessage().startswith("MCP spawned (eager): a (1 tools) in ")
+        r.getMessage().startswith("MCP spawned (eager): a (2 tools) in ")
         for r in caplog.records
     )
 
@@ -247,3 +266,65 @@ async def test_stale_static_schema_tool_is_a_tool_error(
         monkeypatch.setenv("MCP_LAZY_STATIC_SPAWN", "0")
         out = await pool.call_tool("mcp__srv__gone", {})
         assert isinstance(out, str) and "gone" in out
+
+
+async def test_startup_timeout_names_the_server_not_the_tool(rec: _Recorder) -> None:
+    rec.server_gate = asyncio.Event()  # initialize() never gets an answer
+    configs = {"srv": {"command": "srv", "startup_timeout": 0.2,
+                       "env": {"SOME_TOKEN": "not-in-the-message"}}}
+    async with AsyncExitStack() as stack:
+        pool = McpPool(stack=stack, available_configs=configs)
+        with pytest.raises(RuntimeError) as raised:
+            await pool.call_tool("mcp__srv__echo", {"text": "x"})
+    assert str(raised.value) == "MCP server 'srv' failed to start (TimeoutError)"
+    assert isinstance(raised.value.__cause__, TimeoutError)
+    assert "not-in-the-message" not in str(raised.value)
+    assert _live_owner_tasks() == []
+
+
+async def test_cancel_during_tool_call(rec: _Recorder) -> None:
+    async with AsyncExitStack() as stack:
+        pool = McpPool(stack=stack, available_configs=_configs("srv"))
+        call = asyncio.create_task(
+            pool.call_tool("mcp__srv__slow", {"seconds": 30})
+        )
+        await asyncio.sleep(0.2)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        assert _live_owner_tasks() != []  # the server outlives the call
+    assert rec.exited_in == ["mcp-owner:srv"]
+    assert _live_owner_tasks() == []
+
+
+async def test_owner_that_dies_after_ready_is_not_reused(rec: _Recorder) -> None:
+    rec.crash = asyncio.Event()
+    async with AsyncExitStack() as stack:
+        pool = McpPool(stack=stack, available_configs=_configs("srv"))
+        assert await pool.call_tool("mcp__srv__echo", {"text": "a"}) == "a"
+        first = pool._owners["srv"]
+        rec.crash.set()
+        await asyncio.wait({first.task}, timeout=3)
+        assert first.task.done()
+
+        rec.crash = None
+        assert await pool.call_tool("mcp__srv__echo", {"text": "b"}) == "b"
+        assert pool._owners["srv"] is not first
+    assert rec.entered_in == ["mcp-owner:srv", "mcp-owner:srv"]
+    assert _live_owner_tasks() == []
+
+
+async def test_parallel_first_calls_share_one_spawn(rec: _Recorder) -> None:
+    rec.gate = asyncio.Event()
+    async with AsyncExitStack() as stack:
+        pool = McpPool(stack=stack, available_configs=_configs("srv"))
+        pair = asyncio.gather(
+            pool.call_tool("mcp__srv__echo", {"text": "1"}),
+            pool.call_tool("mcp__srv__echo", {"text": "2"}),
+        )
+        await rec.started.wait()
+        await asyncio.sleep(0.05)  # both calls are waiting on the same spawn
+        rec.gate.set()
+        assert await pair == ["1", "2"]
+    assert rec.entered_in == ["mcp-owner:srv"]
+    assert rec.exited_in == ["mcp-owner:srv"]

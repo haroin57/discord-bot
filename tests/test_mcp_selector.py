@@ -139,6 +139,28 @@ class TestMapsSplit:
         out = mcp_selector.pick_mcp_servers(text)
         assert {"web", "google-maps"} <= set(out)
 
+    @pytest.mark.parametrize("text", [
+        "渋谷から新宿までの所要時間を調べて",
+        "東京駅と横浜駅の距離は？",
+        "富士山の標高を調べて",
+        "美術館への行き方を教えて",
+        "会場の最寄りのバス停は",
+        "what is the distance from tokyo to osaka",
+        "find a route to the airport",
+        "elevation of mount fuji",
+    ])
+    def test_distance_time_and_elevation_select_maps(self, text):
+        out = mcp_selector.pick_mcp_servers(text)
+        assert {"web", "google-maps"} <= set(out)
+
+    @pytest.mark.parametrize("text", [
+        "調べて", "最新ニュースを検索して", "search the news",
+        "configure the router", "flask routes の書き方を調べて",
+    ])
+    def test_generic_web_word_alone_does_not_select_maps(self, text):
+        out = mcp_selector.pick_mcp_servers(text)
+        assert "google-maps" not in out
+
     def test_web_and_maps_triggers_select_maps(self):
         out = mcp_selector.pick_mcp_servers("近くのラーメン屋を検索して")
         assert {"web", "google-maps"} <= set(out)
