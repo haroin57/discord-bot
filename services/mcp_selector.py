@@ -70,7 +70,12 @@ _MAPS_TRIGGERS = tuple(kw.lower() for kw in (
     "地図", "マップ", "google maps", "googlemaps", "経路", "ルート", "道順",
     "最寄り駅", "近くの", "周辺の", "住所", "緯度", "経度", "ジオコー",
     "places", "directions",
+    # Distance, travel time and elevation (maps_distance_matrix /
+    # maps_directions / maps_elevation).
+    "距離", "所要時間", "標高", "行き方", "最寄り",
 ))
+# English words only as whole words: "route" must not fire on "router".
+_MAPS_WORD_RE = re.compile(r"\b(?:distance|route|elevation)\b")
 _MAPS_SERVER_KEY = "google-maps"
 _HEAVY_TRIGGERS = tuple(kw.lower() for kw in (
     "ブラウズ", "browse", "スクリーンショット", "screenshot",
@@ -174,7 +179,7 @@ def pick_mcp_servers(raw_user_text: str, user_id: int | None = None) -> dict:
     """
     text = (raw_user_text or "").lower()
     servers = dict(MCP_SERVERS_BASE)
-    if any(kw in text for kw in _MAPS_TRIGGERS):
+    if any(kw in text for kw in _MAPS_TRIGGERS) or _MAPS_WORD_RE.search(text):
         servers.update(MCP_SERVERS_WEB)
     elif any(kw in text for kw in _WEB_TRIGGERS):
         servers.update(

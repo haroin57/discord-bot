@@ -14,6 +14,8 @@
 - ターンのスタックには pool ごとに callback を1つだけ積む。全 owner に停止を要求し（起動中ならその spawn をキャンセルする。部分的なスタックは owner タスク内で閉じる）、`await_cleanup_task` で全 owner の終了を待つ。終了処理は owner ごとに並行になる。閉じ始めた pool は新しい spawn を拒否する。
 - `spawn_eager` は `gather(..., return_exceptions=True)` で並行に起動し、失敗は key ごとにログする。handle は完了順に入るので、逐次 warmup と同じ順に並べ直す（live tool の広告順は cache prefix の一部）。
 - ログは `MCP spawned (eager|lazy): <key> (<n> tools) in <s>s`。eager 経路でも `(lazy)` と出ていた。旧文言を解析している script / docs / tests は無い。
+- 起動失敗（起動タイムアウトを含む）は `ensure_spawned` で `RuntimeError("MCP server '<key>' failed to start (<例外の型>)")` に包む。tool loop では「ツールが 360 s でタイムアウト」ではなく、サーバーが起動しなかったというツールエラーになる。元の例外は `__cause__` と owner のログ `MCP spawn (<reason>) failed for <key>: ...` に残し、メッセージには設定や env を入れない。
+- ready の後に owner が終わった（transport の異常終了など）サーバーの handle は使わない。同じターンの次の呼び出しで spawn し直す。失敗した呼び出し自体は再実行しない。
 - "0" で従来のインライン spawn（呼び出し元のタスクで入る）に戻る。このとき eager の gather、B の MCP 並列実行、C の持ち越しも強制的に OFF になる。
 
 **B. static schema があるサーバーの遅延 spawn（`MCP_LAZY_STATIC_SPAWN`、既定 "1"）** — `entry._eager_mcp_keys` は always-advertised に加えて `STATIC_MCP_TOOL_SCHEMAS` にあるサーバーも eager から外す。eager に残るのは static schema の無いサーバー（tavily、inshi-vault、evalsearch など）だけ。
@@ -24,7 +26,7 @@
   - Tool Search ON + `TOOL_HOT_SET_STABLE=0`: セッションの key に always 以外の static schema サーバーが含まれるとき変わる。tool が live ブロック（`list_tools` の文面、spawn 順）から static ブロック（dump の文面と「いつ呼ぶか」ヒント、ソート順）へ移る。チャンネルごとに cache の作り直しが1回起きる。
   - Tool Search OFF: 同じ条件で変わる。live の文面・eager 順から dump の文面・ソート順に変わり、作り直しが1回起きる。加えて、以前は spawn に失敗したサーバーの tool は広告されなかったが、今は広告され、呼び出しがツールエラーになる。
 
-**C. selector の地図語分割** — WEB の語は WEB から google-maps を除いた集合を選び、`_MAPS_TRIGGERS`（地図・経路・近くの 等）は google-maps を含む WEB 全体を選ぶ。B により誤選択のコストは schema のトークンだけなので、フラグは付けない。
+**C. selector の地図語分割** — WEB の語は WEB から google-maps を除いた集合を選び、`_MAPS_TRIGGERS`（地図・経路・近くの・距離・所要時間・標高・行き方・最寄り 等。英語の distance / route / elevation は単語単位で照合し、router 等では選ばない）は google-maps を含む WEB 全体を選ぶ。B により誤選択のコストは schema のトークンだけなので、フラグは付けない。
 
 **D. セッションの MCP key の上限（`MCP_SESSION_KEYS_MAX`、既定 10、"0" で無制限）** — `_resolve_session` のマージ（tools prefix がどのみち変わる場所）でだけ適用する。always 以外の key が上限を超えたら、今ターン選ばれておらず、always でもなく、このセッションで一度も呼ばれていない key をソート順に外す。「呼ばれた」は `_execute_tool` から `session_store._record_called_mcp_key` でメモリに記録する（永続化なし、freshness と一緒に消える。タイムスタンプが付かなかったターンの記録は TTL 後に消える）。
 
@@ -32,4 +34,5 @@
 - 本番（STABLE=1）では、選ばれた static schema サーバーの spawn がターン準備から消え、tools prefix は変わらない。spawn は実際に呼ばれたときだけ起き、その分の待ちは最初の tool 呼び出しに移る。
 - Tool Search OFF / STABLE=0 の環境では、切替時に1回 cache が作り直される。広告文面が dump の文面になるので、サーバー更新時は `scripts/dump_mcp_tool_schemas.py` の再実行が前提。
 - 再起動後は「呼ばれた」記録が無いので、上限を超えたマージでは古い key が外れやすい。外れた key の tool_use が履歴に残っていても、30 分の TTL リセット後と同じ状態で、再生は従来どおり動く。
+- 上限の無い待ちが2つ残る（従来と同じで、今回は変えていない既知の挙動）。`spawn_eager` 全体には上限が無く、サーバーごとの startup timeout と後始末の時間だけ待つ。pool を閉じるときの `_wait_owners` にもタイムアウトが無く、owner の巻き戻りが止まれば閉じる処理も止まる。
 - owner タスクはターンのタスクとは別に生きるが、寿命は pool（= ターンのスタック）に縛られる。ターンのキャンセルで spawn も止まり、子プロセスも owner も残らないことをテストで固定した。
