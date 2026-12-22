@@ -133,3 +133,135 @@ def test_extra_budget_does_not_trim_required_baseline_rows():
 
     assert selected == source
     assert len(selected[-2]["content"]) == 125_000
+
+
+# --- #151: re-anchor log (reason per case) and env tunables -------------------
+
+_REPLAY_LOGGER = "services.stable_replay"
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _reanchors(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.name == _REPLAY_LOGGER and "replay re-anchor" in r.getMessage()]
+
+
+def _field(message, name):
+    return message.split(f"{name}=", 1)[1].split()[0]
+
+
+def _select_logged(caplog, window, source, **bounds):
+    caplog.clear()
+    with caplog.at_level("INFO", logger=_REPLAY_LOGGER):
+        selected = window.select(111111111111111, source, **bounds)
+    return selected, _reanchors(caplog)
+
+
+def test_reanchor_first_seen_logs_hash_not_raw_channel_id(caplog):
+    _, logs = _select_logged(caplog, StableReplayWindow(), rows(12), minimum_rows=8, extra_rows=4)
+    (message,) = logs
+    assert _field(message, "reason") == "first_seen"
+    assert _field(message, "rows_after") == "8"
+    assert "111111111111111" not in message
+    assert len(_field(message, "ch")) == 8
+
+
+def test_no_reanchor_log_while_anchor_is_kept(caplog):
+    window = StableReplayWindow()
+    window.select(111111111111111, rows(12), minimum_rows=8, extra_rows=4)
+    selected, logs = _select_logged(caplog, window, rows(14), minimum_rows=8, extra_rows=4)
+    assert len(selected) == 10
+    assert logs == []
+
+
+def test_reanchor_reason_cold(caplog):
+    clock = _Clock()
+    window = StableReplayWindow(warm_seconds=60, clock=clock)
+    window.select(111111111111111, rows(12), minimum_rows=8, extra_rows=4)
+    clock.now += 60
+    selected, logs = _select_logged(caplog, window, rows(14), minimum_rows=8, extra_rows=4)
+    assert selected == rows(14)[-8:]
+    (message,) = logs
+    assert _field(message, "reason") == "cold"
+
+
+def test_reanchor_reason_anchor_missing(caplog):
+    window = StableReplayWindow()
+    window.select(111111111111111, rows(12), minimum_rows=8, extra_rows=4)
+    filtered = rows(14)[6:]
+    selected, logs = _select_logged(caplog, window, filtered, minimum_rows=8, extra_rows=4)
+    assert selected == filtered
+    (message,) = logs
+    assert _field(message, "reason") == "anchor_missing"
+    assert _field(message, "rows_before") == "-"
+
+
+def test_reanchor_reason_rows_exceeded(caplog):
+    window = StableReplayWindow()
+    window.select(111111111111111, rows(12), minimum_rows=8, extra_rows=4)
+    window.select(111111111111111, rows(16), minimum_rows=8, extra_rows=4)
+    selected, logs = _select_logged(caplog, window, rows(17), minimum_rows=8, extra_rows=4)
+    assert selected == rows(17)[-8:]
+    (message,) = logs
+    assert _field(message, "reason") == "rows_exceeded"
+    assert _field(message, "rows_before") == "13"
+    assert _field(message, "max_rows") == "12"
+    assert _field(message, "rows_after") == "8"
+
+
+def test_reanchor_reason_bytes_exceeded(caplog):
+    window = StableReplayWindow(max_extra_bytes=10)
+    source = rows(4)
+    window.select(111111111111111, source, minimum_rows=4, extra_rows=4)
+    source.extend(rows(6)[4:])
+    selected, logs = _select_logged(caplog, window, source, minimum_rows=4, extra_rows=4)
+    assert selected == source[-4:]
+    (message,) = logs
+    assert _field(message, "reason") == "bytes_exceeded"
+    assert int(_field(message, "extra_bytes")) > 10
+    assert _field(message, "limit") == "10"
+
+
+def test_reanchor_reason_no_extra(caplog):
+    window = StableReplayWindow()
+    window.select(111111111111111, rows(8), minimum_rows=8, extra_rows=0)
+    selected, logs = _select_logged(caplog, window, rows(9), minimum_rows=8, extra_rows=0)
+    assert selected == rows(9)[-8:]
+    (message,) = logs
+    assert _field(message, "reason") == "no_extra"
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    (None, 100_000),
+    ("250000", 250_000),
+    ("0", 100_000),
+    ("-5", 100_000),
+    ("lots", 100_000),
+    ("", 100_000),
+])
+def test_replay_tunable_env_parsing(monkeypatch, raw, expected):
+    import config
+
+    if raw is None:
+        monkeypatch.delenv("CLAUDE_API_REPLAY_EXTRA_BYTES", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_API_REPLAY_EXTRA_BYTES", raw)
+    assert config._positive_int_env("CLAUDE_API_REPLAY_EXTRA_BYTES", 100_000) == expected
+
+
+def test_replay_tunable_defaults_and_session_wiring():
+    import config
+    import services.session as session
+
+    assert config.CLAUDE_API_REPLAY_EXTRA_BYTES > 0
+    assert config.CLAUDE_API_REPLAY_WARM_S > 0
+    window = session._stable_api_replay_window
+    assert window._max_extra_bytes == config.CLAUDE_API_REPLAY_EXTRA_BYTES
+    assert window._warm_seconds == config.CLAUDE_API_REPLAY_WARM_S

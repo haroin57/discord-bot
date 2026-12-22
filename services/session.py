@@ -13,6 +13,8 @@ import uuid
 from collections import OrderedDict
 
 from config import (
+    CLAUDE_API_REPLAY_EXTRA_BYTES,
+    CLAUDE_API_REPLAY_WARM_S,
     COMPACT_HISTORY_ASSISTANT_CHARS,
     COMPACT_HISTORY_CONTEXT_SNAPSHOT_CHARS,
     COMPACT_HISTORY_TOOL_RESULT_CHARS,
@@ -31,7 +33,11 @@ from services.session_registry import (
 from services.stable_replay import StableReplayWindow
 
 log = logging.getLogger(__name__)
-_stable_api_replay_window = StableReplayWindow(max_channels=MAX_SESSIONS)
+_stable_api_replay_window = StableReplayWindow(
+    max_channels=MAX_SESSIONS,
+    max_extra_bytes=CLAUDE_API_REPLAY_EXTRA_BYTES,
+    warm_seconds=CLAUDE_API_REPLAY_WARM_S,
+)
 
 # ---------------------------------------------------------------------------
 # SDK session IDs (channel_id -> SessionInfo for --resume)

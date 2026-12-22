@@ -627,6 +627,22 @@ MAX_HISTORY = 50
 # tokens) sits well under HISTORY_COMPACT_TRIGGER_TOKENS. Cross-day recall is
 # Mem0's job (ingest/recall hardened the same day), not this short-term tail.
 MAX_MESSAGES_PER_CHANNEL = int(os.environ.get("MAX_MESSAGES_PER_CHANNEL", "125"))
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# Stable replay window (services/stable_replay.py, ADR-0072): serialized bytes
+# the window may keep beyond the minimum tail while the channel's prompt cache
+# is warm, and how long it counts as warm. Invalid or non-positive values fall
+# back to these defaults (the previously hard-coded values).
+CLAUDE_API_REPLAY_EXTRA_BYTES = _positive_int_env("CLAUDE_API_REPLAY_EXTRA_BYTES", 100_000)
+CLAUDE_API_REPLAY_WARM_S = _positive_int_env("CLAUDE_API_REPLAY_WARM_S", 3600)
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_ATTACHMENT_IMAGE_WIDTH = max(
     1, int(os.environ.get("MAX_ATTACHMENT_IMAGE_WIDTH", "8192"))
