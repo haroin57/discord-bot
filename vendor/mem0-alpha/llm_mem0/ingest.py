@@ -568,6 +568,9 @@ async def _store_candidates(mem, user_id, candidates, base_meta, signals, relati
     if errors:
         result.update(status="partial" if results else "error",
                       error=";".join(sorted(set(errors))), retryable=True)
+        if signals.get("retry_after") is not None:
+            # Provider back-pressure (429 Retry-After) for the batch backoff.
+            result["retry_after"] = signals["retry_after"]
     return result
 
 async def _obtain_signals(

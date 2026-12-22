@@ -64,6 +64,18 @@ def _classify_provider_failure(result) -> str:
     return "deterministic" if parts & _DETERMINISTIC_PROVIDER_ERRORS else "transient"
 
 
+def _retry_after_floor(result) -> float:
+    """Provider back-pressure (429 Retry-After) reported by an add result.
+
+    The extraction stage surfaces it as ``retry_after`` seconds (issue #115);
+    the batch backoff must not re-offer the batch before then.
+    """
+    value = result.get("retry_after") if isinstance(result, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    return float(value) if math.isfinite(value) and value > 0 else 0.0
+
+
 def _deadletter_reason(kind: str, retry_count: int, deterministic_failures: int) -> str:
     if kind == "deterministic" and deterministic_failures >= MEM0_BATCH_MAX_DETERMINISTIC_FAILURES:
         return f"deterministic failure x{deterministic_failures}"
@@ -272,6 +284,7 @@ async def _drain_alpha_owner(*, batch, state_dir, channel_id, user_id, add_memor
         made_progress = False
         kind = "transient"
         error = "cancelled or incomplete ingest"
+        retry_floor = 0.0
         try:
             # Keep all turns/roles intact. Extraction handles bounded chunks;
             # assistant statements remain context, not independent user facts.
@@ -311,6 +324,8 @@ async def _drain_alpha_owner(*, batch, state_dir, channel_id, user_id, add_memor
                                  and 0 < result["next_offset"] < result["total_chars"])
                 error = "continuation_required" if made_progress else "memory provider reported incomplete ingestion"
                 kind = "progress" if made_progress else _classify_provider_failure(result)
+                if not made_progress:
+                    retry_floor = _retry_after_floor(result)
                 if isinstance(result, dict) and not made_progress:
                     # The provider's own reason (e.g. "projection_incomplete")
                     # is the only thing that distinguishes a transient outage
@@ -354,18 +369,23 @@ async def _drain_alpha_owner(*, batch, state_dir, channel_id, user_id, add_memor
                 else:
                     # A failed retry write still leaves the original lease on disk;
                     # it becomes recoverable automatically when the lease expires.
+                    # Only pass the floor when there is one, so the common
+                    # path keeps the pre-#115 retry_batch call shape.
+                    floor = ({"min_delay_seconds": min(retry_floor, retry_max_seconds)}
+                             if retry_floor else {})
                     try:
                         await _batch_io(batch.retry_batch, state_dir, lease, error,
                                         delay_seconds=retry_base_seconds,
                                         max_delay_seconds=retry_max_seconds,
                                         made_progress=made_progress,
-                                        deterministic=kind == "deterministic")
+                                        deterministic=kind == "deterministic", **floor)
                     except Exception as exc:
                         log.warning("Mem0 retry persistence failed: %s", type(exc).__name__)
                     log.warning(
                         "Mem0 batch retained for retry: channel=%s batch_id=%s kind=%s "
-                        "retry_count=%d reason=%s",
+                        "retry_count=%d reason=%s%s",
                         channel_id, lease.batch_id, kind, retry_count, error,
+                        f" retry_after={floor['min_delay_seconds']:.0f}s" if floor else "",
                     )
         return acknowledged
 
