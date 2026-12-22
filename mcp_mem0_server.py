@@ -642,6 +642,161 @@ if _obs.tools_enabled():
         mcp.tool()(_obs_tool)
 
 
+# ---------------------------------------------------------------------------
+# Shared streamable-HTTP runtime (#149)
+#
+# Only the HTTP mode (``MCP_HTTP_PORT``) uses this; every knob is an env var
+# and an unset env keeps the previous behaviour, so stdio spawns and plain
+# ``mcp.run(transport="streamable-http")`` semantics are unchanged.
+#   MCP_STATELESS_HTTP=1            no per-client session state: a client that
+#                                   vanishes without DELETE leaves nothing behind
+#   MEM0_DEFAULT_EXECUTOR_WORKERS=N cap asyncio.to_thread's pool (fewer threads,
+#                                   fewer glibc malloc arenas)
+#   MEM0_MALLOC_TRIM_INTERVAL_S=S   call glibc malloc_trim(0) every S seconds
+#   MEM0_HOOK_SOCKET=/path          also serve the UserPromptSubmit hook protocol
+#                                   (mem0_hook_daemon.py) from this process, so
+#                                   the Mem0 stack is loaded once, not twice
+# ---------------------------------------------------------------------------
+import contextlib  # noqa: E402
+import ctypes  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+
+_HOOK_USER_ID = DEFAULT_USER_ID  # mem0_hook_daemon.USER_ID
+_HOOK_READ_TIMEOUT_S = 10.0  # mem0_hook_daemon: a client must send its line within 10 s
+
+
+def _env_flag(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_number(name: str, cast, default):
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return cast(raw)
+    except ValueError:
+        log.warning("ignoring %s=%r (not a number)", name, raw)
+        return default
+
+
+def _malloc_trim_function():
+    """glibc ``malloc_trim`` or None (other libc / platform)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        trim = ctypes.CDLL("libc.so.6").malloc_trim
+    except (OSError, AttributeError):
+        return None
+    trim.argtypes = [ctypes.c_size_t]
+    trim.restype = ctypes.c_int
+    return trim
+
+
+async def _malloc_trim_loop(interval_s: float, trim) -> None:
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            await asyncio.to_thread(trim, 0)
+        except Exception as exc:  # noqa: BLE001 - best effort, never stop the loop
+            log.warning("malloc_trim failed (non-fatal): %s", type(exc).__name__)
+
+
+async def _hook_handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """The mem0_hook_daemon.py protocol: one query line in, one prompt block out."""
+    try:
+        raw = await asyncio.wait_for(reader.readline(), timeout=_HOOK_READ_TIMEOUT_S)
+        query = raw.decode("utf-8", "replace").strip()
+        block = ""
+        if query:
+            try:
+                from services.mem0.format import format_memories_for_prompt
+                from services.mem0.search import search_memories_smart as _hook_search
+
+                results = await _hook_search(
+                    query, _HOOK_USER_ID, limit=4,
+                    rewrite=False, rerank=False, include_core=True,
+                )
+                block = format_memories_for_prompt(results) or ""
+            except Exception:  # noqa: BLE001 - the hook must never fail the prompt
+                block = ""
+        writer.write(block.encode("utf-8"))
+        await writer.drain()
+    except (asyncio.TimeoutError, ConnectionError):
+        pass  # slow or vanished client: close without an answer
+    finally:
+        writer.close()
+
+
+async def _start_hook_server(path: str) -> asyncio.AbstractServer:
+    if os.path.exists(path):
+        os.remove(path)
+    server = await asyncio.start_unix_server(_hook_handle, path=path)
+    os.chmod(path, 0o600)
+    return server
+
+
+@contextlib.asynccontextmanager
+async def _shared_http_runtime():
+    """Start the #149 extras inside the HTTP server's event loop; undo them on exit."""
+    loop = asyncio.get_running_loop()
+    workers = _env_number("MEM0_DEFAULT_EXECUTOR_WORKERS", int, 0)
+    if workers > 0:
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mem0-io"))
+    tasks: list[asyncio.Task] = []
+    interval = _env_number("MEM0_MALLOC_TRIM_INTERVAL_S", float, 0.0)
+    trim = _malloc_trim_function() if interval > 0 else None
+    if trim is not None:
+        tasks.append(asyncio.create_task(_malloc_trim_loop(interval, trim), name="mem0-malloc-trim"))
+    hook_path = (os.environ.get("MEM0_HOOK_SOCKET") or "").strip()
+    hook_server = await _start_hook_server(hook_path) if hook_path else None
+    log.info(
+        "shared HTTP runtime: stateless=%s executor_workers=%s malloc_trim=%s hook_socket=%s",
+        bool(mcp.settings.stateless_http), workers or "default",
+        f"{interval:g}s" if trim is not None else "off", hook_path or "off",
+    )
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if hook_server is not None:
+            hook_server.close()
+            await hook_server.wait_closed()
+            with contextlib.suppress(OSError):
+                os.remove(hook_path)
+
+
+def _shared_http_app():
+    """``mcp.streamable_http_app()`` with :func:`_shared_http_runtime` in its lifespan."""
+    if _env_flag("MCP_STATELESS_HTTP"):
+        mcp.settings.stateless_http = True
+    app = mcp.streamable_http_app()
+    inner = app.router.lifespan_context
+
+    @contextlib.asynccontextmanager
+    async def lifespan(starlette_app):
+        async with inner(starlette_app), _shared_http_runtime():
+            yield
+
+    app.router.lifespan_context = lifespan
+    return app
+
+
+async def _serve_shared_http() -> None:
+    """Same as FastMCP.run_streamable_http_async, with the #149 runtime."""
+    import uvicorn
+
+    config = uvicorn.Config(
+        _shared_http_app(),
+        host=mcp.settings.host,
+        port=mcp.settings.port,
+        log_level=mcp.settings.log_level.lower(),
+    )
+    await uvicorn.Server(config).serve()
+
+
 if __name__ == "__main__":
     log.info("Starting mem0 MCP server (default user_id=%s)", DEFAULT_USER_ID)
     # Shared-instance mode: when MCP_HTTP_PORT is set, serve one streamable-HTTP
@@ -654,6 +809,8 @@ if __name__ == "__main__":
         mcp.settings.host = "127.0.0.1"
         mcp.settings.port = int(_http_port)
         log.info("mem0 MCP serving streamable-http on 127.0.0.1:%s/mcp", _http_port)
-        mcp.run(transport="streamable-http")
+        import anyio
+
+        anyio.run(_serve_shared_http)
     else:
         mcp.run()

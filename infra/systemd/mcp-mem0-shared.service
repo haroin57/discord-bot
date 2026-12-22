@@ -20,6 +20,16 @@ Environment=HOME=/var/lib/kanae-mem0
 Environment=BOT_STATE_DIR=/var/lib/kanae-mem0/state
 Environment=MCP_HTTP_PORT=8013
 Environment=PYTHON_DOTENV_DISABLED=1
+# #149 / ADR-0070: the growth of this daemon was glibc per-thread malloc arena
+# fragmentation and abandoned MCP sessions, not a Python leak.
+Environment=MALLOC_ARENA_MAX=2
+Environment=MCP_STATELESS_HTTP=1
+Environment=MEM0_DEFAULT_EXECUTOR_WORKERS=4
+Environment=MEM0_MALLOC_TRIM_INTERVAL_S=600
+# MEM0_HOOK_SOCKET (serve the UserPromptSubmit hook from this process and retire
+# mem0-hook-daemon) is NOT set here: with PrivateTmp=yes and User=kanae-mem0 the
+# Mac hook's client (ssh as ubuntu -> /tmp/mem0_hook.sock) cannot reach it. Pick
+# a shared runtime dir for the socket when this unit moves to the release (#135).
 StateDirectory=kanae-mem0 kanae-mem0/state
 StateDirectoryMode=0700
 CacheDirectory=kanae-mem0
@@ -36,9 +46,10 @@ SyslogIdentifier=mcp-mem0-shared
 UMask=0007
 
 # Resource caps. MemoryHigh = soft (cgroup reclaim pressure), MemoryMax = hard
-# kill. mem0 loads embeddings + the mem0 client; ~280MB observed as stdio child.
-MemoryHigh=300M
-MemoryMax=450M
+# kill. After the first request the Mem0 stack is ~300MB (#149: lazy import of
+# mem0 / chromadb / pydantic / Janome); retrieval v1 adds the association index.
+MemoryHigh=450M
+MemoryMax=600M
 LimitNOFILE=4096
 
 NoNewPrivileges=yes

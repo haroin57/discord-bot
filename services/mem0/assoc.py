@@ -35,6 +35,7 @@ This module performs no I/O and imports nothing from
 from __future__ import annotations
 
 import math
+import queue
 import threading
 import time
 import unicodedata
@@ -438,14 +439,50 @@ def query_cosines(query_vec, cand_vecs: Mapping[str, Sequence[float]]) -> dict[s
 # ---------------------------------------------------------------------------
 # Per-user index cache (thread-safe, lazy, single-flight)
 # ---------------------------------------------------------------------------
+class _RefreshWorker:
+    """ONE long-lived daemon thread that runs every background index rebuild.
+
+    A fresh thread per rebuild (the old behaviour) lets glibc hand each one a
+    different malloc arena; the freed AssocIndex of the previous build then
+    stays behind as fragmentation in arenas nobody reuses (#149). Running all
+    rebuilds on the same thread keeps them in one arena. The thread is a
+    daemon, like the per-rebuild threads were, so it never delays shutdown.
+    """
+
+    def __init__(self, name: str = "assoc-index-refresh") -> None:
+        self._name = name
+        self._jobs: "queue.SimpleQueue[Callable[[], None]]" = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def submit(self, job: Callable[[], None]) -> None:
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                thread = threading.Thread(target=self._run, name=self._name, daemon=True)
+                thread.start()
+                self._thread = thread
+        self._jobs.put(job)
+
+    def _run(self) -> None:
+        while True:
+            job = self._jobs.get()
+            try:
+                job()
+            except Exception:  # noqa: BLE001 - a failed job must not kill the worker
+                pass
+
+
+_REFRESH_WORKER = _RefreshWorker()
+
+
 class IndexCache:
     """In-process per-user TTL cache of :class:`AssocIndex`.
 
     * fresh entry -> returned as is;
     * stale entry -> ``get``: the first caller rebuilds (others keep getting
       the stale entry instead of queueing behind the rebuild);
-      ``get_or_refresh(background=True)``: returned at once while one daemon
-      thread rebuilds it;
+      ``get_or_refresh(background=True)``: returned at once while the shared
+      refresh worker (one daemon thread for all caches, #149) rebuilds it;
     * no entry -> callers wait for one shared build;
     * a failed build is not retried for ``retry_after_s`` (a stale entry, when
       present, keeps being served).
@@ -509,7 +546,7 @@ class IndexCache:
                             self._refreshing.discard(user_id)
 
                 try:
-                    threading.Thread(target=_refresh, name="assoc-index-refresh", daemon=True).start()
+                    _REFRESH_WORKER.submit(_refresh)
                 except Exception:
                     with self._lock:
                         self._refreshing.discard(user_id)
