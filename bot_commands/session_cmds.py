@@ -200,10 +200,11 @@ def register(tree: app_commands.CommandTree, deps: CommandDeps) -> None:
         cc = int(usage.get("cache_creation_input_tokens", 0) or 0)
         out = int(usage.get("output_tokens", 0) or 0)
         total_in = inp + cr + cc
-        # 500K の圧縮トリガーまでの余裕。env override されてれば追従する。
-        from config import HISTORY_COMPACT_TRIGGER_TOKENS
+        # 境界圧縮が実際に発火する閾値までの余裕（entry.py の gate と同じ関数）。
+        from services.claude_api.compaction import compact_threshold_tokens
 
-        head = max(0, HISTORY_COMPACT_TRIGGER_TOKENS - total_in)
+        threshold = compact_threshold_tokens()
+        head = max(0, threshold - total_in)
         msg = (
             f"**直近ターンの usage**\n"
             f"- input: {inp:,}\n"
@@ -212,7 +213,7 @@ def register(tree: app_commands.CommandTree, deps: CommandDeps) -> None:
             f"- output: {out:,}\n"
             f"\n"
             f"**圧縮トリガーまでの余裕**\n"
-            f"- 入力側合計: {total_in:,} / 閾値 {HISTORY_COMPACT_TRIGGER_TOKENS:,}\n"
+            f"- 入力側合計: {total_in:,} / 閾値 {threshold:,}\n"
             f"- 残り {head:,} トークン"
         )
         await interaction.response.send_message(msg, ephemeral=True)

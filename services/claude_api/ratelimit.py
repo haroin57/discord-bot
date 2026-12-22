@@ -18,12 +18,14 @@ Headers we observe and use::
     anthropic-ratelimit-unified-fallback-percentage     float 0..1 (probabilistic throttle)
     anthropic-ratelimit-unified-representative-claim    five_hour | seven_day | overage
 
-When ``fallback-percentage > 0`` we have observed probabilistic 429s
-even though utilization is < 1.0; pace by sleeping at least
-``min_gap_s`` between requests to give the throttle window room.
+Pacing keys off ``status``: ``rejected`` and ``allowed_warning`` enforce a
+minimum gap between requests (longer when ``rejected`` comes with a non-zero
+``fallback-percentage``). ``fallback-percentage`` alone does not pace: it was
+a constant 0.50 on every response while status was ``allowed`` (#151).
 """
 
 import logging
+import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -382,20 +384,36 @@ def should_block() -> tuple[bool, str]:
 async def maybe_wait_before_request() -> None:
     """Sleep just enough to honor the soft throttle.
 
-    No-op when no warnings are observed yet. Once `status=allowed_warning`
-    is seen, enforces a minimum gap between consecutive calls; the gap is
-    longer when the fallback-percentage indicates active throttling.
+    No-op while status is ``allowed``. ``allowed_warning`` enforces a minimum
+    gap between consecutive calls; ``rejected`` does too, longer when the
+    fallback-percentage is non-zero.
     """
     import asyncio
 
     now = time.time()
     elapsed = now - (_state.last_request_at or 0.0)
     gap = 0.0
-    if _state.fallback_percentage > 0:
-        gap = _GAP_WHEN_HARD_S
-    elif _state.status in ("allowed_warning",):
+    # RATELIMIT_PACE_ON_FALLBACK_PCT=1 restores the pre-#151 rule: any
+    # fallback-percentage > 0 paces at the hard gap, whatever the status.
+    # Default "0": the header stays at 0.50 while status is "allowed", so it
+    # slept every request (process-wide, across channels) for nothing.
+    if os.environ.get("RATELIMIT_PACE_ON_FALLBACK_PCT", "0") == "1":
+        if _state.fallback_percentage > 0:
+            gap = _GAP_WHEN_HARD_S
+        elif _state.status in ("allowed_warning",):
+            gap = _GAP_WHEN_WARNING_S
+        elif _state.seven_d_utilization >= _state.seven_d_surpassed > 0:
+            gap = _GAP_WHEN_WARNING_S
+    elif _state.status == "rejected":
+        gap = _GAP_WHEN_HARD_S if _state.fallback_percentage > 0 else _GAP_WHEN_WARNING_S
+    elif _state.status == "allowed_warning":
         gap = _GAP_WHEN_WARNING_S
-    elif _state.seven_d_utilization >= _state.seven_d_surpassed > 0:
+    elif (
+        _state.status != "allowed"
+        and _state.seven_d_utilization >= _state.seven_d_surpassed > 0
+    ):
+        # Previously shadowed by the fallback branch; gated on status so this
+        # change does not add a sleep while the API reports "allowed".
         gap = _GAP_WHEN_WARNING_S
 
     if gap > 0 and elapsed < gap:

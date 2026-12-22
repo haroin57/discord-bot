@@ -14,8 +14,17 @@ from __future__ import annotations
 from collections import OrderedDict
 import hashlib
 import json
+import logging
 import threading
 import time
+
+log = logging.getLogger(__name__)
+
+
+def _channel_tag(channel_id: int) -> str:
+    # Short hash so re-anchors of one channel can be correlated without
+    # logging the raw channel id (this module never logged it).
+    return hashlib.sha256(str(channel_id).encode("ascii")).hexdigest()[:8]
 
 
 class StableReplayWindow:
@@ -40,13 +49,15 @@ class StableReplayWindow:
     def _fingerprint(cls, row: dict) -> str:
         return hashlib.sha256(cls._serialize(row)).hexdigest()
 
-    def _extra_fits(self, candidate: list[dict], minimum_rows: int) -> bool:
+    def _extra_fits(self, candidate: list[dict], minimum_rows: int) -> tuple[bool, int]:
+        """Return (fits, extra bytes counted). Stops counting at the first row
+        past the budget, so a non-fitting count is a lower bound."""
         extra_bytes = 0
         for row in candidate[:-minimum_rows]:
             extra_bytes += len(self._serialize(row))
             if extra_bytes > self._max_extra_bytes:
-                return False
-        return True
+                return False, extra_bytes
+        return True, extra_bytes
 
     def select(self, channel_id: int, rows: list[dict], *, minimum_rows: int,
                extra_rows: int) -> list[dict]:
@@ -60,15 +71,45 @@ class StableReplayWindow:
             bounded = rows[-(minimum_rows + extra_rows + 1):]
             anchor = self._anchors.pop(channel_id, None)
             selected = bounded[-minimum_rows:]
+            # Why the window could not stay on the old anchor (logged below
+            # only when the anchor actually moves).
+            if anchor is None:
+                reason = "first_seen"
+            elif not extra_rows:
+                reason = "no_extra"
+            elif now - anchor[1] >= self._warm_seconds:
+                reason = "cold"
+            else:
+                reason = "anchor_missing"
+            anchored_rows: int | None = None
+            extra_bytes: int | None = None
             # A cold cache gains nothing from a longer window: re-anchor small.
             if extra_rows and anchor and now - anchor[1] < self._warm_seconds:
                 for index, row in enumerate(bounded):
                     if self._fingerprint(row) == anchor[0]:
                         candidate = bounded[index:]
-                        if len(candidate) <= minimum_rows + extra_rows and self._extra_fits(candidate, minimum_rows):
-                            selected = candidate
+                        anchored_rows = len(candidate)
+                        if len(candidate) > minimum_rows + extra_rows:
+                            reason = "rows_exceeded"
+                        else:
+                            fits, extra_bytes = self._extra_fits(candidate, minimum_rows)
+                            if fits:
+                                selected = candidate
+                            else:
+                                reason = "bytes_exceeded"
                         break
-            self._anchors[channel_id] = (self._fingerprint(selected[0]), now)
+            fingerprint = self._fingerprint(selected[0])
+            if anchor is None or anchor[0] != fingerprint:
+                log.info(
+                    "replay re-anchor: ch=%s reason=%s rows_before=%s rows_after=%d "
+                    "max_rows=%d extra_bytes=%s limit=%d",
+                    _channel_tag(channel_id), reason,
+                    "-" if anchored_rows is None else anchored_rows,
+                    len(selected), minimum_rows + extra_rows,
+                    "-" if extra_bytes is None else extra_bytes,
+                    self._max_extra_bytes,
+                )
+            self._anchors[channel_id] = (fingerprint, now)
             while len(self._anchors) > self._max_channels:
                 self._anchors.popitem(last=False)
             return selected

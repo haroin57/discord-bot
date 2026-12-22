@@ -1041,6 +1041,49 @@ def _load_account_from_disk(account: _AccountState) -> bool:
     return True
 
 
+# init() idempotency guard (#151). One memory recall called init() 20-30
+# times (client factory, provider checks in worker threads), each re-reading
+# three files and logging two INFO lines. A call may skip the reload only while
+# nothing init() reads can have changed; see _init_is_current().
+_INIT_GUARD_MAX_AGE_S = 60.0
+_init_lock = threading.Lock()
+_init_signature: "tuple | None" = None
+_init_loaded_at = 0.0
+_init_loaded_active: "str | None" = None
+
+
+def _file_signature(path: str) -> tuple:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return (path, "missing")
+    return (path, st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _init_inputs_signature() -> tuple:
+    """Signature of every file init() reads. Take it BEFORE reading: a write
+    racing the load then shows up as a changed signature on the next call."""
+    return (
+        _file_signature(CREDENTIALS_PATH),
+        _file_signature(FAILOVER_CREDENTIALS_PATH),
+        _file_signature(FAILOVER_STATE_PATH),
+    )
+
+
+def _init_is_current(signature: tuple) -> bool:
+    return (
+        _init_signature is not None
+        and signature == _init_signature
+        and _patched
+        # failover/failback switched accounts in memory since the last load
+        and _active == _init_loaded_active
+        # e.g. discarded as hard-expired
+        and _acct().access_token is not None
+        and signature[0][1] != "missing"
+        and time.monotonic() - _init_loaded_at < _INIT_GUARD_MAX_AGE_S
+    )
+
+
 def init() -> bool:
     """Initialize OAuth manager: load tokens, set env, patch SDK.
 
@@ -1049,7 +1092,36 @@ def init() -> bool:
     primary をロードし、failover credentials があればそれもロードする
     （無くても失敗にしない — 単一アカウント運用の後方互換）。
     `BOT_STATE_DIR/oauth_failover.json` から active を復元する。
+
+    Repeated calls return early while the credential files, the failover
+    state file and the loaded account are unchanged (at most
+    _INIT_GUARD_MAX_AGE_S apart); a rotated file (``os.replace``) changes the
+    signature and is reloaded, so the 401 retry still picks up a sibling's
+    rotation.
     """
+    global _init_signature, _init_loaded_at, _init_loaded_active
+    # OAUTH_INIT_GUARD=0 disables the guard: every call re-reads all three
+    # files and logs, as before #151.
+    if os.environ.get("OAUTH_INIT_GUARD", "1") != "1":
+        return _init_load()
+    if _init_is_current(_init_inputs_signature()):
+        os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+        os.environ.pop("ANTHROPIC_API_KEY", None)
+        return True
+    with _init_lock:
+        signature = _init_inputs_signature()
+        if _init_is_current(signature):
+            return True
+        _init_signature = None
+        ok = _init_load()
+        if ok:
+            _init_signature = signature
+            _init_loaded_at = time.monotonic()
+            _init_loaded_active = _active
+        return ok
+
+
+def _init_load() -> bool:
     # パスを実行時解決（テストの monkeypatch / env 変更を尊重）
     _accounts["primary"].credentials_path = CREDENTIALS_PATH
     _accounts["failover"].credentials_path = FAILOVER_CREDENTIALS_PATH
@@ -1392,6 +1464,10 @@ def _reset_for_tests() -> None:
     monkeypatch してから使うこと）。"""
     global _active, _failover_reason, _primary_retry_at
     global _failover_since, _auth_failback_tried_mtime, _last_forced_failback_at
+    global _init_signature, _init_loaded_at, _init_loaded_active
+    _init_signature = None
+    _init_loaded_at = 0.0
+    _init_loaded_active = None
     _accounts["primary"] = _AccountState("primary", CREDENTIALS_PATH)
     _accounts["failover"] = _AccountState("failover", FAILOVER_CREDENTIALS_PATH)
     _active = "primary"
