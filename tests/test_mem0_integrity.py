@@ -1603,7 +1603,9 @@ async def test_expired_batch_identity_requires_reacquire_before_provider(
         tmp_path,
         10,
         worker_id="successor-worker",
-        lease_seconds=0.5,
+        # Real time: the heartbeat renews every lease/3. With 0.5 s a loaded
+        # runner only had to delay one renewal by 0.33 s for the lease to lapse.
+        lease_seconds=2.0,
     )
     assert successor is not None
     assert successor.lease.id == expired.lease.id
@@ -1621,7 +1623,7 @@ async def test_expired_batch_identity_requires_reacquire_before_provider(
     task.cancel()
     await asyncio.sleep(0)
     task.cancel()
-    await asyncio.sleep(0.75)
+    await asyncio.sleep(2.5)  # longer than the lease: only renewals keep it
     competing = await asyncio.to_thread(
         batch.lease_batch,
         tmp_path,
@@ -1696,7 +1698,7 @@ async def test_batch_repeated_cancel_drains_once_and_heartbeats_short_lease(
         tmp_path,
         10,
         worker_id="first-worker",
-        lease_seconds=0.5,
+        lease_seconds=2.0,  # real time; see the successor lease above
     )
     assert claimed is not None
     list(claimed)
@@ -1732,7 +1734,7 @@ async def test_batch_repeated_cancel_drains_once_and_heartbeats_short_lease(
     task.cancel()
     await asyncio.sleep(0)
     task.cancel()
-    await asyncio.sleep(0.75)
+    await asyncio.sleep(2.5)  # longer than the lease: only renewals keep it
 
     competing = await asyncio.to_thread(
         batch.lease_batch,
