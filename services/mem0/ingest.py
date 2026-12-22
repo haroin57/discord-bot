@@ -48,6 +48,12 @@ async def _claim_insert(user_id: str, text: str) -> bool:
     return True
 
 
+async def _release_insert(user_id: str, text: str) -> None:
+    """Undo a claim whose insert failed, so a retry is not skipped as a dup."""
+    async with _INSERT_SEEN_LOCK:
+        _INSERT_SEEN.pop(_fact_key(user_id, text), None)
+
+
 def _batch_lease_error(reason: str) -> dict:
     return {
         "error": f"BatchLeaseUnavailableError: {reason}",
@@ -620,6 +626,9 @@ async def _add_memories_impl(
                     )
                 except Exception as e:
                     log.warning("Mem0 raw insert failed: %s", e)
+                    if MEM0_INGEST_HASH_DEDUP:
+                        # The outbox worker retries in this same process (#151).
+                        await _release_insert(user_id, f.get("text", ""))
                     return None
                 # Graph layer: link entities extracted by Sonnet to this new
                 # fact. Errors are non-fatal — the fact is already stored.
