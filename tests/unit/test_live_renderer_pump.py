@@ -145,8 +145,22 @@ async def _until(predicate, *, timeout: float = 10.0) -> None:
 
 
 async def _parked(renderer) -> None:
-    """Wait until the pump has run everything that is due and sleeps."""
+    """Wait until the pump has run everything that is due and sleeps.
+
+    Only meaningful right after an offer or an explicit wake: the flag is
+    also clear while a render woken by a timeout runs.
+    """
     await _until(lambda: not renderer._pump_wake.is_set())
+
+
+async def _rendered(renderer, kind: str, count: int) -> None:
+    """Wait until the pump finished ``count`` renders of ``kind``.
+
+    The fake Discord logs a call before the render returns, and the cadence
+    window is stamped after it (in the render's ``finally``). Advancing the
+    fake clock in between would move the window: wait for this first.
+    """
+    await _until(lambda: renderer._cadence[kind]["renders"] >= count)
 
 
 @pytest.mark.asyncio
@@ -221,6 +235,7 @@ async def test_cadence_is_measured_from_the_actual_render(monkeypatch, clock):
     await renderer.stream_preview("AB")
     api.gate.set()
     await _until(lambda: api.log == [("reply", "A")])
+    await _rendered(renderer, "text", 1)
     await _parked(renderer)
     clock.now += 0.4  # inside the window that started when "A" landed
     await renderer.stream_preview("AB")
@@ -258,6 +273,7 @@ async def test_final_or_commit_while_the_pump_sleeps_on_a_not_due_slot(clock, su
     renderer, _tasks = _renderer(api)
     await renderer.stream_preview("draft")
     await _until(lambda: api.log == [("reply", "draft")])
+    await _rendered(renderer, "text", 1)
     clock.now += 0.01
     await renderer.stream_preview("draft that never shows")
     await _parked(renderer)  # sleeping until the slot is due
@@ -578,6 +594,7 @@ async def test_a_not_due_slot_never_holds_up_a_due_one_behind_it(clock):
     renderer, _tasks = _renderer(api)
     await renderer.stream_preview("A")
     await _until(lambda: api.log == [("reply", "A")])
+    await _rendered(renderer, "text", 1)
     clock.now += 0.001
     await renderer.stream_preview("AB")  # not due: waits for its window
     await renderer.scratch_stream_preview("notes", "x", "write")  # first: due now
@@ -595,6 +612,7 @@ async def test_finalize_skips_a_not_due_preview_of_its_kind(clock):
     renderer, _tasks = _renderer(api)
     await renderer.plan_stream_preview("step one", "計画")
     await _until(lambda: len(api.log) == 1)
+    await _rendered(renderer, "plan", 1)
     clock.now += 0.001
     await renderer.plan_stream_preview("step one and two", "計画")  # not due
     await _parked(renderer)
@@ -602,6 +620,8 @@ async def test_finalize_skips_a_not_due_preview_of_its_kind(clock):
     await _until(lambda: len(api.log) == 2)
     # The collapse overwrites the preview at once: it is not rendered first.
     assert api.log[1] == ("edit", "-# 🧠 計画")
+    await _until(lambda: renderer._plan_state["kind"] is None)  # collapse done
+    assert renderer._cadence["plan"]["renders"] == 1
     clock.now += 0.001
     await renderer.plan_stream_preview("checking", "検証")  # not due either
     await renderer.plan_finalize()
@@ -702,6 +722,7 @@ async def test_deleted_live_preview_is_reposted(clock, kind):
     state = renderer._plan_state if kind == "plan" else renderer._scratch_state
     await preview("first")
     await _until(lambda: len(api.log) == 1)
+    await _rendered(renderer, kind, 1)
     first = state["msg"]
     first.gone = True  # deleted by someone mid-stream
     clock.now += 100
@@ -744,6 +765,7 @@ async def test_draft_growing_past_the_message_limit(clock):
     words = " ".join(f"word{i}" for i in range(600))  # ~4600 chars
     await renderer.stream_preview(words[:1000])
     await _until(lambda: len(api.log) == 1)
+    await _rendered(renderer, "text", 1)
     clock.now += 100
     await renderer.stream_preview(words)
     await _until(lambda: len(renderer._draft_msgs) == 3)
@@ -762,6 +784,7 @@ async def test_open_code_fence_streams_as_prose(clock):
     await _until(lambda: len(api.log) == 1)
     assert api.log[0] == ("reply", "intro\n```python\nprint(1)")
     assert renderer._placeholder["msg"] is None  # code is text, not held
+    await _rendered(renderer, "text", 1)
     clock.now += 100
     await renderer.stream_preview("intro\n```python\nprint(1)\n```\nafter")
     await _until(lambda: len(api.log) == 2)
