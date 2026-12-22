@@ -216,3 +216,22 @@ async def test_non_admin_turn_does_not_get_delta_or_move_watermark(capture):
     tail = session.scan_channel_tail(CHANNEL)
     assert tail.watermark_id == first.message.id
     assert result.message.id in tail.answered_ids
+
+
+async def test_delta_survives_transcript_rebuild(capture, monkeypatch):
+    channel = make_channel(channel_id=CHANNEL)
+    await first_turn(capture, channel)
+    channel_message(now_id(-10_000), SECOND_ADMIN_ID, "b0nchichi", "REPLAYED-FACT")
+    lean(monkeypatch)
+    await drive(capture, author_id=ADMIN_ID, channel=channel,
+                content=f"{WAKE_KEYWORD} ping", message_id=now_id(-5_000))
+    await drive(capture, author_id=ADMIN_ID, channel=channel,
+                content=f"{WAKE_KEYWORD} ping2", message_id=now_id())
+    # The 2nd lean turn does not re-show the fact in its own delta...
+    assert "REPLAYED-FACT" not in capture.calls[-1]["prompt"]
+    # ...because the replay carries it in front of the turn that saw it.
+    messages, _snapshot, _ts = session.load_api_replay_channel(CHANNEL)
+    users = [m["content"] for m in messages if m["role"] == "user"]
+    assert "REPLAYED-FACT" in users[1]
+    assert users[1].index("REPLAYED-FACT") < users[1].index("ping")
+    assert [m["role"] for m in messages] == ["user", "assistant"] * 3

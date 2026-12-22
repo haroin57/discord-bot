@@ -583,6 +583,10 @@ def build_compact_history_entries(
             value = channel_delta.get(key)
             if value:
                 user_entry[key] = str(value)
+        # What the turn showed of the channel (sanitized lines + trust split);
+        # load_api_replay_channel prepends it to this user turn on replay.
+        if isinstance(channel_delta.get("channel_delta"), dict):
+            user_entry["channel_delta"] = channel_delta["channel_delta"]
     # Strip any text-form tool-call XML from the display string too, so the
     # web view / BM25 index / flattened-replay fallback never carry poison.
     # If the reply was nothing but a text-form call, the display string ends
@@ -716,6 +720,10 @@ def _tail_jsonl(
                 msg["is_compact_summary"] = True
                 if isinstance(entry.get("keep_tail_rows"), int):
                     msg["keep_tail_rows"] = entry["keep_tail_rows"]
+            # ADR-0070: the channel context this turn showed (replay and
+            # compaction both read it). Absent on old rows.
+            if entry["role"] == "user" and isinstance(entry.get("channel_delta"), dict):
+                msg["channel_delta"] = entry["channel_delta"]
             if include_context_snapshot and isinstance(
                 entry.get("context_snapshot"), str
             ):
@@ -1277,6 +1285,14 @@ def load_api_replay_channel(channel_id: int) -> tuple[list[dict], str, str]:
         author = row.get("author")
         if isinstance(author, str) and author:
             content = f"[発言者: {author}]\n{content}"
+        # ADR-0070: replay the channel delta this turn saw, ahead of the turn
+        # (like context_snapshot) so a later turn never loses it (#150).
+        if row.get("channel_delta"):
+            from services.channel_context import replay_prefix
+
+            prefix = replay_prefix(row["channel_delta"])
+            if prefix:
+                content = f"{prefix}\n\n{content}"
         messages.append({"role": "user", "content": content})
     # Final Yy8-style pairing sweep over the assembled window (audit #2):
     # whatever the per-row sanitization dropped, no tool_use may reach the

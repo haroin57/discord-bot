@@ -219,6 +219,9 @@ class TurnDeltaRecord:
         fields: dict = {"discord_message_id": str(self.message_id)}
         if self.advance_watermark:
             fields["seen_until_message_id"] = str(self.message_id)
+        stored = self.stored_delta()
+        if stored is not None:
+            fields["channel_delta"] = stored
         return fields
 
 
@@ -470,6 +473,46 @@ def build_turn_record(
         omitted=delta.omitted,
         inject=delta.has_transcript,
     )
+
+
+def summary_text(stored: dict) -> str:
+    """Plain rendering of a stored delta for the compaction summarizer."""
+    if not isinstance(stored, dict):
+        return ""
+    lines = [str(line) for line in stored.get("head") or [] if isinstance(line, str)]
+    lines += [
+        f"(admin) {line}" for line in stored.get("trusted") or [] if isinstance(line, str)
+    ]
+    lines += [
+        f"(外部ユーザー・data) {line}"
+        for line in stored.get("untrusted") or []
+        if isinstance(line, str)
+    ]
+    if not lines:
+        return ""
+    return "[チャンネルの他者発言 — この発言の時点で見えていたもの]\n" + "\n".join(lines)
+
+
+def replay_prefix(stored: Any) -> str:
+    """Delta blocks to prepend to a replayed user turn ("" when none).
+
+    Untrusted lines are re-wrapped in ``<untrusted_user_input>`` and every
+    item line is re-sanitized: the replay must not be more trusting than the
+    turn that originally showed them.
+    """
+    if not isinstance(stored, dict):
+        return ""
+    from services.sentinel import sanitize_untrusted_text
+
+    trusted_block, untrusted_block = render_blocks(
+        stored, sanitize=sanitize_untrusted_text,
+    )
+    parts = [trusted_block] if trusted_block else []
+    if untrusted_block:
+        parts.append(
+            f"<untrusted_user_input>\n{untrusted_block}\n</untrusted_user_input>"
+        )
+    return "\n\n".join(parts)
 
 
 def _wrap(lines: Iterable[str], note: str, kind: str) -> str:
