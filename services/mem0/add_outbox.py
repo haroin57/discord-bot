@@ -7,13 +7,15 @@ directory and returns at once (:func:`enqueue`); the long-lived bot process
 drains that directory with a single worker that performs the real
 ``add_memories`` call (:func:`drain_worker`).
 
-Delivery is at-least-once. A job's attempt counter is written before the
-``add_memories`` call, so a job that was running when the bot died is retried
-on restart and may be extracted twice; Mem0's own duplicate handling
-(near-duplicate check, and the request_id journal on the alpha path) absorbs
-most of that. A job that keeps failing is moved to ``dead/`` after
+Delivery is at-least-once. A job's attempt counter and its next retry time
+are written before the ``add_memories`` call, so a job that was running when
+the bot died is retried after a backoff on restart and may be extracted twice;
+Mem0's own duplicate handling (near-duplicate check, and the request_id
+journal on the alpha path) absorbs most of that. A job that keeps failing, or
+keeps killing the process, is moved to ``dead/`` after
 ``MEM0_ADD_OUTBOX_MAX_ATTEMPTS`` attempts, or at once when the provider reports
-a failure that repeats for the same input.
+a failure that repeats for the same input. One worker at a time drains a
+directory (``fcntl.flock`` on ``.drain.lock``).
 
 Logs carry the job id (a hash), attempt, elapsed time and outcome only — never
 the memory text or user ids.
@@ -23,9 +25,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -41,11 +45,15 @@ OUTBOX_DIR_ENV = "MEM0_ADD_OUTBOX_DIR"
 ASYNC_ENV = "MEM0_MCP_ADD_ASYNC"
 MAX_JOBS_ENV = "MEM0_ADD_OUTBOX_MAX_JOBS"
 MAX_ATTEMPTS_ENV = "MEM0_ADD_OUTBOX_MAX_ATTEMPTS"
+CALL_TIMEOUT_ENV = "MEM0_ADD_OUTBOX_CALL_TIMEOUT_S"
 DEFAULT_MAX_JOBS = 500
 DEFAULT_MAX_ATTEMPTS = 5
+DEFAULT_CALL_TIMEOUT_S = 600.0
 RETRY_BASE_S = 60.0
 RETRY_MAX_S = 1800.0
+STALE_TMP_S = 3600.0
 DEAD_DIR = "dead"
+LOCK_NAME = ".drain.lock"
 
 QUEUED_REPLY = (
     "queued for background extraction (job={job_id}); it becomes searchable "
@@ -53,6 +61,7 @@ QUEUED_REPLY = (
 )
 
 _SUFFIX = ".json"
+_TMP_SUFFIX = ".tmp"
 _JOB_VERSION = 1
 _JOB_ID_RE = re.compile(r"[0-9a-f]{32}")
 _USER_ID_RE = re.compile(r"[0-9]{15,22}")
@@ -61,7 +70,11 @@ _ROLES = frozenset({"system", "user", "assistant"})
 _MAX_JOB_BYTES = 4 * 1024 * 1024
 
 
-class OutboxFull(RuntimeError):
+class SyncRequired(RuntimeError):
+    """This ``add`` must run synchronously; the message says why (never the content)."""
+
+
+class OutboxFull(SyncRequired):
     """The outbox already holds ``MEM0_ADD_OUTBOX_MAX_JOBS`` pending jobs."""
 
 
@@ -116,6 +129,19 @@ def max_attempts() -> int:
     return _env_int(MAX_ATTEMPTS_ENV, DEFAULT_MAX_ATTEMPTS)
 
 
+def call_timeout_s() -> float:
+    """Bound on one ``add_memories`` call; it has no overall timeout of its own."""
+    try:
+        value = float(os.environ.get(CALL_TIMEOUT_ENV, str(DEFAULT_CALL_TIMEOUT_S)))
+    except ValueError:
+        return DEFAULT_CALL_TIMEOUT_S
+    return value if math.isfinite(value) and value > 0 else DEFAULT_CALL_TIMEOUT_S
+
+
+def _backoff(attempt: int) -> float:
+    return min(RETRY_BASE_S * 2 ** max(0, attempt - 1), RETRY_MAX_S)
+
+
 def _private_dir(path: str) -> None:
     """Create ``path`` as a 0700 directory; refuse a symlink or a non-directory."""
     os.makedirs(path, mode=0o700, exist_ok=True)
@@ -126,15 +152,46 @@ def _private_dir(path: str) -> None:
         os.chmod(path, 0o700)
 
 
+def _sha256(material: list[Any]) -> str:
+    encoded = json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def content_hash(job: Mapping[str, Any]) -> str:
+    """Hash of everything ``add_memories`` receives for this job."""
+    return _sha256(["content", job["user_id"], job["messages"], job.get("metadata") or {}])
+
+
 def job_id_for(job: Mapping[str, Any]) -> str:
     """Stable id: per (user, request_id) when given, else per exact content."""
     request_id = job.get("request_id")
     if request_id:
-        material: list[Any] = ["request", job["user_id"], request_id]
-    else:
-        material = ["content", job["user_id"], job["messages"], job.get("metadata") or {}]
-    encoded = json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:32]
+        return _sha256(["request", job["user_id"], request_id])[:32]
+    return content_hash(job)[:32]
+
+
+def _alpha_rejects_without_request_id(job: Mapping[str, Any]) -> bool:
+    """True when the alpha ingest would answer ``request_id_required_for_long_input``.
+
+    The synchronous add returns that error to the model, which can retry with
+    a request_id; a queued job could only dead-letter. Same condition as
+    ``llm_mem0.ingest._add_via_gate`` (no importable helper exists there).
+    """
+    if job.get("request_id"):
+        return False
+    import services.mem0 as mem0_pkg
+
+    if not mem0_pkg._alpha_enabled():
+        return False
+    from llm_mem0.settings import settings
+
+    if not settings.MEM0_GATE_ENABLED:
+        return False
+    budget = max(128, int(settings.MEM0_EXTRACT_INPUT_CHARS))
+    chunks = max(1, min(64, int(settings.MEM0_EXTRACT_MAX_CHUNKS)))
+    capacity = budget + (chunks - 1) * (budget - min(200, budget // 8))
+    user_text = "\n\n".join(m["content"] for m in job["messages"] if m.get("role") == "user")
+    return len(user_text) > capacity
 
 
 def _check_job(job: Any) -> None:
@@ -158,6 +215,8 @@ def _check_job(job: Any) -> None:
             raise InvalidJob(f"invalid {key}")
     if isinstance(job.get("attempts"), bool) or not isinstance(job.get("attempts"), int):
         raise InvalidJob("invalid attempts")
+    if not isinstance(job.get("content_sha256"), str):
+        raise InvalidJob("invalid content hash")
 
 
 def _pending_names(outbox_dir: str) -> list[str]:
@@ -178,7 +237,8 @@ def enqueue(outbox_dir: str, job: Mapping[str, Any]) -> str:
 
     ``job`` carries ``user_id``, ``messages``, ``metadata`` (or None) and
     ``request_id`` (or None) exactly as the synchronous ``add`` computes them.
-    Raises :class:`OutboxFull` when the queue is at its bound.
+    Raises :class:`SyncRequired` (incl. :class:`OutboxFull`) when this add must
+    run synchronously instead.
     """
     job_id = job_id_for(job)
     record = {
@@ -188,17 +248,29 @@ def enqueue(outbox_dir: str, job: Mapping[str, Any]) -> str:
         "messages": job["messages"],
         "metadata": job.get("metadata") or None,
         "request_id": job.get("request_id") or None,
+        "content_sha256": content_hash(job),
         "enqueued_at": time.time(),
         "attempts": 0,
         "next_attempt_at": 0.0,
     }
     _check_job(record)
+    if _alpha_rejects_without_request_id(record):
+        raise SyncRequired("input exceeds the extraction capacity and has no request_id")
     _private_dir(outbox_dir)
     path = os.path.join(outbox_dir, job_id + _SUFFIX)
     if os.path.lexists(path):
-        return job_id
+        try:
+            queued = _read_job(path)
+        except FileNotFoundError:
+            queued = None  # drained meanwhile: queue it again
+        except (InvalidJob, OSError) as exc:
+            raise SyncRequired("the queued job with this id is unreadable") from exc
+        if queued is not None:
+            if queued["content_sha256"] != record["content_sha256"]:
+                raise SyncRequired("request_id is already queued with different content")
+            return job_id
     if pending_count(outbox_dir) >= max_jobs():
-        raise OutboxFull("mem0 add outbox is full")
+        raise OutboxFull(f"mem0 add outbox is full ({max_jobs()} jobs)")
     atomic_write_json(path, record, mode=0o600, indent=None)
     return job_id
 
@@ -226,33 +298,120 @@ def _move_to_dead(outbox_dir: str, name: str) -> None:
         os.replace(os.path.join(outbox_dir, name), os.path.join(dead, name))
 
 
-def _claim_next(outbox_dir: str, now: float) -> tuple[str, dict] | None:
-    """Pick the oldest due job and count the attempt before it runs."""
-    due: list[tuple[str, dict]] = []
-    for name in _pending_names(outbox_dir):
-        path = os.path.join(outbox_dir, name)
+def _label(name: str) -> str:
+    return name[: -len(_SUFFIX)][:32] if name.endswith(_SUFFIX) else name[:32]
+
+
+class JobIndex:
+    """Per-file schedule cache so an idle poll does not re-parse every job.
+
+    Keyed by file name and mtime: a file is parsed again only when it changes
+    (the drainer's own rewrites) or is new. Files that cannot be read now are
+    deferred in memory so they never block the rest of the queue.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[int, float, float]] = {}
+        self._deferred: dict[str, float] = {}
+
+    def due(self, outbox_dir: str, now: float) -> list[str]:
+        """Names of due jobs, oldest first."""
         try:
-            job = _read_job(path)
+            entries = list(os.scandir(outbox_dir))
         except FileNotFoundError:
-            continue
+            self._entries.clear()
+            return []
+        current: dict[str, tuple[int, float, float]] = {}
+        for entry in entries:
+            name = entry.name
+            if not name.endswith(_SUFFIX) or not entry.is_file(follow_symlinks=False):
+                continue
+            if self._deferred.get(name, 0.0) > now:
+                continue
+            try:
+                mtime = entry.stat(follow_symlinks=False).st_mtime_ns
+            except FileNotFoundError:
+                continue
+            cached = self._entries.get(name)
+            if cached is None or cached[0] != mtime:
+                job = self.load(outbox_dir, name, now)
+                if job is None:
+                    continue
+                cached = (mtime, float(job["enqueued_at"]), float(job["next_attempt_at"]))
+            current[name] = cached
+        self._entries = current
+        self._deferred = {n: t for n, t in self._deferred.items() if t > now}
+        return [name for _, name in sorted(
+            (v[1], n) for n, v in current.items() if v[2] <= now)]
+
+    def load(self, outbox_dir: str, name: str, now: float) -> dict | None:
+        """Parse one job; an invalid one goes to dead/, an unreadable one is deferred."""
+        try:
+            return _read_job(os.path.join(outbox_dir, name))
+        except FileNotFoundError:
+            return None
         except InvalidJob as exc:
-            log.warning("Mem0 add outbox: job=%s invalid (%s); moved to %s/",
-                        name[: -len(_SUFFIX)][:32], exc, DEAD_DIR)
-            _move_to_dead(outbox_dir, name)
-            continue
+            log.warning("Mem0 add outbox: job=%s invalid (%s); moving to %s/",
+                        _label(name), exc, DEAD_DIR)
+            self.dead_letter(outbox_dir, name, now)
+            return None
         except OSError as exc:
             log.warning("Mem0 add outbox: job=%s not readable now: %s",
-                        name[: -len(_SUFFIX)][:32], type(exc).__name__)
+                        _label(name), type(exc).__name__)
+            self.defer(name, now + RETRY_BASE_S)
+            return None
+
+    def dead_letter(self, outbox_dir: str, name: str, now: float) -> None:
+        """Move ``name`` to dead/; if that fails, skip it for a while instead."""
+        self.forget(name)
+        try:
+            _move_to_dead(outbox_dir, name)
+        except OSError as exc:
+            log.warning("Mem0 add outbox: job=%s could not be moved to %s/: %s",
+                        _label(name), DEAD_DIR, type(exc).__name__)
+            self.defer(name, now + RETRY_BASE_S)
+
+    def defer(self, name: str, until: float) -> None:
+        self._entries.pop(name, None)
+        self._deferred[name] = until
+
+    def forget(self, name: str) -> None:
+        self._entries.pop(name, None)
+        self._deferred.pop(name, None)
+
+
+def _claim_next(outbox_dir: str, now: float,
+                index: JobIndex | None = None) -> tuple[str, dict] | None:
+    """Pick the oldest due job; record the attempt and its retry time before it runs."""
+    if index is None:
+        index = JobIndex()
+    for name in index.due(outbox_dir, now):
+        path = os.path.join(outbox_dir, name)
+        job = index.load(outbox_dir, name, now)
+        if job is None:
             continue
-        if job["next_attempt_at"] <= now:
-            due.append((path, job))
-    if not due:
-        return None
-    path, job = min(due, key=lambda item: (item[1]["enqueued_at"], item[1]["job_id"]))
-    job["attempts"] += 1
-    job["last_attempt_at"] = now
-    atomic_write_json(path, job, mode=0o600, indent=None)
-    return path, job
+        if job["next_attempt_at"] > now:
+            continue
+        if job["attempts"] >= max_attempts():
+            # Earlier runs never reached a result (each one killed the process).
+            index.dead_letter(outbox_dir, name, now)
+            log.warning("Mem0 add outbox: job=%s attempt=%d outcome=dead "
+                        "(attempt cap reached without a result)", job["job_id"], job["attempts"])
+            continue
+        job["attempts"] += 1
+        job["last_attempt_at"] = now
+        # Written now so a crash during the call does not make a restart retry at once.
+        job["next_attempt_at"] = now + _backoff(job["attempts"])
+        try:
+            atomic_write_json(path, job, mode=0o600, indent=None)
+        except OSError as exc:
+            log.warning("Mem0 add outbox: job=%s claim write failed: %s",
+                        job["job_id"], type(exc).__name__)
+            index.defer(name, now + RETRY_BASE_S)
+            continue
+        index.forget(name)
+        return path, job
+    return None
 
 
 def _failure_kind(result: Any) -> tuple[str, float]:
@@ -264,6 +423,15 @@ def _failure_kind(result: Any) -> tuple[str, float]:
     from bot_record import _classify_provider_failure, _retry_after_floor
 
     return _classify_provider_failure(result), _retry_after_floor(result)
+
+
+def _rewrite_if_present(path: str, job: dict) -> bool:
+    """Rewrite ``job`` unless its file is gone (settled by another drainer)."""
+    if not os.path.lexists(path):
+        log.warning("Mem0 add outbox: job=%s no longer queued; not rewritten", job["job_id"])
+        return False
+    atomic_write_json(path, job, mode=0o600, indent=None)
+    return True
 
 
 def _settle(outbox_dir: str, path: str, job: dict, result: Any,
@@ -285,14 +453,16 @@ def _settle(outbox_dir: str, path: str, job: dict, result: Any,
         kind, floor, reason = "transient", 0.0, f"exception {error}"
     job["last_error"] = reason
     if kind == "deterministic" or attempt >= max_attempts():
-        atomic_write_json(path, job, mode=0o600, indent=None)
+        if not _rewrite_if_present(path, job):
+            return
         _move_to_dead(outbox_dir, os.path.basename(path))
         log.warning("Mem0 add outbox: job=%s attempt=%d elapsed=%.1fs outcome=dead %s",
                     job_id, attempt, elapsed, reason)
         return
-    delay = max(min(RETRY_BASE_S * 2 ** (attempt - 1), RETRY_MAX_S), floor)
+    delay = max(_backoff(attempt), floor)
     job["next_attempt_at"] = time.time() + delay
-    atomic_write_json(path, job, mode=0o600, indent=None)
+    if not _rewrite_if_present(path, job):
+        return
     log.warning("Mem0 add outbox: job=%s attempt=%d elapsed=%.1fs outcome=retry in %.0fs %s",
                 job_id, attempt, elapsed, delay, reason)
 
@@ -302,10 +472,15 @@ async def drain_once(
     add_fn: Callable[..., Awaitable[Any]],
     *,
     now: float | None = None,
+    index: JobIndex | None = None,
 ) -> bool:
-    """Run the oldest due job through ``add_fn``; False when none is due."""
+    """Run the oldest due job through ``add_fn``; False when none is due.
+
+    Callers other than :func:`drain_worker` must make sure no worker drains
+    the same directory at the same time.
+    """
     claimed = await asyncio.to_thread(
-        _claim_next, outbox_dir, time.time() if now is None else now,
+        _claim_next, outbox_dir, time.time() if now is None else now, index,
     )
     if claimed is None:
         return False
@@ -315,15 +490,62 @@ async def drain_once(
     result: Any = None
     error: str | None = None
     try:
-        # Same call the synchronous ``add`` tool makes.
-        result = await add_fn(job["messages"], user_id=job["user_id"],
-                              **({"metadata": metadata} if metadata else {}))
+        # Same call the synchronous ``add`` tool makes, bounded so one hung
+        # extraction cannot stall the single worker (a timeout is transient).
+        result = await asyncio.wait_for(
+            add_fn(job["messages"], user_id=job["user_id"],
+                   **({"metadata": metadata} if metadata else {})),
+            timeout=call_timeout_s(),
+        )
     except Exception as exc:  # noqa: BLE001 - every failure is retried or dead-lettered
         error = type(exc).__name__
     await asyncio.to_thread(
         _settle, outbox_dir, path, job, result, error, time.monotonic() - started,
     )
     return True
+
+
+def _try_lock(outbox_dir: str) -> int | None:
+    """Exclusive drainer lock held for the worker's lifetime; None if another holds it."""
+    _private_dir(outbox_dir)
+    fd = os.open(os.path.join(outbox_dir, LOCK_NAME),
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _sweep_stale_tmp(outbox_dir: str, now: float) -> int:
+    """Remove temp files a crashed writer left behind (older than STALE_TMP_S)."""
+    removed = 0
+    try:
+        entries = list(os.scandir(outbox_dir))
+    except FileNotFoundError:
+        return 0
+    for entry in entries:
+        if not entry.name.endswith(_TMP_SUFFIX) or not entry.is_file(follow_symlinks=False):
+            continue
+        try:
+            if now - entry.stat(follow_symlinks=False).st_mtime > STALE_TMP_S:
+                os.unlink(entry.path)
+                removed += 1
+        except OSError:
+            continue  # housekeeping only; never stop the worker over a temp file
+    return removed
+
+
+async def _idle(poll_s: float, stop_event: asyncio.Event | None) -> None:
+    if stop_event is None:
+        await asyncio.sleep(poll_s)
+    else:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=poll_s)
 
 
 async def drain_worker(
@@ -333,27 +555,47 @@ async def drain_worker(
     poll_s: float = 2.0,
     stop_event: asyncio.Event | None = None,
 ) -> None:
-    """Drain ``outbox_dir`` one job at a time, oldest first, until cancelled or stopped."""
-    log.info("Mem0 add outbox worker started (pending=%d)",
-             await asyncio.to_thread(pending_count, outbox_dir))
-    while stop_event is None or not stop_event.is_set():
-        try:
-            worked = await drain_once(outbox_dir, add_fn)
-        except Exception as exc:  # noqa: BLE001 - keep the worker alive
-            log.warning("Mem0 add outbox tick failed: %s", type(exc).__name__)
-            worked = False
-        if worked:
-            continue
-        if stop_event is None:
-            await asyncio.sleep(poll_s)
-        else:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(stop_event.wait(), timeout=poll_s)
+    """Drain ``outbox_dir`` one job at a time, oldest first, until cancelled or stopped.
+
+    Only the holder of ``<outbox>/.drain.lock`` drains; another worker idles
+    and keeps trying to take the lock every ``poll_s``.
+    """
+    lock_fd: int | None = None
+    reported_wait = False
+    index = JobIndex()
+    try:
+        while stop_event is None or not stop_event.is_set():
+            if lock_fd is None:
+                waiting = f"another drainer holds {LOCK_NAME}"
+                try:
+                    lock_fd = await asyncio.to_thread(_try_lock, outbox_dir)
+                except OSError as exc:
+                    waiting = f"lock failed ({type(exc).__name__})"
+                if lock_fd is None:
+                    if not reported_wait:
+                        log.warning("Mem0 add outbox: %s; idling", waiting)
+                        reported_wait = True
+                    await _idle(poll_s, stop_event)
+                    continue
+                swept = await asyncio.to_thread(_sweep_stale_tmp, outbox_dir, time.time())
+                log.info("Mem0 add outbox worker started (pending=%d, stale_tmp_removed=%d)",
+                         await asyncio.to_thread(pending_count, outbox_dir), swept)
+            try:
+                worked = await drain_once(outbox_dir, add_fn, index=index)
+            except Exception as exc:  # noqa: BLE001 - keep the worker alive
+                log.warning("Mem0 add outbox tick failed: %s", type(exc).__name__)
+                worked = False
+            if not worked:
+                await _idle(poll_s, stop_event)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
 
 
 __all__ = [
-    "ASYNC_ENV", "DEAD_DIR", "MAX_ATTEMPTS_ENV", "MAX_JOBS_ENV", "OUTBOX_DIR_ENV",
-    "InvalidJob", "OutboxFull", "QUEUED_REPLY", "bot_outbox_dir", "drain_once", "drain_worker",
-    "enqueue", "job_id_for", "max_attempts", "max_jobs", "outbox_dir_from_env",
-    "pending_count",
+    "ASYNC_ENV", "CALL_TIMEOUT_ENV", "DEAD_DIR", "LOCK_NAME", "MAX_ATTEMPTS_ENV",
+    "MAX_JOBS_ENV", "OUTBOX_DIR_ENV", "InvalidJob", "JobIndex", "OutboxFull",
+    "QUEUED_REPLY", "SyncRequired", "bot_outbox_dir", "call_timeout_s", "content_hash",
+    "drain_once", "drain_worker", "enqueue", "job_id_for", "max_attempts", "max_jobs",
+    "outbox_dir_from_env", "pending_count",
 ]

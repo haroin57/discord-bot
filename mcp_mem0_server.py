@@ -237,9 +237,10 @@ async def _enqueue_add(outbox_dir: str, user_id: str, msgs: list[dict[str, str]]
            "request_id": (metadata or {}).get("request_id")}
     try:
         return await asyncio.to_thread(_add_outbox.enqueue, outbox_dir, job)
-    except _add_outbox.OutboxFull:
-        log.warning("mem0 add outbox is full (%d jobs); storing synchronously",
-                    _add_outbox.max_jobs())
+    except _add_outbox.SyncRequired as exc:
+        # Full queue, request_id reused with other content, or an input the
+        # alpha ingest refuses without request_id: the model needs the result.
+        log.warning("mem0 add stored synchronously: %s", exc)
     except Exception as exc:
         log.warning("mem0 add outbox enqueue failed (%s); storing synchronously",
                     type(exc).__name__)

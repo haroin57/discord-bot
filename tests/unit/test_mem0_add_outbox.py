@@ -40,8 +40,8 @@ def _read(path) -> dict:
 
 @pytest.fixture
 def outbox(tmp_path, monkeypatch):
-    monkeypatch.delenv(ob.MAX_JOBS_ENV, raising=False)
-    monkeypatch.delenv(ob.MAX_ATTEMPTS_ENV, raising=False)
+    for name in (ob.MAX_JOBS_ENV, ob.MAX_ATTEMPTS_ENV, ob.CALL_TIMEOUT_ENV):
+        monkeypatch.delenv(name, raising=False)
     return tmp_path / "state" / "mem0_add_outbox"
 
 
@@ -93,6 +93,38 @@ def test_enqueue_refuses_beyond_the_bound(outbox, monkeypatch):
         ob.enqueue(str(outbox), _job("two"))
     # A repeat of a queued job is still a no-op, not a refusal.
     assert ob.enqueue(str(outbox), _job("one")) == first
+    assert len(_pending(outbox)) == 1
+
+
+def test_same_request_id_with_different_content_is_not_queued(outbox):
+    ob.enqueue(str(outbox), _job("a", request_id="evt-1"))
+    with pytest.raises(ob.SyncRequired):
+        ob.enqueue(str(outbox), _job("b", request_id="evt-1"))
+    assert len(_pending(outbox)) == 1
+
+
+@pytest.fixture
+def alpha_capacity_200(monkeypatch):
+    """Alpha ingest with a 200-character extraction capacity (one chunk)."""
+    monkeypatch.setenv("MEM0_ALPHA_ENABLED", "1")
+    monkeypatch.setenv("MEM0_GATE_ENABLED", "1")
+    monkeypatch.setenv("MEM0_EXTRACT_INPUT_CHARS", "200")
+    monkeypatch.setenv("MEM0_EXTRACT_MAX_CHUNKS", "1")
+
+
+def test_long_input_without_request_id_is_not_queued_under_alpha(outbox, alpha_capacity_200):
+    with pytest.raises(ob.SyncRequired):
+        ob.enqueue(str(outbox), _job("x" * 201))
+    ob.enqueue(str(outbox), _job("x" * 200))
+    ob.enqueue(str(outbox), _job("y" * 201, request_id="evt-1"))
+    assert len(_pending(outbox)) == 2
+
+
+def test_long_input_is_queued_on_the_legacy_path(outbox, monkeypatch):
+    monkeypatch.setenv("MEM0_ALPHA_ENABLED", "0")
+    monkeypatch.setenv("MEM0_EXTRACT_INPUT_CHARS", "200")
+    monkeypatch.setenv("MEM0_EXTRACT_MAX_CHUNKS", "1")
+    ob.enqueue(str(outbox), _job("x" * 201))
     assert len(_pending(outbox)) == 1
 
 
@@ -218,20 +250,197 @@ async def test_restart_retries_the_job_that_was_running(outbox):
     crashed.cancel()
     with pytest.raises(asyncio.CancelledError):
         await crashed
-    assert _read(outbox / f"{job_id}.json")["attempts"] == 1
+    record = _read(outbox / f"{job_id}.json")
+    assert record["attempts"] == 1
+    # The retry time was written with the claim, so a restart waits it out.
+    assert record["next_attempt_at"] == record["last_attempt_at"] + ob.RETRY_BASE_S
 
-    stop = asyncio.Event()
     add = AsyncMock(return_value=OK_RESULT)
-    worker = asyncio.create_task(
-        ob.drain_worker(str(outbox), add, poll_s=0.01, stop_event=stop))
-    for _ in range(500):
-        if not _pending(outbox):
-            break
-        await asyncio.sleep(0.01)
-    stop.set()
-    await asyncio.wait_for(worker, 5)
+    assert await ob.drain_once(str(outbox), add, now=record["next_attempt_at"] - 1) is False
+    assert await ob.drain_once(str(outbox), add, now=record["next_attempt_at"] + 1) is True
     add.assert_awaited_once()
     assert _pending(outbox) == []
+
+
+def test_a_job_that_keeps_killing_the_process_is_dead_lettered(outbox, monkeypatch, caplog):
+    monkeypatch.setenv(ob.MAX_ATTEMPTS_ENV, "2")
+    job_id = ob.enqueue(str(outbox), _job())
+    now = 1_000.0
+    # Two claims that never reach _settle (the process died during the call).
+    for expected_attempt in (1, 2):
+        claimed = ob._claim_next(str(outbox), now)
+        assert claimed is not None and claimed[1]["attempts"] == expected_attempt
+        now = claimed[1]["next_attempt_at"]
+        assert ob._claim_next(str(outbox), now - 1) is None, "claimed before its backoff"
+
+    with caplog.at_level("WARNING", logger=ob.__name__):
+        assert ob._claim_next(str(outbox), now + 1) is None
+    assert _pending(outbox) == []
+    assert _read(outbox / ob.DEAD_DIR / f"{job_id}.json")["attempts"] == 2
+    assert any("attempt cap reached" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_hung_add_times_out_and_is_retried(outbox, monkeypatch):
+    monkeypatch.setenv(ob.CALL_TIMEOUT_ENV, "0.05")
+    job_id = ob.enqueue(str(outbox), _job())
+
+    async def hung_add(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    assert await asyncio.wait_for(ob.drain_once(str(outbox), hung_add), 5) is True
+    record = _read(outbox / f"{job_id}.json")
+    assert record["attempts"] == 1
+    assert record["last_error"] == "exception TimeoutError"
+    assert not (outbox / ob.DEAD_DIR).exists()
+
+
+@pytest.mark.parametrize("raw", ["abc", "0", "-5", "inf", "nan"])
+def test_call_timeout_falls_back_to_the_default(monkeypatch, raw):
+    monkeypatch.setenv(ob.CALL_TIMEOUT_ENV, raw)
+    assert ob.call_timeout_s() == ob.DEFAULT_CALL_TIMEOUT_S
+
+
+def test_settle_does_not_recreate_a_job_that_is_gone(outbox, monkeypatch):
+    job_id = ob.enqueue(str(outbox), _job())
+    path, job = ob._claim_next(str(outbox), 1_000.0)
+    os.unlink(path)  # settled meanwhile by another drainer
+
+    ob._settle(str(outbox), path, job, None, "RuntimeError", 0.1)
+    monkeypatch.setenv(ob.MAX_ATTEMPTS_ENV, "1")
+    ob._settle(str(outbox), path, job, None, "RuntimeError", 0.1)
+
+    assert _pending(outbox) == []
+    assert not (outbox / ob.DEAD_DIR / f"{job_id}.json").exists()
+
+
+async def _wait_until(predicate, timeout: float = 5.0) -> None:
+    for _ in range(int(timeout / 0.01)):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+async def test_only_the_lock_holder_drains(outbox, caplog):
+    ob.enqueue(str(outbox), _job())
+    held = ob._try_lock(str(outbox))
+    assert held is not None
+    add = AsyncMock(return_value=OK_RESULT)
+    stop = asyncio.Event()
+    with caplog.at_level("WARNING", logger=ob.__name__):
+        worker = asyncio.create_task(
+            ob.drain_worker(str(outbox), add, poll_s=0.01, stop_event=stop))
+        try:
+            await asyncio.sleep(0.2)  # many polls while the lock is held
+            add.assert_not_awaited()
+            assert len(_pending(outbox)) == 1
+            waits = [r for r in caplog.records if "another drainer holds" in r.getMessage()]
+            assert len(waits) == 1, "the wait is logged once, not per poll"
+        finally:
+            os.close(held)
+        await _wait_until(lambda: not _pending(outbox))
+        stop.set()
+        await asyncio.wait_for(worker, 5)
+    add.assert_awaited_once()
+
+
+async def test_worker_start_sweeps_stale_temp_files(outbox):
+    outbox.mkdir(parents=True, mode=0o700)
+    stale = outbox / "a.json.0123.tmp"
+    fresh = outbox / "b.json.4567.tmp"
+    for path in (stale, fresh):
+        path.write_text("{", encoding="utf-8")
+    old = stale.stat().st_mtime - ob.STALE_TMP_S - 60
+    os.utime(stale, (old, old))
+    stop = asyncio.Event()
+    worker = asyncio.create_task(
+        ob.drain_worker(str(outbox), AsyncMock(), poll_s=0.01, stop_event=stop))
+    await _wait_until(lambda: not stale.exists())
+    stop.set()
+    await asyncio.wait_for(worker, 5)
+    assert fresh.exists()
+
+
+def test_tmp_sweep_survives_a_file_it_cannot_remove(outbox):
+    outbox.mkdir(parents=True, mode=0o700)
+    stale = outbox / "a.json.0123.tmp"
+    stale.write_text("{", encoding="utf-8")
+    old = stale.stat().st_mtime - ob.STALE_TMP_S - 60
+    os.utime(stale, (old, old))
+    outbox.chmod(0o500)  # unlink now fails (unless running as root)
+    try:
+        ob._sweep_stale_tmp(str(outbox), old + ob.STALE_TMP_S + 120)
+    finally:
+        outbox.chmod(0o700)
+
+
+def _set_enqueued_at(outbox, job_id: str, enqueued_at: float) -> None:
+    path = outbox / f"{job_id}.json"
+    record = _read(path)
+    record["enqueued_at"] = enqueued_at
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+async def test_an_unclaimable_job_does_not_block_the_queue(outbox, monkeypatch):
+    stuck = ob.enqueue(str(outbox), _job("older"))
+    _set_enqueued_at(outbox, stuck, 1.0)
+    ob.enqueue(str(outbox), _job("newer"))
+    real_write = ob.atomic_write_json
+
+    def failing_write(path, *args, **kwargs):
+        if os.path.basename(path).startswith(stuck):
+            raise PermissionError("read-only")
+        return real_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(ob, "atomic_write_json", failing_write)
+    seen = []
+
+    async def add(messages, **_kwargs):
+        seen.append(messages[0]["content"])
+        return OK_RESULT
+
+    index = ob.JobIndex()
+    while await ob.drain_once(str(outbox), add, index=index):
+        pass
+    assert seen == ["newer"]
+    assert _pending(outbox) == [f"{stuck}.json"]  # skipped for now, not lost
+
+
+async def test_an_unreadable_job_does_not_block_the_queue(outbox, monkeypatch):
+    stuck = ob.enqueue(str(outbox), _job("older"))
+    _set_enqueued_at(outbox, stuck, 1.0)
+    ob.enqueue(str(outbox), _job("newer"))
+    real_read = ob._read_job
+
+    def failing_read(path):
+        if os.path.basename(path).startswith(stuck):
+            raise PermissionError("denied")
+        return real_read(path)
+
+    monkeypatch.setattr(ob, "_read_job", failing_read)
+    add = AsyncMock(return_value=OK_RESULT)
+    index = ob.JobIndex()
+    while await ob.drain_once(str(outbox), add, index=index):
+        pass
+    add.assert_awaited_once()
+    assert _pending(outbox) == [f"{stuck}.json"]
+
+
+def test_idle_polls_do_not_reparse_unchanged_jobs(outbox, monkeypatch):
+    ob.enqueue(str(outbox), _job())
+    index = ob.JobIndex()
+    assert ob._claim_next(str(outbox), 1_000.0, index) is not None  # now backing off
+    reads = []
+    real_read = ob._read_job
+
+    def counting_read(path):
+        reads.append(os.path.basename(path))
+        return real_read(path)
+
+    monkeypatch.setattr(ob, "_read_job", counting_read)
+    for tick in range(5):
+        assert ob._claim_next(str(outbox), 1_001.0 + tick, index) is None
+    assert len(reads) == 1, "only the rewritten file is parsed again, once"
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +554,26 @@ async def test_server_falls_back_to_sync_when_the_outbox_is_full(server, monkeyp
     assert len(_pending(server)) == 1
 
 
+async def test_server_stores_long_input_without_request_id_synchronously(
+        server, monkeypatch, alpha_capacity_200):
+    monkeypatch.setenv(ob.OUTBOX_DIR_ENV, str(server))
+    out = await _m.add(user_message="x" * 201, assistant_message="a", user_id=UID)
+    assert out == f"stored 1 new memories for user={UID}"
+    _m.add_memories.assert_awaited_once()
+    assert not server.exists() or _pending(server) == []
+
+
+async def test_server_stores_a_reused_request_id_with_new_content_synchronously(
+        server, monkeypatch):
+    monkeypatch.setenv(ob.OUTBOX_DIR_ENV, str(server))
+    assert (await _add(request_id="evt-1")).startswith("queued for background extraction")
+    out = await _m.add(user_message="changed", assistant_message="a", user_id=UID,
+                       request_id="evt-1")
+    assert out == f"stored 1 new memories for user={UID}"
+    _m.add_memories.assert_awaited_once()
+    assert len(_pending(server)) == 1
+
+
 async def test_queued_job_replays_exactly_the_sync_call(server, monkeypatch):
     provenance = {"context": "earlier turns", "request_id": "evt-9", "source_id": "discord:1",
                   "source_message_ids": ["discord:2"], "source_timestamp": "2026-01-01T00:00:00+09:00",
@@ -359,3 +588,40 @@ async def test_queued_job_replays_exactly_the_sync_call(server, monkeypatch):
 
     assert replay.await_args.args == sync_call.args
     assert replay.await_args.kwargs == sync_call.kwargs
+
+
+# ---------------------------------------------------------------------------
+# legacy ingest duplicate guard
+# ---------------------------------------------------------------------------
+
+
+async def test_legacy_failed_insert_does_not_block_a_retry_of_the_same_fact(monkeypatch):
+    from collections import OrderedDict
+    from unittest.mock import MagicMock
+
+    import config
+    from services.mem0 import ingest
+
+    if not hasattr(ingest, "_release_insert"):
+        pytest.skip("alpha ingest is active; the guard lives in the legacy path")
+    facts = [{"speaker": "self", "text": "fact for the guard test", "importance": 4,
+              "category": "personal", "subcategory": "", "tags": []}]
+    mem = MagicMock()
+    mem.add.side_effect = [RuntimeError("store busy"), {"results": [{"id": "abc"}]}]
+    monkeypatch.setattr(ingest, "_INSERT_SEEN", OrderedDict())
+    monkeypatch.setattr(ingest, "_get_mem0", lambda: mem)
+    monkeypatch.setattr(ingest, "_refresh_mem0_client_token", lambda *_a, **_k: None)
+    monkeypatch.setattr(ingest, "ensure_valid_token", AsyncMock())
+    monkeypatch.setattr(ingest, "search_memories", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ingest, "extract_full_signals",
+                        AsyncMock(return_value={"facts": facts, "relations": []}))
+    monkeypatch.setattr(config, "MEM0_GATE_ENABLED", True)
+    monkeypatch.setattr(config, "MEM0_GATE_MIN_IMPORTANCE", 3)
+    monkeypatch.setattr(config, "MEM0_CLIENT_DEDUP_ENABLED", False)
+    monkeypatch.setattr(config, "MEM0_INGEST_HASH_DEDUP", True)
+
+    for _ in range(2):
+        await ingest.add_memories(user_text="u", assistant_text="a", user_id=UID)
+
+    assert mem.add.call_count == 2, "the retry was skipped as an in-flight duplicate"
+    assert ingest._fact_key(UID, "fact for the guard test") in ingest._INSERT_SEEN
