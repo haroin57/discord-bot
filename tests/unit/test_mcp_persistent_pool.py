@@ -16,7 +16,9 @@ from contextlib import AsyncExitStack, asynccontextmanager
 import anyio
 import pytest
 from mcp.server.fastmcp import FastMCP
+from mcp.shared.exceptions import McpError
 from mcp.shared.memory import create_client_server_memory_streams
+from mcp.types import CONNECTION_CLOSED, ErrorData
 
 from bot_pipeline.runtime import RuntimeResources
 from services.claude_api import entry, mcp_client, tool_concurrency
@@ -48,6 +50,7 @@ class _Recorder:
         self.calls = 0
         self.registry = mcp_client._KeptServers()
         self.registered: list[asyncio.Task] = []
+        self.slow_started = asyncio.Event()
 
 
 def _task_name() -> str:
@@ -68,6 +71,7 @@ def _fake_server(rec: _Recorder):
 
     @server.tool()
     async def slow(seconds: float) -> str:
+        rec.slow_started.set()
         await anyio.sleep(seconds)
         return "done"
 
@@ -109,6 +113,7 @@ async def rec(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(mcp_client, "_kept_servers", recorder.registry)
     monkeypatch.setattr(mcp_client, "_kept_task_registrar", recorder.registered.append)
     monkeypatch.setattr(mcp_client, "_memory_use", lambda: None)
+    monkeypatch.setattr(mcp_client, "_memory_log", mcp_client._LogLimiter(60.0))
     for name in (
         "MCP_OWNER_TASKS", "MCP_LAZY_STATIC_SPAWN", "MCP_POOL_PERSIST",
         "MCP_POOL_PERSIST_KEYS", "MCP_POOL_IDLE_TTL_S", "MCP_POOL_MAX_STDIO",
@@ -321,13 +326,21 @@ async def test_cancelled_or_timed_out_call_is_not_kept(
             stack=stack, available_configs={"x-scraper": _stdio("x-scraper")},
             persist=True,
         )
-        call = pool.call_tool("mcp__x-scraper__slow", {"seconds": 30})
+        # The deadline is armed only once the tool call is running on the
+        # server, so neither path can end the call while it is still spawning.
+        deadline = asyncio.timeout(None)
+
+        async def bounded() -> str:
+            async with deadline:
+                return await pool.call_tool("mcp__x-scraper__slow", {"seconds": 30})
+
+        task = asyncio.create_task(bounded())
+        await asyncio.wait_for(rec.slow_started.wait(), 5)
         if how == "timeout":
+            deadline.reschedule(asyncio.get_running_loop().time())
             with pytest.raises(TimeoutError):
-                await asyncio.wait_for(call, 0.2)
+                await task
         else:
-            task = asyncio.create_task(call)
-            await asyncio.sleep(0.2)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -348,7 +361,7 @@ async def test_transport_error_is_not_kept_and_not_retried(rec: _Recorder) -> No
             raise anyio.ClosedResourceError
 
         pool.handles["x-scraper"].session.call_tool = broken
-        with pytest.raises(anyio.ClosedResourceError):
+        with pytest.raises(RuntimeError, match=r"'x-scraper' lost its connection"):
             await pool.call_tool("mcp__x-scraper__search_x", {"text": "b"})
 
     assert rec.calls == 1
@@ -366,6 +379,65 @@ async def test_exited_child_is_not_lent(rec: _Recorder) -> None:
     await _until(lambda: rec.exited_in)
     assert rec.exited_in == ["mcp-owner:x-scraper"]
     assert _kept(rec) == {"x-scraper"}
+
+
+async def test_borrowed_server_that_exits_mid_turn_is_replaced(rec: _Recorder) -> None:
+    configs = {"x-scraper": _stdio("x-scraper")}
+    await _turn(configs, "x-scraper")
+    first = rec.processes["x-scraper"]
+    async with AsyncExitStack() as stack:
+        pool = McpPool(stack=stack, available_configs=configs, persist=True)
+        assert await pool.call_tool("mcp__x-scraper__search_x", {"text": "a"}) == "a"
+        first.returncode = 1  # the kept child exits between two calls
+        assert await pool.call_tool("mcp__x-scraper__search_x", {"text": "b"}) == "b"
+
+        assert rec.entered_in == ["mcp-owner:x-scraper"] * 2
+        await _until(lambda: rec.exited_in)  # the dead one closes now
+        assert rec.exited_in == ["mcp-owner:x-scraper"]
+        assert _kept(rec) == set()
+
+    # The fresh server served read-only calls only, so it is kept.
+    assert _kept(rec) == {"x-scraper"}
+    assert rec.processes["x-scraper"] is not first
+
+
+async def test_own_server_whose_child_exits_is_replaced(rec: _Recorder) -> None:
+    configs = {"x-scraper": _stdio("x-scraper")}
+    async with AsyncExitStack() as stack:
+        pool = McpPool(stack=stack, available_configs=configs, persist=True)
+        assert await pool.call_tool("mcp__x-scraper__search_x", {"text": "a"}) == "a"
+        rec.processes["x-scraper"].returncode = 1
+        assert await pool.call_tool("mcp__x-scraper__search_x", {"text": "b"}) == "b"
+        assert rec.entered_in == ["mcp-owner:x-scraper"] * 2
+
+    # The one whose child exited closed with the turn; the fresh one is kept.
+    assert rec.exited_in == ["mcp-owner:x-scraper"]
+    assert _kept(rec) == {"x-scraper"}
+
+
+async def test_lost_connection_names_the_server_and_spawns_fresh(rec: _Recorder) -> None:
+    configs = {"x-scraper": _stdio("x-scraper", args=["--flag"], env={"API_KEY": "222"})}
+    await _turn(configs, "x-scraper")
+    async with AsyncExitStack() as stack:
+        pool = McpPool(stack=stack, available_configs=configs, persist=True)
+        assert await pool.call_tool("mcp__x-scraper__search_x", {"text": "a"}) == "a"
+
+        async def closed(*_args, **_kwargs):
+            raise McpError(ErrorData(code=CONNECTION_CLOSED, message="Connection closed"))
+
+        pool.handles["x-scraper"].session.call_tool = closed
+        with pytest.raises(RuntimeError) as info:
+            await pool.call_tool("mcp__x-scraper__search_x", {"text": "b"})
+        # Name and error type only: no command line, no env.
+        assert str(info.value) == (
+            "MCP server 'x-scraper' lost its connection during the call "
+            "(McpError); the call was not retried"
+        )
+        assert await pool.call_tool("mcp__x-scraper__search_x", {"text": "c"}) == "c"
+        assert len(rec.entered_in) == 2
+
+    await _until(lambda: len(rec.exited_in) == 2)
+    assert _kept(rec) == set()  # a call failed: nothing is kept past the turn
 
 
 async def test_kept_server_without_ping_answer_is_replaced(
@@ -559,6 +631,23 @@ async def test_memory_pressure_closes_idle_kept_stdio(
     monkeypatch.setattr(mcp_client, "_memory_use", lambda: (0.8, "current"))
     rec.registry.give_back(kept, used=True, keep=True, reason="test")
     assert _kept(rec) == {"brave-search"}
+
+
+async def test_memory_log_is_rate_limited(
+    rec: _Recorder, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(mcp_client, "_memory_use", lambda: (0.9, "anon"))
+    with caplog.at_level(logging.INFO, logger=mcp_client.log.name):
+        assert all(mcp_client._memory_blocks_keeping("x") for _ in range(3))
+        lines = [r.getMessage() for r in caplog.records if "memory.high" in r.getMessage()]
+        assert len(lines) == 1
+        assert lines[0].endswith("; x (0 similar lines skipped since the last one)")
+
+        mcp_client._memory_log.last = time.monotonic() - 61  # a minute later
+        assert mcp_client._memory_blocks_keeping("y")
+    lines = [r.getMessage() for r in caplog.records if "memory.high" in r.getMessage()]
+    assert len(lines) == 2
+    assert lines[1].endswith("; y (2 similar lines skipped since the last one)")
 
 
 def test_memory_use_reads_cgroup_v2(tmp_path) -> None:

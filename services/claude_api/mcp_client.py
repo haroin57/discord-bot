@@ -26,7 +26,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import anyio
 from mcp import ClientSession
+from mcp.shared.exceptions import McpError
+from mcp.types import CONNECTION_CLOSED
 
 from services.claude_api.mcp_transport import ProcessObserver, managed_stdio_client
 from services.claude_api.subprocess_runner import (
@@ -581,7 +584,11 @@ class _ServerOwner:
     @property
     def failed(self) -> bool:
         """The server never started, or its owner already ended (a transport
-        crash or child exit after ``ready``): its handle must not be used."""
+        crash or child exit after ``ready``): its handle must not be used.
+        A captured stdio child that exited counts too: the task stays alive
+        until stopped, but the session can no longer answer."""
+        if self.process is not None and self.process.returncode is not None:
+            return True
         return self.task.done() or (
             self.ready.done()
             and (self.ready.cancelled() or self.ready.exception() is not None)
@@ -773,18 +780,46 @@ def _memory_use(
     return used / limit, kind
 
 
+class _LogLimiter:
+    """At most one line per ``interval_s``; counts the lines it held back."""
+
+    def __init__(self, interval_s: float) -> None:
+        self.interval_s = interval_s
+        self.last: float | None = None
+        self.held_back = 0
+
+    def admit(self) -> int | None:
+        """None to skip this line, else how many were skipped before it."""
+        now = time.monotonic()
+        if self.last is not None and now - self.last < self.interval_s:
+            self.held_back += 1
+            return None
+        held_back, self.held_back, self.last = self.held_back, 0, now
+        return held_back
+
+
+# Every borrow and give-back re-checks memory, so under pressure the line
+# would repeat on every turn.
+_memory_log = _LogLimiter(60.0)
+
+
 def _memory_blocks_keeping(action: str) -> bool:
-    """True above 75% of ``memory.high``; logs the share and ``action``."""
+    """True above 75% of ``memory.high``; logs the share and ``action``
+    (at most once a minute)."""
     use = _memory_use()
     if use is None or use[0] <= _MEMORY_HIGH_FRACTION:
         return False
-    log.info(
-        "MCP pool: memory %s at %.0f%% of memory.high (limit %d%%); %s",
-        use[1],
-        use[0] * 100,
-        int(_MEMORY_HIGH_FRACTION * 100),
-        action,
-    )
+    held_back = _memory_log.admit()
+    if held_back is not None:
+        log.info(
+            "MCP pool: memory %s at %.0f%% of memory.high (limit %d%%); %s"
+            " (%d similar lines skipped since the last one)",
+            use[1],
+            use[0] * 100,
+            int(_MEMORY_HIGH_FRACTION * 100),
+            action,
+            held_back,
+        )
     return True
 
 
@@ -1072,13 +1107,21 @@ class McpPool:
         server that did not start rather than a slow tool.
         """
         if name in self.handles:
-            owner = self._owners.get(name)
-            if owner is None or not owner.failed:
-                return self.handles[name]
-            # Its owner ended after the server was ready: never hand out the
-            # dead session again; the next call spawns a fresh one.
-            log.warning("MCP server %s stopped during the turn; spawning it again", name)
-            del self.handles[name]
+            kept = self._borrowed.get(name)
+            if kept is not None and not kept.alive():
+                # A borrowed server whose owner ended or whose child exited
+                # is treated like a failed owner of this turn.
+                self._drop_borrowed(name, "server exited")
+            else:
+                owner = self._owners.get(name)
+                if owner is None or not owner.failed:
+                    return self.handles[name]
+                # Its owner ended after the server was ready: never hand out
+                # the dead session again; the next call spawns a fresh one.
+                log.warning(
+                    "MCP server %s stopped during the turn; spawning it again", name
+                )
+                del self.handles[name]
         if not owner_tasks_enabled():
             return await self._ensure_spawned_inline(name, reason)
         owner = self._owners.get(name)
@@ -1180,6 +1223,24 @@ class McpPool:
         self._borrowed[name] = kept
         log.info("MCP reused (kept): %s", name)
         return kept
+
+    def _drop_borrowed(self, name: str, reason: str) -> None:
+        """Stop using a borrowed server for the rest of the turn and close it.
+
+        It leaves the registry, so the next call in this turn spawns fresh.
+        """
+        kept = self._borrowed.pop(name)
+        if self.handles.get(name) is kept.handle:
+            del self.handles[name]
+        log.warning("MCP kept %s stopped during the turn; spawning it again", name)
+        _kept_servers.give_back(kept, used=True, keep=False, reason=reason)
+
+    def _server_lost(self, name: str, handle: McpServerHandle) -> bool:
+        kept = self._borrowed.get(name)
+        if kept is not None and kept.handle is handle:
+            return not kept.alive()
+        owner = self._owners.get(name)
+        return owner is not None and owner.failed
 
     async def _close_owners(self) -> None:
         """Stop every owner and wait until each has unwound in its own task.
@@ -1302,11 +1363,33 @@ class McpPool:
             self._retired.add(server)
         try:
             return await _dispatch_tool_call(handle, tool_name, args)
-        except BaseException:
+        except BaseException as exc:
             # Failed, cancelled or timed out: the session state is unknown, so
             # the server is not kept past this turn. The call is not retried.
             self._retired.add(server)
+            if not isinstance(exc, Exception):
+                raise
+            lost = _connection_lost(exc)
+            if lost or self._server_lost(server, handle):
+                kept = self._borrowed.get(server)
+                if kept is not None and kept.handle is handle:
+                    self._drop_borrowed(server, "connection lost")
+                # Server name and error type only, as for a failed start;
+                # transport errors often carry no text at all.
+                raise RuntimeError(
+                    f"MCP server '{server}' lost its connection during the call "
+                    f"({type(exc).__name__}); the call was not retried"
+                ) from exc
             raise
+
+
+def _connection_lost(exc: Exception) -> bool:
+    """The session's transport is gone (not an error the tool returned)."""
+    if isinstance(
+        exc, (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream)
+    ):
+        return True
+    return isinstance(exc, McpError) and exc.error.code == CONNECTION_CLOSED
 
 
 def kill_orphan_mcp_processes() -> int:
