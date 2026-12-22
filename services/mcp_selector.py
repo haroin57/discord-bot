@@ -62,11 +62,16 @@ _WEB_TRIGGERS = tuple(kw.lower() for kw in (
     # minkabu-fx オーダーブック (注文/建玉の価格帯別分布)。
     "オーダーブック", "orderbook", "order book", "建玉", "売り壁", "買い指値",
     "ショート", "ロング", "踏み上げ", "バタフライ", "板",
-    # Google Maps tier — Places / Geocoding / Directions 系の質問で eager spawn.
+))
+# Google Maps — Places / Geocoding / Directions 系の質問。WEB の語では
+# google-maps を選ばず、この語でだけ WEB 全体（google-maps 込み）を選ぶ
+# （issue #151: WEB の語で毎回 google-maps を起動し、呼ばれていなかった）。
+_MAPS_TRIGGERS = tuple(kw.lower() for kw in (
     "地図", "マップ", "google maps", "googlemaps", "経路", "ルート", "道順",
     "最寄り駅", "近くの", "周辺の", "住所", "緯度", "経度", "ジオコー",
     "places", "directions",
 ))
+_MAPS_SERVER_KEY = "google-maps"
 _HEAVY_TRIGGERS = tuple(kw.lower() for kw in (
     "ブラウズ", "browse", "スクリーンショット", "screenshot",
     "playwright", "puppeteer", "render", "webページを開",
@@ -169,8 +174,12 @@ def pick_mcp_servers(raw_user_text: str, user_id: int | None = None) -> dict:
     """
     text = (raw_user_text or "").lower()
     servers = dict(MCP_SERVERS_BASE)
-    if any(kw in text for kw in _WEB_TRIGGERS):
+    if any(kw in text for kw in _MAPS_TRIGGERS):
         servers.update(MCP_SERVERS_WEB)
+    elif any(kw in text for kw in _WEB_TRIGGERS):
+        servers.update(
+            {k: v for k, v in MCP_SERVERS_WEB.items() if k != _MAPS_SERVER_KEY}
+        )
     if any(kw in text for kw in _HEAVY_TRIGGERS):
         servers.update(MCP_SERVERS_HEAVY)
     if any(kw in text for kw in _MEMORY_TRIGGERS):

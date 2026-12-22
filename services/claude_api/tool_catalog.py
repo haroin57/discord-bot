@@ -127,6 +127,7 @@ def build_advertised_tools(
     user_id: int | None,
     tool_search_enabled: bool,
     agent_tool_schema: dict | None,
+    lazy_static_keys: set[str] | frozenset[str] | None = None,
 ) -> list[dict]:
     """モデルへ広告する tools 配列を組み立てる。
 
@@ -135,15 +136,33 @@ def build_advertised_tools(
     True のとき、先頭に Tool Search Tool、hot set（非 defer）、残り全カタログを
     ``defer_loading: true`` で同梱する。defer 集合は (server, tool名) ソートで
     バイト決定的（prompt cache の prefix 安定性のため）。
+
+    ``lazy_static_keys`` は選択済みだが static schema があるので事前 spawn
+    しなかったサーバー（MCP_LAZY_STATIC_SPAWN、entry 参照）。Tool Search OFF
+    経路ではそれらの tool を live handle ではなく static schema から出す
+    （ツール集合は同じ、文面は dump 版）。None / 空なら従来どおり。
     """
     if restricted:
         return []
 
     if not tool_search_enabled:
+        if lazy_static_keys:
+            # Server-by-server in sorted order (deterministic prefix). A handle
+            # that a call spawned later is ignored for these keys, so a rebuild
+            # within the turn keeps the same text.
+            lazy_tools: list[dict] = []
+            for key in sorted(lazy_static_keys):
+                lazy_tools += static_mcp_tools_to_anthropic([key])
+            mcp_tools = lazy_tools + mcp_tools_to_anthropic({
+                key: handle for key, handle in live_handles.items()
+                if key not in lazy_static_keys
+            })
+        else:
+            mcp_tools = mcp_tools_to_anthropic(live_handles)
         out = (
             builtin_tools_for_api(restricted=False)
             + static_mcp_tools_to_anthropic(always_keys)
-            + mcp_tools_to_anthropic(live_handles)
+            + mcp_tools
         )
         if agent_tool_schema is not None:
             out = out + [agent_tool_schema]

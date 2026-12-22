@@ -27,6 +27,11 @@ _session_timestamps: dict[_SessionKey, float] = {}
 # (channel_id, user_id) -> model id the session was pinned to after a refusal
 # fallback (ADR-0010). Cleared together with the freshness timestamp on reset.
 _session_sticky_model: dict[_SessionKey, str] = {}
+# (channel_id, user_id) -> (last record time, MCP server keys whose tools this
+# session called). MCP_SESSION_KEYS_MAX never evicts those keys (issue #151).
+# Memory only; cleared with the freshness timestamp, and an entry whose turn
+# never recorded a timestamp is dropped one TTL after its last call.
+_session_called_mcp_keys: dict[_SessionKey, tuple[float, set[str]]] = {}
 
 
 def _is_session_fresh(channel_id: int, user_id: "int | None" = None) -> bool:
@@ -57,11 +62,33 @@ def _prune_expired(now: float) -> None:
     for key in [k for k, ts in _session_timestamps.items() if now - ts >= SESSION_TTL_S]:
         del _session_timestamps[key]
         _session_sticky_model.pop(key, None)
+        _session_called_mcp_keys.pop(key, None)
+    for key in [
+        k for k, (touched, _) in _session_called_mcp_keys.items()
+        if k not in _session_timestamps and now - touched >= SESSION_TTL_S
+    ]:
+        del _session_called_mcp_keys[key]
 
 
 def _clear_session_time(channel_id: int, user_id: "int | None" = None) -> None:
     _session_timestamps.pop((channel_id, user_id), None)
     _session_sticky_model.pop((channel_id, user_id), None)
+    _session_called_mcp_keys.pop((channel_id, user_id), None)
+
+
+def _record_called_mcp_key(
+    channel_id: int, user_id: "int | None", server_key: str
+) -> None:
+    """Remember that this session called a tool of ``server_key``."""
+    key = (channel_id, user_id)
+    _, called = _session_called_mcp_keys.get(key, (0.0, set()))
+    called.add(server_key)
+    _session_called_mcp_keys[key] = (time.time(), called)
+
+
+def _called_mcp_keys(channel_id: int, user_id: "int | None" = None) -> set[str]:
+    entry = _session_called_mcp_keys.get((channel_id, user_id))
+    return set(entry[1]) if entry is not None else set()
 
 
 def _get_sticky_model(channel_id: int, user_id: "int | None" = None) -> "str | None":

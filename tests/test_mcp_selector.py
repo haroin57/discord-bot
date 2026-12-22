@@ -120,6 +120,35 @@ def test_case_insensitive_match():
     assert "heavy" in out
 
 
+class TestMapsSplit:
+    """issue #151: a web trigger no longer starts google-maps."""
+
+    @pytest.fixture(autouse=True)
+    def _web_with_maps(self):
+        web = {"web": {"command": "web-cmd"}, "google-maps": {"command": "maps-cmd"}}
+        with patch.object(mcp_selector, "MCP_SERVERS_WEB", web):
+            yield
+
+    def test_web_trigger_excludes_maps(self):
+        out = mcp_selector.pick_mcp_servers("最新ニュースを検索して")
+        assert "web" in out
+        assert "google-maps" not in out
+
+    @pytest.mark.parametrize("text", ["渋谷駅までの経路は？", "近くのカフェを地図で", "directions to the station"])
+    def test_maps_trigger_selects_web_with_maps(self, text):
+        out = mcp_selector.pick_mcp_servers(text)
+        assert {"web", "google-maps"} <= set(out)
+
+    def test_web_and_maps_triggers_select_maps(self):
+        out = mcp_selector.pick_mcp_servers("近くのラーメン屋を検索して")
+        assert {"web", "google-maps"} <= set(out)
+
+    def test_no_trigger_selects_neither(self):
+        out = mcp_selector.pick_mcp_servers("おはよう")
+        assert "web" not in out
+        assert "google-maps" not in out
+
+
 def test_get_mcp_servers_by_keys_filters():
     out = mcp_selector.get_mcp_servers_by_keys(["web", "memory"])
     assert set(out.keys()) == {"web", "memory"}

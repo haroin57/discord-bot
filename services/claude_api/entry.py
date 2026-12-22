@@ -347,6 +347,68 @@ from services.claude_api.image_processor import (
     extract_attached_image_blocks as _extract_attached_image_blocks,
     safe_image_path as _safe_image_path,
 )
+from services.claude_api.mcp_client import (
+    STATIC_MCP_TOOL_SCHEMAS,
+    lazy_static_spawn_enabled,
+)
+from services.claude_api.session_store import (
+    _called_mcp_keys,
+    _record_called_mcp_key,
+)
+
+
+def _eager_mcp_keys(chosen_mcp_cfg: dict[str, dict], always_keys: set[str]) -> list[str]:
+    """Selected servers to spawn before the request (issue #151 A2).
+
+    Always-advertised servers were already lazy. With MCP_LAZY_STATIC_SPAWN
+    every server with a static schema is lazy too: its tools are advertised
+    from that schema and its first call spawns it. Only servers without a
+    static schema stay eager, because their tools are known only from a live
+    ``list_tools``.
+    """
+    lazy_static = lazy_static_spawn_enabled()
+    return [
+        key
+        for key in chosen_mcp_cfg
+        if key not in always_keys
+        and not (lazy_static and key in STATIC_MCP_TOOL_SCHEMAS)
+    ]
+
+
+def _bound_session_mcp_keys(
+    merged: set[str],
+    chosen_mcp_keys: set[str],
+    channel_id: int,
+    user_id: "int | None",
+) -> set[str]:
+    """Cap the session's non-always MCP keys at ``MCP_SESSION_KEYS_MAX``.
+
+    MCP_SESSION_KEYS_MAX (default 10; "0" restores the unbounded merge). Only
+    keys that are not chosen this turn, not always-advertised and never called
+    in this session are evicted, in sorted order.
+    """
+    try:
+        cap = int(os.environ.get("MCP_SESSION_KEYS_MAX", "10"))
+    except ValueError:
+        cap = 10
+    if cap <= 0:
+        return merged
+    excess = len(merged - ALWAYS_ADVERTISED_MCP_KEYS) - cap
+    if excess <= 0:
+        return merged
+    evictable = sorted(
+        merged
+        - ALWAYS_ADVERTISED_MCP_KEYS
+        - chosen_mcp_keys
+        - _called_mcp_keys(channel_id, user_id)
+    )
+    evicted = set(evictable[:excess])
+    if evicted:
+        log.info(
+            "[ch=%d] MCP session keys capped at %d: evict %s",
+            channel_id, cap, sorted(evicted),
+        )
+    return merged - evicted
 
 
 def _resolve_session(
@@ -383,7 +445,12 @@ def _resolve_session(
     # stay valid because every stored key is preserved; new tools are
     # simply added. This avoids the will_resume/resumable mismatch that
     # previously caused complete context loss on MCP tier escalation.
-    merged = stored | chosen_mcp_keys
+    # The merged set is bounded here, where the tools prefix changes anyway;
+    # an evicted key was never called in this session, so this session's
+    # transcript holds no tool_use for it.
+    merged = _bound_session_mcp_keys(
+        stored | chosen_mcp_keys, chosen_mcp_keys, channel_id, user_id
+    )
     info.mcp_server_keys = sorted(merged)
     set_session(channel_id, user_id, info)
     log.info(
@@ -708,15 +775,19 @@ async def call_with_tools(
                         "observation scope stamping failed: %s", type(exc).__name__,
                     )
             pool = McpPool(stack=stack, available_configs=pool_available)
+            lazy_static_keys: set[str] = set()
             if chosen_mcp_cfg:
-                # Always-advertised MCPs (Mem0) are spawned lazily on first
-                # tool_use; everything else is spawned eagerly so its tools
-                # show up in advertised_tools below.
-                eager_keys = [
+                # Always-advertised MCPs (Mem0) and servers with a static
+                # schema are spawned lazily on first tool_use; the rest is
+                # spawned eagerly so its tools show up in advertised_tools.
+                eager_keys = _eager_mcp_keys(
+                    chosen_mcp_cfg, always_advertised_mcp_keys
+                )
+                lazy_static_keys = {
                     key
                     for key in chosen_mcp_cfg
                     if key not in always_advertised_mcp_keys
-                ]
+                } - set(eager_keys)
                 if eager_keys:
                     await pool.spawn_eager(eager_keys)
 
@@ -742,6 +813,7 @@ async def call_with_tools(
                         TOOL_SEARCH_ENABLED and is_tool_search_active()
                     ),
                     agent_tool_schema=_agent_schema,
+                    lazy_static_keys=lazy_static_keys,
                 )
 
             advertised_tools = _build_tools()
@@ -760,6 +832,10 @@ async def call_with_tools(
 
             async def _execute_tool(name: str, args: dict) -> str:
                 if name.startswith("mcp__"):
+                    # Called servers are never evicted by MCP_SESSION_KEYS_MAX.
+                    _parts = name.split("__", 2)
+                    if len(_parts) == 3 and not restricted:
+                        _record_called_mcp_key(channel_id, user_id, _parts[1])
                     return await pool.call_tool(name, args)
                 return await execute_builtin_tool(name, args, tool_ctx)
 
