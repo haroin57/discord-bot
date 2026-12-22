@@ -95,6 +95,10 @@ _SPECS: dict[str, _Spec] = {
     # SNIPPET_CHARS: per-candidate budget, clamped to 400..1300 (1300 = as before).
     "MEM0_RERANK_MAX_CANDIDATES": _Spec(0, int),
     "MEM0_RERANK_SNIPPET_CHARS": _Spec(1300, int),
+    # #151: when the rerank call fails or times out, its fallback keeps only the
+    # candidates within MEM0_RELEVANCE_MAX_DISTANCE (the plain path's gate).
+    # false = the ungated vector-order fallback, as before.
+    "MEM0_RERANK_FAILOPEN_GATED": _Spec(True, _parse_bool),
     "MEM0_HELPER_TIMEOUT_S": _Spec(60.0, float),
     # B2 (#151): budget for each recall-path helper call (rewrite, HyDE,
     # keywords, rerank). Shorter than the host's whole-recall deadline so a

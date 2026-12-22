@@ -124,7 +124,8 @@ def doubles(search, monkeypatch):
                  "MEM0_RERANK_MAX_CANDIDATES", "MEM0_RERANK_SNIPPET_CHARS",
                  "MEM0_QUERY_VARIANTS_MAX", "MEM0_RECALL_HELPER_TIMEOUT_S",
                  "MEM0_RECALL_THREADS", "MEM0_HYBRID_ENABLED", "MEM0_PREWARM_OVERLAP_ENABLED",
-                 "MEM0_QUERY_EMBED_CACHE_TTL_S"):
+                 "MEM0_QUERY_EMBED_CACHE_TTL_S", "MEM0_RERANK_FAILOPEN_GATED",
+                 "MEM0_RELEVANCE_MAX_DISTANCE", "MEM0_HELPER_TIMEOUT_S"):
         monkeypatch.delenv(name, raising=False)
     return d
 
@@ -650,3 +651,67 @@ async def test_rerank_snippet_budget_is_clamped(search, doubles, monkeypatch, ch
     (snippet,) = _candidates(doubles.prompts["search.rerank"])
     # head + middle + tail windows of min(300, (budget - 6) // 3) chars, two " … ".
     assert len(snippet) == 3 * min(300, (budget - 6) // 3) + 6 <= budget
+
+
+# ---------------------------------------------------------------------------
+# 7. The rerank fail-open goes through the plain path's distance gate
+# ---------------------------------------------------------------------------
+_MIXED = [("far", 1.5), ("near", 0.3), ("farther", 1.9), ("mid", 0.9)]  # gate: 1.2
+
+
+def _mixed_rows() -> list[dict]:
+    return [_row(fid, distance) for fid, distance in _MIXED]
+
+
+@pytest.mark.parametrize(("gated", "expected"), [
+    (None, ["near", "mid"]), ("1", ["near", "mid"]), ("0", ["near", "mid", "far"]),
+])
+async def test_rerank_without_an_answer_fails_open_through_the_gate(
+        search, doubles, monkeypatch, gated, expected):
+    if gated is not None:
+        monkeypatch.setenv("MEM0_RERANK_FAILOPEN_GATED", gated)
+    doubles.rerank_top = None  # complete_json returned None
+    picked = await search._rerank_memories(_QUERY, _mixed_rows(), top_k=3)
+    assert [r["id"] for r in picked] == expected
+
+
+@pytest.mark.parametrize(("gated", "expected"), [
+    ("1", ["near", "mid"]), ("0", ["near", "mid", "far"]),
+])
+async def test_rerank_timeout_fails_open_through_the_gate(search, monkeypatch, gated, expected):
+    from llm_mem0 import auth
+
+    class HangingBackend:
+        async def complete(self, **kwargs):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(auth, "get_auth_backend", lambda: HangingBackend())
+    monkeypatch.setenv("MEM0_RECALL_HELPER_TIMEOUT_S", "0.05")
+    monkeypatch.setenv("MEM0_RERANK_FAILOPEN_GATED", gated)
+    picked = await asyncio.wait_for(
+        search._rerank_memories(_QUERY, _mixed_rows(), top_k=3), 5)
+    assert [r["id"] for r in picked] == expected
+
+
+@pytest.mark.parametrize(("gated", "ids", "field"), [
+    ("1", ["m1"], "1/2"), ("0", ["m1", "m2"], "off"),
+])
+async def test_failed_rerank_in_a_recall_is_gated_and_logged(
+        search, doubles, monkeypatch, caplog, gated, ids, field):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    monkeypatch.setenv("MEM0_RERANK_FAILOPEN_GATED", gated)
+    doubles.distance = 1.15  # m1 at 1.15 is inside the 1.2 gate, m2 at 1.25 is not
+    doubles.rerank_top = None
+    result = await search.search_memories_smart(_QUERY, _USER, limit=3)
+    assert [r["id"] for r in result] == ids
+    (line,) = _timing_lines(caplog)
+    assert (line["path"], line["rerank_failopen"], line["rerank_gated"]) == (
+        "rerank", "failed", field)
+    assert line["kept"] == str(len(ids))
+
+
+async def test_successful_rerank_logs_no_fail_open(search, doubles, caplog):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    await search.search_memories_smart(_QUERY, _USER, limit=3)
+    (line,) = _timing_lines(caplog)
+    assert "rerank_failopen" not in line and "rerank_gated" not in line

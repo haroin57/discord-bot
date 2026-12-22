@@ -33,7 +33,8 @@ _TIMING_FIELDS = (
     "path", "total_ms", "pre_ms", "trio_ms", "rewrite_ms", "hyde_ms", "keywords_ms",
     "rewrite_n", "hyde_n", "keywords_n", "rewrite_model", "hyde_model", "keywords_model",
     "get_mem0_ms", "embed_early_ms", "embed_ms", "fanout_ms", "graph_ms",
-    "rerank_ms", "rerank_model", "rerank_in", "rerank_sent", "cheap", "cheap_ms",
+    "rerank_ms", "rerank_model", "rerank_in", "rerank_sent", "rerank_failopen",
+    "rerank_gated", "cheap", "cheap_ms",
     "core", "core_ms", "queries", "kept", "best_distance", "query_len",
 )
 
@@ -811,12 +812,10 @@ async def _rerank_memories(query: str, memories: list[dict], top_k: int = 5) -> 
         model=settings.MEM0_RERANK_MODEL,
         max_tokens=settings.MEM0_RERANK_MAX_TOKENS,
         caller="search.rerank",
-        # On timeout this fails open to memories[:top_k] in boosted vector
-        # order, without the plain path's distance gate.
         timeout_s=_recall_helper_timeout(),
     )
     if not isinstance(data, dict) or not isinstance(data.get("top"), list):
-        return pool[:top_k]
+        return _rerank_fail_open(pool, top_k, "failed")
     picked = []
     seen = set()
     for idx in data["top"]:
@@ -824,6 +823,23 @@ async def _rerank_memories(query: str, memories: list[dict], top_k: int = 5) -> 
             seen.add(idx)
             picked.append(pool[idx - 1])
     return picked[:top_k]
+
+
+def _rerank_fail_open(pool: list[dict], top_k: int, reason: str) -> list[dict]:
+    """The rerank gave no usable answer: return vector-order candidates.
+
+    Rerank-path candidates were fetched without the distance pre-filter, so
+    by default (MEM0_RERANK_FAILOPEN_GATED) the fallback applies the plain
+    path's MEM0_RELEVANCE_MAX_DISTANCE gate before truncating. Off = the
+    ungated ``pool[:top_k]`` of before #151.
+    """
+    if not settings.MEM0_RERANK_FAILOPEN_GATED:
+        _timing_set(rerank_failopen=reason, rerank_gated="off")
+        return pool[:top_k]
+    max_distance = settings.MEM0_RELEVANCE_MAX_DISTANCE
+    gated = [r for r in pool if _distance(r) is None or _distance(r) <= max_distance]
+    _timing_set(rerank_failopen=reason, rerank_gated=f"{len(gated)}/{len(pool)}")
+    return gated[:top_k]
 
 
 def _rerank_snippet_chars() -> int:
