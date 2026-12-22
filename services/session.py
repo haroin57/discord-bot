@@ -644,9 +644,16 @@ def _tail_jsonl(
     except OSError:
         return []
 
-    lines = text.splitlines()
+    # Split on "\n" only. Rows are written with ensure_ascii=False, and
+    # str.splitlines() also breaks on U+2028/U+2029/U+0085 etc., which cut such
+    # a row into unparseable fragments and dropped it from replay. A CRLF "\r"
+    # is removed by the per-line strip() below.
+    lines = text.split("\n")
     if lines and not reached_bof:
         lines = lines[1:]
+    # No trailing newline: the last line may still be being appended by
+    # another task. It is kept when it parses, dropped quietly when it does not.
+    torn_tail = not text.endswith("\n")
 
     cutoff_dt = None
     if max_age_days is not None:
@@ -658,14 +665,17 @@ def _tail_jsonl(
     # Parse newest rows first. Structured tool transcripts can dwarf the
     # display text; parsing rows we would immediately discard doubles that
     # CPU/allocation cost on every replay. Restore chronological order below.
-    for line in reversed(lines):
+    for index, line in enumerate(reversed(lines)):
         line = line.strip()
         if not line:
             continue
         try:
             entry = json.loads(line)
         except json.JSONDecodeError as e:
-            log.warning("Skipping corrupted JSONL line in %s: %s", path, e)
+            if index == 0 and torn_tail:
+                log.debug("Dropping incomplete last JSONL line in %s: %s", path, e)
+            else:
+                log.warning("Skipping corrupted JSONL line in %s: %s", path, e)
             continue
         if entry.get("role") in ("user", "assistant"):
             if cutoff_dt is not None:
