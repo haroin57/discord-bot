@@ -1515,7 +1515,9 @@ async def test_inherited_batch_work_rejects_ambiguous_metadata_before_provider(
         tmp_path,
         10,
         worker_id="ambiguous-owner",
-        lease_seconds=0.1,
+        # Must still be held at the retry_batch below; nothing here waits for
+        # it to expire, so 0.1 s of real time only made a slow runner fail.
+        lease_seconds=5.0,
     )
     assert claimed is not None
     list(claimed)
@@ -2054,8 +2056,11 @@ async def test_replay_heartbeat_prevents_reclaim_during_provider_call(
             await release.wait()
             return {"kept": 1}
 
-    monkeypatch.setattr(replay, "REPLAY_WORK_LEASE_SECONDS", 0.03)
-    monkeypatch.setattr(replay, "REPLAY_WORK_HEARTBEAT_INTERVAL", 0.005)
+    # Real time, like the projection heartbeat test above: a 30 ms lease was
+    # lost whenever a loaded runner delayed one renewal by 30 ms. The wait
+    # below still outlasts the lease.
+    monkeypatch.setattr(replay, "REPLAY_WORK_LEASE_SECONDS", 0.6)
+    monkeypatch.setattr(replay, "REPLAY_WORK_HEARTBEAT_INTERVAL", 0.05)
     monkeypatch.setattr(integrity, "get_application_service", lambda: SlowService())
     monkeypatch.setattr(
         "services.mem0.history_index.get_lines_since",
@@ -2069,8 +2074,8 @@ async def test_replay_heartbeat_prevents_reclaim_during_provider_call(
         replay.replay_channel_history(123, "u1", dry_run=False),
     )
     try:
-        await asyncio.wait_for(entered.wait(), timeout=1)
-        await asyncio.sleep(0.08)
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.sleep(0.9)
         competing = await asyncio.to_thread(
             repository.lease_work,
             "replay",
