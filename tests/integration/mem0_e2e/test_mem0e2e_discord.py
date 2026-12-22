@@ -232,3 +232,20 @@ async def test_attachment_turn_is_answered_and_attributed_to_sender(discord, wor
     assert turn.reached
     assert any(value in t for t in await world.texts(ids.haroin))
     assert not any(value in t for t in await world.texts(ids.b0n))
+
+
+# ---------------------------------------------------------------------------
+# Recall knobs (#151)
+# ---------------------------------------------------------------------------
+
+async def test_llm_keyword_helper_can_be_switched_off(discord, world, ids, script, monkeypatch):
+    if not world.alpha:
+        pytest.skip("MEM0_LLM_KEYWORDS_ENABLED (#151) lives in the vendored alpha path")
+    value = mark("KWOFF")
+    await world.add(ids.haroin, f"先輩は {value} という名前の自転車に乗っています。")
+    monkeypatch.setenv("MEM0_LLM_KEYWORDS_ENABLED", "0")
+    turn = await discord.send(ids.haroin, f"かなえ 先輩の自転車 {value} の名前って覚えてる？")
+    assert turn.reached
+    assert script.calls_of("rewrite") and script.calls_of("hyde"), "the rest of the trio still runs"
+    assert not script.calls_of("keywords")
+    assert value in memory_block(turn.prompt)

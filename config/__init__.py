@@ -2022,6 +2022,9 @@ MEM0_DEDUP_DRY_RUN = _bool_env(
     "MEM0_DEDUP_DRY_RUN", False
 )  # P4: dry-run (dropせずログのみ)
 MEM0_SMART_SEARCH = _bool_env("MEM0_SMART_SEARCH", True)  # P3
+# #151 B1: admins get rewrite+rerank on every recall, not only on explicit
+# recall asks. false = admins follow the same recall-intent gate as everyone.
+MEM0_ADMIN_FORCE_LLM_MODE = _bool_env("MEM0_ADMIN_FORCE_LLM_MODE", True)
 # Per-turn auto-recall fan-out. 5 was too thin against ~5k stored memories: a
 # topic spread over several facts (e.g. the日経VI strategy ≈ 6 memories) lost
 # the race for the 5 slots. Admins get a wider window; non-admins stay narrow.

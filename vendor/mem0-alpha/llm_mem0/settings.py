@@ -90,6 +90,11 @@ _SPECS: dict[str, _Spec] = {
     "MEM0_HYDE_MAX_TOKENS": _Spec(200, int),
     "MEM0_KEYWORD_MAX_TOKENS": _Spec(300, int),
     "MEM0_RERANK_MAX_TOKENS": _Spec(400, int),
+    # B1 (#151): rerank prompt size. MAX_CANDIDATES: hand the model only the
+    # top N after the boost sort (never fewer than top_k); 0 = all, as before.
+    # SNIPPET_CHARS: per-candidate budget, clamped to 400..1300 (1300 = as before).
+    "MEM0_RERANK_MAX_CANDIDATES": _Spec(0, int),
+    "MEM0_RERANK_SNIPPET_CHARS": _Spec(1300, int),
     "MEM0_HELPER_TIMEOUT_S": _Spec(60.0, float),
     # B2 (#151): budget for each recall-path helper call (rewrite, HyDE,
     # keywords, rerank). Shorter than the host's whole-recall deadline so a
@@ -144,6 +149,9 @@ _SPECS: dict[str, _Spec] = {
     "MEM0_BM25_LIMIT": _Spec(20, int),
     # HyDE: expand the query with a hypothetical answer before embedding.
     "MEM0_HYDE_ENABLED": _Spec(True, _parse_bool),
+    # B1 (#151): the LLM keyword-extraction helper of the query trio. false =
+    # skip it (the Janome morpho variant still runs). true = as before.
+    "MEM0_LLM_KEYWORDS_ENABLED": _Spec(True, _parse_bool),
     # Hide archived (superseded) rows at retrieval time.
     "MEM0_HIDE_ARCHIVED": _Spec(True, _parse_bool),
     # Episode bundling: group facts sharing an episode id, capped for prompt size.
@@ -209,6 +217,12 @@ _SPECS: dict[str, _Spec] = {
     # function of the cheap confidence read.
     "MEM0_CHEAP_FIRST_ENABLED": _Spec(False, _parse_bool),
     "MEM0_CHEAP_FIRST_ESCALATE_DISTANCE": _Spec(0.75, float),
+    # B1 (#151), both only with MEM0_CHEAP_FIRST_ENABLED. SPECULATIVE: start the
+    # helper trio alongside the cheap read; cancel it when confident, reuse it
+    # on escalation. KEEP_RERANK: the confident path still runs the rerank on
+    # the cheap candidates. false/false = the cheap-first tier as before.
+    "MEM0_CHEAP_FIRST_SPECULATIVE": _Spec(False, _parse_bool),
+    "MEM0_CHEAP_FIRST_KEEP_RERANK": _Spec(False, _parse_bool),
     # One INFO "[MEM0_RECALL_TIMING ...]" line per smart recall with per-stage
     # milliseconds (no query/memory text, no user ids). Log only: results are
     # identical either way. false = no timing record, no line.

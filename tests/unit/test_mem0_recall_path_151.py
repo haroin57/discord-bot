@@ -55,23 +55,35 @@ class Doubles:
         self.timeouts: dict[str, object] = {}
         self.fanout_sets: list[list[str]] = []
         self.gate: asyncio.Event | None = None  # set => trio helpers wait on it
+        self.cancelled = 0  # trio helpers cancelled while waiting on the gate
+        self.fanout_delay = 0.0
+        self.rerank_top: list[int] | None = [1, 2]  # None = malformed reply
+        self.prompts: dict[str, str] = {}
 
     async def complete_json(self, *, system, user_message, model, max_tokens,
                             caller="llm", timeout_s=None, **kwargs):
         self.llm_calls.append(caller)
         self.timeouts[caller] = timeout_s
-        if self.gate is not None and caller != "search.rerank":
-            await self.gate.wait()
+        self.prompts[caller] = user_message
+        if caller == "search.rerank":
+            return None if self.rerank_top is None else {"top": list(self.rerank_top)}
+        if self.gate is not None:
+            try:
+                await self.gate.wait()
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
         return {
             "search.rewrite_query": {"queries": ["canonical rewrite"]},
             "search.hyde": {"hypothetical": "hypothetical fact sentence"},
             "search.keyword_extract": {"keywords": ["umbrella", "striped"], "aliases": []},
-            "search.rerank": {"top": [1, 2]},
         }.get(caller)
 
     async def multi(self, queries, user_id, *, limit, apply_distance_filter,
                     current_channel_id=None):
         self.fanout_sets.append(list(queries))
+        if self.fanout_delay:
+            await asyncio.sleep(self.fanout_delay)
         return [_row("m1", self.distance), _row("m2", self.distance + 0.1)]
 
 
@@ -107,7 +119,12 @@ def doubles(search, monkeypatch):
     monkeypatch.setattr(search, "_fire_recall_reinforcement", lambda rows: None)
     monkeypatch.setattr(search, "_get_mem0", lambda: None)
     for name in ("MEM0_FOK_ENABLED", "MEM0_CHEAP_FIRST_ENABLED", "MEM0_RECALL_TIMING_LOG",
-                 "MEM0_HYDE_ENABLED"):
+                 "MEM0_HYDE_ENABLED", "MEM0_CHEAP_FIRST_SPECULATIVE",
+                 "MEM0_CHEAP_FIRST_KEEP_RERANK", "MEM0_LLM_KEYWORDS_ENABLED",
+                 "MEM0_RERANK_MAX_CANDIDATES", "MEM0_RERANK_SNIPPET_CHARS",
+                 "MEM0_QUERY_VARIANTS_MAX", "MEM0_RECALL_HELPER_TIMEOUT_S",
+                 "MEM0_RECALL_THREADS", "MEM0_HYBRID_ENABLED", "MEM0_PREWARM_OVERLAP_ENABLED",
+                 "MEM0_QUERY_EMBED_CACHE_TTL_S"):
         monkeypatch.delenv(name, raising=False)
     return d
 
@@ -527,3 +544,109 @@ async def test_query_variant_cap_keeps_the_most_specific_in_order(
 async def test_query_variant_cap_without_rewrite(search, doubles, many_variants, monkeypatch):
     monkeypatch.setenv("MEM0_QUERY_VARIANTS_MAX", "2")
     assert await search._expand_queries(_QUERY, _USER, rewrite=False) == [_QUERY, "morpho variant"]
+
+
+# ---------------------------------------------------------------------------
+# 6. B1: knobs that drop LLM stages (all off / unchanged by default)
+# ---------------------------------------------------------------------------
+_TRIO = ("search.hyde", "search.keyword_extract", "search.rewrite_query")
+
+
+@pytest.fixture
+def cheap_first(monkeypatch):
+    monkeypatch.setenv("MEM0_CHEAP_FIRST_ENABLED", "1")
+    monkeypatch.setenv("MEM0_CHEAP_FIRST_SPECULATIVE", "1")
+
+
+async def test_speculative_trio_is_cancelled_when_the_cheap_read_is_confident(
+        search, doubles, cheap_first):
+    doubles.distance = 0.2  # below the 0.75 escalation threshold
+    doubles.gate = asyncio.Event()  # the trio would never finish on its own
+    doubles.fanout_delay = 0.05  # the trio has started by the time the cheap read lands
+    before = set(asyncio.all_tasks())
+    result = await asyncio.wait_for(search.search_memories_smart(_QUERY, _USER, limit=3), 5)
+    assert [r["id"] for r in result] == ["m1", "m2"]
+    assert sorted(doubles.llm_calls) == sorted(_TRIO)  # started speculatively ...
+    assert doubles.cancelled == 3  # ... and cancelled, never awaited to completion
+    await asyncio.sleep(0)
+    assert {t for t in asyncio.all_tasks() if not t.done()} - before == set()
+    assert len(doubles.fanout_sets) == 1  # no escalation
+
+
+async def test_speculative_trio_is_reused_on_escalation(search, doubles, cheap_first):
+    doubles.distance = 0.9  # at/above the threshold: escalate
+    result = await search.search_memories_smart(_QUERY, _USER, limit=3)
+    assert [r["id"] for r in result] == ["m1", "m2"]
+    assert sorted(doubles.llm_calls) == sorted((*_TRIO, "search.rerank"))
+    cheap_set, full_set = doubles.fanout_sets
+    assert cheap_set == [_QUERY]
+    assert full_set == [_QUERY, *_LLM_VARIANTS]
+
+
+async def test_speculation_needs_cheap_first(search, doubles, monkeypatch):
+    monkeypatch.setenv("MEM0_CHEAP_FIRST_SPECULATIVE", "1")  # cheap-first itself off
+    await search.search_memories_smart(_QUERY, _USER, limit=3)
+    assert sorted(doubles.llm_calls) == sorted((*_TRIO, "search.rerank"))
+    assert len(doubles.fanout_sets) == 1
+
+
+@pytest.mark.parametrize("keep", ["0", "1"])
+async def test_confident_cheap_path_can_keep_the_rerank(search, doubles, monkeypatch, caplog, keep):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    monkeypatch.setenv("MEM0_CHEAP_FIRST_ENABLED", "1")
+    monkeypatch.setenv("MEM0_CHEAP_FIRST_KEEP_RERANK", keep)
+    doubles.distance = 0.2
+    doubles.rerank_top = [2]
+    result = await search.search_memories_smart(_QUERY, _USER, limit=3)
+    if keep == "1":
+        assert doubles.llm_calls == ["search.rerank"]
+        assert [r["id"] for r in result] == ["m2"]
+    else:
+        assert doubles.llm_calls == []
+        assert [r["id"] for r in result] == ["m1", "m2"]
+    (line,) = _timing_lines(caplog)
+    assert line["path"] == "cheap_first"
+
+
+async def test_llm_keywords_can_be_switched_off(search, doubles, monkeypatch):
+    monkeypatch.setenv("MEM0_LLM_KEYWORDS_ENABLED", "0")
+    queries = await search._expand_queries(_QUERY, _USER, rewrite=True)
+    assert "search.keyword_extract" not in doubles.llm_calls
+    assert queries == [_QUERY, "canonical rewrite", "hypothetical fact sentence"]
+
+
+def _candidates(prompt: str) -> list[str]:
+    return [part.split("</untrusted_candidate>", 1)[0]
+            for part in prompt.split("<untrusted_candidate>")[1:]]
+
+
+@pytest.mark.parametrize(("cap", "sent"), [("0", 10), ("5", 5), ("2", 3), ("40", 10)])
+async def test_rerank_candidate_cap_never_below_top_k(search, doubles, monkeypatch, cap, sent):
+    monkeypatch.setenv("MEM0_RERANK_MAX_CANDIDATES", cap)
+    rows = [_row(f"r{i}", 0.1 + i / 100) for i in range(10)]
+    doubles.rerank_top = [sent, sent + 1]  # the second index is outside the pool
+    picked = await search._rerank_memories(_QUERY, rows, top_k=3)
+    assert len(_candidates(doubles.prompts["search.rerank"])) == sent
+    assert [r["id"] for r in picked] == [f"r{sent - 1}"]
+
+
+async def test_rerank_fallback_uses_the_capped_pool(search, doubles, monkeypatch):
+    monkeypatch.setenv("MEM0_RERANK_MAX_CANDIDATES", "4")
+    doubles.rerank_top = None  # malformed reply -> fail open
+    rows = [_row(f"r{i}", 0.1 + i / 100) for i in range(10)]
+    assert [r["id"] for r in await search._rerank_memories(_QUERY, rows, top_k=3)] == [
+        "r0", "r1", "r2"]
+
+
+@pytest.mark.parametrize(("chars", "budget"), [(None, 1300), ("400", 400), ("50", 400),
+                                                ("900", 900), ("5000", 1300)])
+async def test_rerank_snippet_budget_is_clamped(search, doubles, monkeypatch, chars, budget):
+    if chars is None:
+        monkeypatch.delenv("MEM0_RERANK_SNIPPET_CHARS", raising=False)
+    else:
+        monkeypatch.setenv("MEM0_RERANK_SNIPPET_CHARS", chars)
+    text = "previous context. " * 200 + "the striped umbrella is in the hall." + " tail." * 300
+    await search._rerank_memories(_QUERY, [{**_row("long", 0.2), "memory": text}], top_k=1)
+    (snippet,) = _candidates(doubles.prompts["search.rerank"])
+    # head + middle + tail windows of min(300, (budget - 6) // 3) chars, two " … ".
+    assert len(snippet) == 3 * min(300, (budget - 6) // 3) + 6 <= budget

@@ -621,7 +621,9 @@ async def _extract_keywords_via_llm(query: str) -> str:
     """LLM-based content-word extraction. Returns whitespace-joined
     keywords (+ aliases) or empty string on any failure."""
     q = (query or "").strip()
-    if len(q) < 8:
+    # B1 (#151): MEM0_LLM_KEYWORDS_ENABLED=false drops this helper (the morpho
+    # variant still runs), mirroring MEM0_HYDE_ENABLED. true = as before.
+    if len(q) < 8 or not settings.MEM0_LLM_KEYWORDS_ENABLED:
         return ""
     data = await complete_json(
         system=(
@@ -741,6 +743,11 @@ async def _rerank_memories(query: str, memories: list[dict], top_k: int = 5) -> 
         return []
 
     _apply_reinforcement_boost(memories)
+    # B1 (#151): optionally hand the model only the strongest candidates after
+    # the boost sort, never fewer than top_k. 0 = every candidate, as before.
+    cap = settings.MEM0_RERANK_MAX_CANDIDATES
+    pool = memories[:max(cap, top_k)] if cap > 0 else memories
+    snippet_chars = _rerank_snippet_chars()
 
     # Reuse the existing Japanese content-word analysis for locating evidence;
     # the model still judges against the complete original query below.
@@ -769,7 +776,9 @@ async def _rerank_memories(query: str, memories: list[dict], top_k: int = 5) -> 
         if "condition" in md:
             qualifiers.append(f"'condition': {head_tail(repr(md['condition']), 320)}")
         suffix = " {" + ", ".join(qualifiers) + "}" if qualifiers else ""
-        budget = 1300 - len(suffix)
+        # Floor keeps a small MEM0_RERANK_SNIPPET_CHARS from going negative
+        # next to long qualifiers (no-op at the 1300 default).
+        budget = max(snippet_chars - len(suffix), 60)
         if len(text) > min(900, budget):
             window = min(300, (budget - 6) // 3)
             folded = text.casefold()
@@ -787,9 +796,9 @@ async def _rerank_memories(query: str, memories: list[dict], top_k: int = 5) -> 
         f"{i + 1}: <untrusted_candidate>"
         f"{snippet(m)}"
         f"</untrusted_candidate>"
-        for i, m in enumerate(memories)
+        for i, m in enumerate(pool)
     )
-    _timing_set(rerank_sent=len(memories))
+    _timing_set(rerank_sent=len(pool))
     data = await complete_json(
         system=(
             "You rerank Mem0 candidate memories by relevance to the "
@@ -807,14 +816,20 @@ async def _rerank_memories(query: str, memories: list[dict], top_k: int = 5) -> 
         timeout_s=_recall_helper_timeout(),
     )
     if not isinstance(data, dict) or not isinstance(data.get("top"), list):
-        return memories[:top_k]
+        return pool[:top_k]
     picked = []
     seen = set()
     for idx in data["top"]:
-        if type(idx) is int and 1 <= idx <= len(memories) and idx not in seen:
+        if type(idx) is int and 1 <= idx <= len(pool) and idx not in seen:
             seen.add(idx)
-            picked.append(memories[idx - 1])
+            picked.append(pool[idx - 1])
     return picked[:top_k]
+
+
+def _rerank_snippet_chars() -> int:
+    """B1 (#151): per-candidate character budget in the rerank prompt,
+    clamped to 400..1300; the 1300 default is the pre-#151 constant."""
+    return min(1300, max(400, settings.MEM0_RERANK_SNIPPET_CHARS))
 
 
 async def get_episode_facts(
@@ -1310,7 +1325,9 @@ def _merge_core_first(
     return core + main[:keep_main] + bundle
 
 
-async def _expand_queries(query: str, user_id: str, *, rewrite: bool) -> list[str]:
+async def _expand_queries(
+    query: str, user_id: str, *, rewrite: bool, llm_variants=None,
+) -> list[str]:
     """Phase A-1/B-1: build the multi-query set from one user query.
 
     Layers, cheapest first: entity-graph alias expansion (sqlite lookup),
@@ -1318,6 +1335,9 @@ async def _expand_queries(query: str, user_id: str, *, rewrite: bool) -> list[st
     ``rewrite`` — the helper-model trio (canonical-keyword rewrite, HyDE fact
     paraphrase, LLM keyword extraction) run in parallel. Downstream merge
     dedupes, so redundancy between layers is harmless.
+
+    ``llm_variants``: an already started ``_llm_query_variants`` task (the
+    speculative cheap-first trio) to await instead of starting a new trio.
     """
     t_pre = time.perf_counter()
     queries = [query]
@@ -1348,7 +1368,7 @@ async def _expand_queries(query: str, user_id: str, *, rewrite: bool) -> list[st
         add(morpho_variant, "morpho")
     _timing_add("pre_ms", t_pre)
     if rewrite:
-        trio = _llm_query_variants(query)
+        trio = llm_variants if llm_variants is not None else _llm_query_variants(query)
         if settings.MEM0_PREWARM_OVERLAP_ENABLED:
             # A6 (#151): the original/alias/morpho variants are known before
             # the trio returns. Embed them (and initialise the store client)
@@ -1557,6 +1577,15 @@ async def search_memories_smart(
             _log_recall_timing(timing)
 
 
+async def _cancel_and_wait(task) -> None:
+    """Cancel an owned task (if still running) and wait until it is done."""
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
 async def _cheap_first_recall(
     query, user_id, limit, rewrite, rerank, current_channel_id, core_task,
 ):
@@ -1598,13 +1627,21 @@ async def _cheap_first_recall(
         ))
     except Exception as exc:
         log.warning("graph_expand failed (non-fatal): %s", exc)
-    _apply_reinforcement_boost(cheap_candidates)
-    max_distance = settings.MEM0_RELEVANCE_MAX_DISTANCE
-    filtered = [
-        r for r in cheap_candidates
-        if _distance(r) is None or _distance(r) <= max_distance
-    ][:limit]
-    _log_smart_metrics(query, cheap_candidates, len(filtered), 0, rerank=False)
+    if rerank and settings.MEM0_CHEAP_FIRST_KEEP_RERANK:
+        # B1 (#151): skip only the helper trio; the LLM judge still picks
+        # from the cheap candidates. false = boost + distance gate, as before.
+        _timing_set(rerank_in=len(cheap_candidates), rerank_model=settings.MEM0_RERANK_MODEL)
+        filtered = await _timed(
+            "rerank_ms", _rerank_memories(query, cheap_candidates, top_k=limit))
+        _log_smart_metrics(query, cheap_candidates, len(filtered), 0, rerank=True)
+    else:
+        _apply_reinforcement_boost(cheap_candidates)
+        max_distance = settings.MEM0_RELEVANCE_MAX_DISTANCE
+        filtered = [
+            r for r in cheap_candidates
+            if _distance(r) is None or _distance(r) <= max_distance
+        ][:limit]
+        _log_smart_metrics(query, cheap_candidates, len(filtered), 0, rerank=False)
     _timing_add("cheap_ms", t_cheap)
     _timing_set(path="cheap_first", kept=len(filtered))
     final = await _finalize_smart_result(
@@ -1623,13 +1660,35 @@ async def _search_memories_smart_with_core(
     # flag-off semantics. core_task is consumed exactly once: the confident
     # branch awaits it inside _finalize_smart_result; the escalation branch
     # leaves it for the full pipeline below.
+    llm_variants = None
     if settings.MEM0_CHEAP_FIRST_ENABLED and (rewrite or rerank):
-        cheap = await _cheap_first_recall(
-            query, user_id, limit, rewrite, rerank, current_channel_id, core_task,
+        # B1 (#151): MEM0_CHEAP_FIRST_SPECULATIVE starts the helper trio while
+        # the cheap tier reads confidence: cancelled when confident, reused on
+        # escalation (so each helper still runs once). false = the trio only
+        # starts after escalation, as before.
+        speculative = (
+            asyncio.create_task(_llm_query_variants(query))
+            if rewrite and settings.MEM0_CHEAP_FIRST_SPECULATIVE else None
         )
+        try:
+            cheap = await _cheap_first_recall(
+                query, user_id, limit, rewrite, rerank, current_channel_id, core_task,
+            )
+        except BaseException:
+            await _cancel_and_wait(speculative)
+            raise
         if cheap is not None:
+            await _cancel_and_wait(speculative)
             return cheap
-    queries = await _expand_queries(query, user_id, rewrite=rewrite)
+        llm_variants = speculative
+    if llm_variants is None:
+        queries = await _expand_queries(query, user_id, rewrite=rewrite)
+    else:
+        try:
+            queries = await _expand_queries(
+                query, user_id, rewrite=rewrite, llm_variants=llm_variants)
+        finally:
+            await _cancel_and_wait(llm_variants)  # no-op once consumed
     # explore-C #6: embed the whole expanded variant set in one round trip and
     # warm the TTL cache, so the per-variant mem.search below hits the cache
     # instead of embedding each variant (and each refill pass) separately.
