@@ -760,6 +760,9 @@ class LiveRenderer:
         self._pump_wake = asyncio.Event()
         self._pump_task: asyncio.Task | None = None
         self._pump_closed = False
+        # Set while no op is queued or running; settle_stream() waits on it.
+        self._pump_idle = asyncio.Event()
+        self._pump_idle.set()
         self._text_generation = 0
         self._cadence = {
             kind: {"renders": 0, "last": 0.0} for kind in ("text", "plan", "scratch")
@@ -819,7 +822,7 @@ class LiveRenderer:
         return ids
 
     # ── content sending ─────────────────────────────────────────────────────
-    async def _send_content(self, text: str | None = None, *, file=None):
+    async def _send_content(self, text: str | None = None, *, file=None, on_sent=None):
         """Send one content message; the first one replies to the user's.
 
         The response is ALWAYS a fresh message (reply for the first chunk,
@@ -829,7 +832,31 @@ class LiveRenderer:
         spinner's OLD timeline slot, so a reply sent mid-generation landed
         above newer messages (haroin, 2026-06-22). The spinner keeps
         running in its own status_msg and is deleted when the turn ends.
+
+        ``on_sent`` records the message synchronously as soon as Discord
+        returns it, before any other await.
         """
+        if self._decoupled:
+            # #151 B9: aclose() may cancel the pump mid-render. The post and
+            # its bookkeeping run in their own task, so a message Discord
+            # created is always recorded even when the caller is cancelled
+            # (it stops waiting at once; aclose never hangs on it).
+            coro = self._post_content(text, file=file, on_sent=on_sent)
+            try:
+                post = self._track_task(coro, name="live_content_post")
+            except RuntimeError:
+                coro.close()
+                m = await self._post_content(text, file=file, on_sent=on_sent)
+            else:
+                m = await asyncio.shield(post)
+        else:
+            m = await self._post_content(text, file=file, on_sent=on_sent)
+        if m is None:
+            return None
+        await self._status.reposition()
+        return m
+
+    async def _post_content(self, text: str | None = None, *, file=None, on_sent=None):
         try:
             if not self._first_reply["done"]:
                 self._first_reply["done"] = True
@@ -852,8 +879,9 @@ class LiveRenderer:
         except discord.errors.HTTPException as exc:
             log.warning("[rid=%s] content send failed: %s", get_request_id(), exc)
             return None
+        if on_sent is not None:
+            on_sent(m)
         await self._register_delivery(m)
-        await self._status.reposition()
         return m
 
     async def _register_delivery(self, m, *, replaces=None) -> None:
@@ -938,10 +966,9 @@ class LiveRenderer:
                     tail_ok = await self._repost_draft_tail(i, result, display_chunks)
                     return landed and tail_ok
             else:
-                sent = await self._send_content(disp)
+                sent = await self._send_content(disp, on_sent=self._draft_msgs.append)
                 if sent is None:
                     return False
-                self._draft_msgs.append(sent)
 
         stale = self._draft_msgs[len(display_chunks) :]
         for message in stale:
@@ -981,13 +1008,12 @@ class LiveRenderer:
         ]
         landed = True
         for offset, disp in enumerate(display_chunks[index + 1 :]):
-            sent = await self._send_content(disp)
+            sent = await self._send_content(disp, on_sent=self._draft_msgs.append)
             if sent is None:
                 landed = False
                 break
             if offset < len(moved):
                 self._reposts.carry(moved[offset], sent)
-            self._draft_msgs.append(sent)
         for old in moved:
             try:
                 await old.delete()
@@ -1198,6 +1224,7 @@ class LiveRenderer:
             }
             self._open_slots[kind] = slot
             self._pump_ops.append(slot)
+            self._pump_idle.clear()
         else:
             slot["args"] = args
         self._wake_pump()
@@ -1207,14 +1234,31 @@ class LiveRenderer:
         if self._pump_closed:
             return
         self._open_slots.pop(kind, None)  # later previews queue behind it
-        self._pump_ops.append({"kind": "barrier", "run": operation})
+        self._pump_ops.append({"kind": "barrier", "for": kind, "run": operation})
+        self._pump_idle.clear()
         self._wake_pump()
 
     def _wake_pump(self) -> None:
         task = self._pump_task
         if task is None or task.done():
-            self._pump_task = self._track_task(self._pump(), name="live_render_pump")
+            coro = self._pump()
+            try:
+                self._pump_task = self._track_task(coro, name="live_render_pump")
+            except RuntimeError:
+                # The runtime is shutting down and refuses new tasks: the turn
+                # is being torn down, so the renderer behaves as closed.
+                coro.close()
+                self._shut_pump_queue()
+                return
         self._pump_wake.set()
+
+    def _shut_pump_queue(self) -> None:
+        self._pump_closed = True
+        for slot in self._open_slots.values():
+            slot["dropped"] = True
+        self._open_slots.clear()
+        self._pump_ops.clear()
+        self._pump_idle.set()
 
     def _preempt_text(self) -> None:
         """A commit or the final render supersedes every queued text preview."""
@@ -1243,36 +1287,76 @@ class LiveRenderer:
         state = {"text": self._acc, "plan": self._plan_state, "scratch": self._scratch_state}
         state[kind]["last_edit"] = now_mono
 
+    def _remove_op(self, index: int) -> dict:
+        op = self._pump_ops[index]
+        del self._pump_ops[index]
+        if self._open_slots.get(op["kind"]) is op:
+            del self._open_slots[op["kind"]]
+        return op
+
+    def _absorb(self, op: dict) -> None:
+        """Keep a skipped preview's label for the finalize right behind it."""
+        if op["kind"] == "plan":
+            self._plan_state["kind"] = op["args"][1]
+        elif op["kind"] == "scratch":
+            self._scratch_state["section"] = op["args"][0]
+
+    def _next_pump_op(self) -> tuple[dict | None, float | None]:
+        """The op to run now, else the seconds until a queued slot is due.
+
+        A slot never renders before its cadence window has passed, and a slot
+        that is not due never holds up a due slot or a finalize behind it.
+        Finalize ops run as soon as they are reached. A not-yet-due preview
+        with a finalize of its kind queued behind it is skipped (the finalize
+        overwrites that message at once) and only its label is kept.
+        """
+        wait: float | None = None
+        index = 0
+        while index < len(self._pump_ops):
+            op = self._pump_ops[index]
+            kind = op["kind"]
+            if kind == "barrier":
+                return self._remove_op(index), None
+            if op["dropped"] or (kind == "text" and op["gen"] != self._text_generation):
+                self._remove_op(index)
+                continue
+            delay = self._cadence_delay(kind)
+            if delay <= 0:
+                return self._remove_op(index), None
+            if any(
+                later["kind"] == "barrier" and later["for"] == kind
+                for later in list(self._pump_ops)[index + 1 :]
+            ):
+                self._absorb(self._remove_op(index))
+                continue
+            wait = delay if wait is None else min(wait, delay)
+            index += 1
+        return None, wait
+
     async def _pump(self) -> None:
         while True:
-            if not self._pump_ops:
-                if self._pump_closed:
-                    return
+            op, delay = self._next_pump_op()
+            if op is None:
+                if not self._pump_ops:
+                    self._pump_idle.set()
+                    if self._pump_closed:
+                        return
+                # Sleep until the earliest slot is due; a newer value, a
+                # finalize, a pre-emption or aclose wakes it early.
                 self._pump_wake.clear()
-                await self._pump_wake.wait()
-                continue
-            op = self._pump_ops[0]
-            kind = op["kind"]
-            # Trailing edge: a slot alone in the queue waits out its cadence
-            # window (woken early by a newer value, a pre-emption or aclose),
-            # then renders its latest value. A slot with work queued behind it
-            # renders at once so it never holds up a finalize or another kind.
-            if kind != "barrier" and not op["dropped"] and len(self._pump_ops) == 1:
-                delay = self._cadence_delay(kind)
-                if delay > 0:
-                    self._pump_wake.clear()
+                if delay is None:
+                    await self._pump_wake.wait()
+                else:
                     try:
                         await asyncio.wait_for(self._pump_wake.wait(), delay)
                     except TimeoutError:
                         pass
-                    continue
-            self._pump_ops.popleft()
-            if self._open_slots.get(kind) is op:
-                del self._open_slots[kind]
+                continue
+            kind = op["kind"]
             try:
                 if kind == "barrier":
                     await op["run"]()
-                elif not op["dropped"]:
+                else:
                     await self._render_slot(op)
             except Exception as exc:
                 log.warning(
@@ -1281,25 +1365,42 @@ class LiveRenderer:
 
     async def _render_slot(self, op: dict) -> None:
         kind = op["kind"]
-        if kind == "text":
-            if op["gen"] != self._text_generation:
-                return
-            await self.render_incremental(op["args"][0], force=True, generation=op["gen"])
-            if op["gen"] == self._text_generation and not self._final_rendered:
-                self._note_render("text")
-        elif kind == "plan":
-            await self._plan_preview_now(*op["args"])
-            self._note_render("plan")
-        else:
-            await self._scratch_preview_now(*op["args"])
-            self._note_render("scratch")
+        try:
+            if kind == "text":
+                await self.render_incremental(
+                    op["args"][0], force=True, generation=op["gen"]
+                )
+            elif kind == "plan":
+                await self._plan_preview_now(*op["args"])
+            else:
+                await self._scratch_preview_now(*op["args"])
+        finally:
+            # Also after a failed render, so a failing call is not retried in
+            # a tight loop. A text preview superseded by a commit or the final
+            # render did not render and starts no window.
+            if kind != "text" or (
+                op["gen"] == self._text_generation and not self._final_rendered
+            ):
+                self._note_render(kind)
 
     async def settle_stream(self) -> None:
-        """The model call is over: drop queued text previews and wait for an
-        in-flight one, so none lands after the publish decision."""
+        """The model call is over: drop every queued preview (text, plan and
+        scratch), then wait for queued finalize ops and an in-flight render
+        (bounded by PUMP_CLOSE_WAIT_S), so none lands after the publish
+        decision."""
         if not self._decoupled:
             return
         self._preempt_text()
+        for slot in self._open_slots.values():
+            slot["dropped"] = True
+        self._open_slots.clear()
+        self._pump_wake.set()
+        try:
+            await asyncio.wait_for(self._pump_idle.wait(), self.PUMP_CLOSE_WAIT_S)
+        except TimeoutError:
+            log.warning(
+                "[rid=%s] live render still in flight at publish", get_request_id()
+            )
         async with self._render_lock:
             pass
 
@@ -1307,7 +1408,9 @@ class LiveRenderer:
         """Stop the pump (idempotent). Queued previews are dropped; queued
         finalize ops still run and an in-flight render finishes (so a posted
         draft is registered), bounded by PUMP_CLOSE_WAIT_S, then the task is
-        cancelled."""
+        cancelled. A content post already on its way to Discord is not
+        cancelled with it: it completes in its own task and is recorded when
+        it lands."""
         self._pump_closed = True
         for slot in self._open_slots.values():
             slot["dropped"] = True
@@ -1324,6 +1427,8 @@ class LiveRenderer:
         if not done:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        self._pump_ops.clear()
+        self._pump_idle.set()
 
     # ── parallel tool-call notice ────────────────────────────────────────────
     async def flush_tool_notice(self) -> None:
