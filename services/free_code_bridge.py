@@ -26,13 +26,24 @@ permission widening (``command_permissions``) is satisfied by the admin context;
 
 from __future__ import annotations
 
-import asyncio
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import Optional
 
 from free_code_commands.runtime import Attribution, CommandRuntime, ShellResult
 from free_code_commands.types import Command, ContentBlock
+from services.claude_api.subprocess_runner import (
+    SubprocessDeadlineExceeded,
+    deadline_after,
+    run_subprocess,
+)
+from services.correlation import get_request_id
+
+log = logging.getLogger(__name__)
+
+# ``!`cmd``` interpolation budget (free-code CLI parity).
+SHELL_TIMEOUT_S = 30.0
 
 # Commit/PR trailers the bot stamps (CLAUDE.md git convention). free-code sources
 # these from getAttributionTexts(); here they are the bot's standard trailers.
@@ -107,6 +118,35 @@ def format_slash_command_loading_metadata(name: str, args: str = "") -> str:
 # ---------------------------------------------------------------------------
 
 
+async def run_shell(command: str, *, cwd: Optional[str] = None) -> ShellResult:
+    """Run ``command`` with ``/bin/sh -c`` (as ``create_subprocess_shell`` did).
+
+    Goes through ``subprocess_runner`` so the shell runs in its own session and
+    a timeout or cancellation terminates and reaps the whole process group,
+    pipeline members included (issue #124). ``CancelledError`` propagates after
+    that cleanup.
+    """
+    try:
+        result = await run_subprocess(
+            ["/bin/sh", "-c", command],
+            deadline=deadline_after(SHELL_TIMEOUT_S),
+            env=os.environ.copy(),
+            cwd=cwd,
+            label="free-code:run_shell",
+        )
+    except SubprocessDeadlineExceeded:
+        log.warning(
+            "free-code run_shell timed out after %ss rid=%s",
+            SHELL_TIMEOUT_S,
+            get_request_id(),
+        )
+        return ShellResult(stdout="", stderr="command timed out", interrupted=True)
+    except Exception as exc:
+        log.exception("free-code run_shell failed rid=%s", get_request_id())
+        return ShellResult(stdout="", stderr=str(exc), interrupted=False)
+    return ShellResult(stdout=result.stdout, stderr=result.stderr, interrupted=False)
+
+
 class BotCommandRuntime(CommandRuntime):
     """``CommandRuntime`` wired to the bot's environment.
 
@@ -122,27 +162,7 @@ class BotCommandRuntime(CommandRuntime):
         )
 
     async def run_shell(self, command: str) -> ShellResult:
-        try:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=self.working_dir,
-            )
-            try:
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
-            except asyncio.TimeoutError:
-                proc.kill()
-                return ShellResult(
-                    stdout="", stderr="command timed out", interrupted=True
-                )
-            return ShellResult(
-                stdout=out.decode("utf-8", "replace"),
-                stderr=err.decode("utf-8", "replace"),
-                interrupted=False,
-            )
-        except Exception as exc:  # pragma: no cover - defensive
-            return ShellResult(stdout="", stderr=str(exc), interrupted=False)
+        return await run_shell(command, cwd=self.working_dir)
 
     async def get_default_branch(self) -> str:
         """Resolve the repo's default branch via ``origin/HEAD`` (fallback master)."""

@@ -34,6 +34,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from services.claude_api.subprocess_runner import (
+    SubprocessDeadlineExceeded,
+    build_allowlisted_env,
+    deadline_after,
+    run_subprocess,
+)
+
 log = logging.getLogger(__name__)
 
 
@@ -89,6 +96,9 @@ _IMAGE_SAVE_KWARGS = {
 
 GLOB_MAX_RESULTS = 1000
 GREP_MAX_RESULTS = 1000
+# rg runs through subprocess_runner: on timeout or cancel its whole process
+# group is terminated and reaped (issue #124).
+GREP_TIMEOUT_S = 30.0
 
 # Default and MAX are separate knobs, mirroring the CLI's
 # BASH_DEFAULT_TIMEOUT_MS / BASH_MAX_TIMEOUT_MS pair. The old code clamped the
@@ -971,14 +981,19 @@ async def _grep_via_rg(
     if glob:
         cmd.extend(["-g", glob])
     cmd.extend(["--", pattern, "."])
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=cwd,
-    )
-    stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
-    out = (stdout or b"").decode("utf-8", errors="replace")
+    try:
+        result = await run_subprocess(
+            cmd,
+            deadline=deadline_after(GREP_TIMEOUT_S),
+            env=build_allowlisted_env(),
+            cwd=cwd,
+            label="grep:rg",
+        )
+    except SubprocessDeadlineExceeded as exc:
+        raise TimeoutError(
+            f"rg timed out after {GREP_TIMEOUT_S:g}s; narrow the pattern or glob"
+        ) from exc
+    out = result.stdout
     lines = out.splitlines()
     if len(lines) > GREP_MAX_RESULTS:
         lines = lines[:GREP_MAX_RESULTS] + [

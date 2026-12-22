@@ -25,6 +25,12 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from services.claude_api.subprocess_runner import (
+    SubprocessDeadlineExceeded,
+    deadline_after,
+    run_subprocess,
+)
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -56,6 +62,38 @@ FWD_LOG_FILE = _LOG_ROOT / "vi_fwd_record.log"
 # ザラ場速報通知は別途 Phase 1B として実装する (2026-06-15 認識訂正)。
 SCHEDULE_HOUR = 18
 SCHEDULE_MINUTE = 0
+
+# サブプロセスの実行上限 (issue #124)。offload の oneshot unit は 1 サイクル
+# (run_vi_check → run_fwd_record) 全体で TimeoutStartSec=480 なので、
+# 合計 300 + 150 = 450s に kill 猶予と起動時間を足しても 480 に収まるようにする。
+# systemd に殺される前にこちらで process group ごと kill → reap → ログを残し、
+# daemon モードでは hang しても次の営業日の tick へ進む。
+VI_CHECK_TIMEOUT_S = 300.0
+FWD_RECORD_TIMEOUT_S = 150.0
+# coreutils timeout(1) と同じ「時間切れ」終了コード
+TIMEOUT_EXIT_CODE = 124
+
+
+async def _run_script(
+    argv: list[str], *, timeout_s: float, label: str
+) -> tuple[int, str, str]:
+    """スクリプトを実行し (exit_code, stdout, stderr) を返す。
+
+    timeout / cancel 時は subprocess_runner が process group ごと kill して
+    reap する。timeout は例外にせず TIMEOUT_EXIT_CODE として返す。
+    """
+    try:
+        result = await run_subprocess(
+            argv,
+            deadline=deadline_after(timeout_s),
+            env=os.environ.copy(),
+            cwd=str(REPO_ROOT),
+            label=label,
+        )
+    except SubprocessDeadlineExceeded:
+        logger.error(f"{label}: timed out after {timeout_s:.0f}s")
+        return TIMEOUT_EXIT_CODE, "", f"timed out after {timeout_s:.0f}s\n"
+    return result.returncode or 0, result.stdout, result.stderr
 
 
 def is_business_day(d: date) -> bool:
@@ -97,20 +135,12 @@ async def run_vi_check() -> int:
         return 127
 
     logger.info("VI signal check: starting (stage=final)")
-    proc = await asyncio.create_subprocess_exec(
-        str(VI_PYTHON),
-        str(VI_SCRIPT),
-        "--stage",
-        "final",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=str(REPO_ROOT),
+    exit_code, stdout_text, stderr_text = await _run_script(
+        [str(VI_PYTHON), str(VI_SCRIPT), "--stage", "final"],
+        timeout_s=VI_CHECK_TIMEOUT_S,
+        label="vi_signal_alert",
     )
-    stdout, stderr = await proc.communicate()
-    exit_code = proc.returncode or 0
     logger.info(f"VI signal check: exit={exit_code}")
-    stdout_text = stdout.decode("utf-8", errors="replace") if stdout else ""
-    stderr_text = stderr.decode("utf-8", errors="replace") if stderr else ""
     if stdout_text:
         logger.info(f"VI signal check stdout:\n{stdout_text}")
     if stderr_text:
@@ -147,18 +177,12 @@ async def run_fwd_record() -> int:
         return 127
 
     logger.info("VI fwd record: starting")
-    proc = await asyncio.create_subprocess_exec(
-        str(VI_PYTHON),
-        str(FWD_SCRIPT),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=str(REPO_ROOT),
+    exit_code, stdout_text, stderr_text = await _run_script(
+        [str(VI_PYTHON), str(FWD_SCRIPT)],
+        timeout_s=FWD_RECORD_TIMEOUT_S,
+        label="vi_fwd_record",
     )
-    stdout, stderr = await proc.communicate()
-    exit_code = proc.returncode or 0
     logger.info(f"VI fwd record: exit={exit_code}")
-    stdout_text = stdout.decode("utf-8", errors="replace") if stdout else ""
-    stderr_text = stderr.decode("utf-8", errors="replace") if stderr else ""
     if stdout_text:
         logger.info(f"VI fwd record stdout:\n{stdout_text}")
     if stderr_text:
