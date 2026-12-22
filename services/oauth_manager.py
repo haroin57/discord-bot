@@ -850,6 +850,19 @@ def _make_nodejs_ssl_context():
     return ctx
 
 
+_nodejs_ssl_context = None
+
+
+def _shared_nodejs_ssl_context():
+    """One TLS context per process. ``create_default_context()`` loads the whole
+    system CA store (~0.85 MiB of native memory per context), so building one
+    per request churned the heap on every turn (#145)."""
+    global _nodejs_ssl_context
+    if _nodejs_ssl_context is None:
+        _nodejs_ssl_context = _make_nodejs_ssl_context()
+    return _nodejs_ssl_context
+
+
 def _make_http_client_with_hook():
     import httpx
     from services.claude_api.attestation import cch_request_hook
@@ -858,8 +871,39 @@ def _make_http_client_with_hook():
         event_hooks={"request": [_sanitize_outgoing_request, cch_request_hook]},
         timeout=600.0,
         http2=True,
-        verify=_make_nodejs_ssl_context(),
+        verify=_shared_nodejs_ssl_context(),
     )
+
+
+# (event loop, client). httpx.AsyncClient binds its pool to the loop it first
+# runs on, so the cache is per loop; in production there is exactly one.
+_shared_http_client: tuple[object, object] | None = None
+
+
+def _get_shared_http_client():
+    """Reuse one pooled AsyncClient for every AsyncAnthropic we build (#145).
+
+    Before this, each turn (plus each auth retry / failover rebuild) built a
+    fresh AsyncClient that nobody closed; its HTTP/2 connection and TLS state
+    stayed registered with the event loop until the server dropped the idle
+    socket. The auth token lives in the AsyncAnthropic headers, not in the
+    transport, so sharing the transport across accounts is safe. A closed
+    client (someone called ``AsyncAnthropic.close()``) or a different loop
+    gets a fresh one; outside a running loop nothing is cached.
+    """
+    global _shared_http_client
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return _make_http_client_with_hook()
+    cached = _shared_http_client
+    if cached is not None:
+        cached_loop, client = cached
+        if cached_loop is loop and not getattr(client, "is_closed", True):
+            return client
+    client = _make_http_client_with_hook()
+    _shared_http_client = (loop, client)
+    return client
 
 
 async def prime_subscriber_session() -> None:
@@ -935,7 +979,8 @@ def make_async_oauth_client(**kwargs):
     kwargs["default_headers"] = _merge_oauth_headers(
         kwargs.pop("default_headers", None)
     )
-    kwargs.setdefault("http_client", _make_http_client_with_hook())
+    if "http_client" not in kwargs:
+        kwargs["http_client"] = _get_shared_http_client()
     return anthropic.AsyncAnthropic(**kwargs)
 
 

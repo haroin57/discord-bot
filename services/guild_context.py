@@ -20,6 +20,7 @@ import sqlite3
 import threading
 import time
 from typing import Any
+import weakref
 
 log = logging.getLogger(__name__)
 
@@ -281,7 +282,11 @@ def render(rows: list[dict], *, visible_channel_ids: set[int], max_chars: int = 
 
 
 _hydrated: dict[tuple[int, int], float] = {}
-_hydrate_locks: dict[int, asyncio.Lock] = {}
+# Weak values: a guild's lock lives only while a backfill holds or waits on it
+# (#145).
+_hydrate_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
 _store_lock = asyncio.Lock()
 
 

@@ -37,7 +37,26 @@ def _is_session_fresh(channel_id: int, user_id: "int | None" = None) -> bool:
 
 
 def _record_session_time(channel_id: int, user_id: "int | None" = None) -> None:
-    _session_timestamps[(channel_id, user_id)] = time.time()
+    now = time.time()
+    _session_timestamps[(channel_id, user_id)] = now
+    _prune_expired(now)
+
+
+def _prune_expired(now: float) -> None:
+    """Drop lapsed freshness entries and the sticky pins that hung off them.
+
+    Freshness was only checked on read, so every (channel, user) pair that
+    ever spoke stayed in both maps for the life of the process (#145). A
+    lapsed entry reads exactly like a missing one (``_is_session_fresh`` and
+    ``_get_sticky_model`` both treat it as absent). Called after the caller's
+    own key is refreshed. A sticky pin with no timestamp at all belongs to a
+    turn still in flight (``entry`` clears the stale timestamp at turn start
+    and records the new one at turn end), so only pins whose timestamp lapsed
+    are dropped.
+    """
+    for key in [k for k, ts in _session_timestamps.items() if now - ts >= SESSION_TTL_S]:
+        del _session_timestamps[key]
+        _session_sticky_model.pop(key, None)
 
 
 def _clear_session_time(channel_id: int, user_id: "int | None" = None) -> None:

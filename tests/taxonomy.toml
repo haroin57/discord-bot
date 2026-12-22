@@ -116,6 +116,7 @@ version = 1
 "test_model_command.py" = "unit"
 "test_oauth_manager.py" = "unit"
 "test_operational_gates.py" = "integration"
+"test_pipeline_memory_soak.py" = "unit"
 "test_prefix_commands.py" = "unit"
 "test_progress.py" = "unit"
 "test_prompt_builder.py" = "unit"

@@ -56,6 +56,14 @@ def touch(user_id: str, channel_id, entity_ids) -> None:
             stalest = sorted(bucket.items(), key=lambda kv: kv[1])[:overflow]
             for eid, _ in stalest:
                 bucket.pop(eid, None)
+        # Drop whole (user, channel) keys whose newest touch has lapsed;
+        # reads only pruned inside a bucket, so the outer map kept every pair
+        # that was ever active (#145).
+        for stale_key in [
+            k for k, b in _buffer.items()
+            if not b or now - max(b.values()) >= _PRIMING_TTL_SEC
+        ]:
+            del _buffer[stale_key]
 
 
 def get_primed_entities(user_id: str, channel_id) -> set[int]:

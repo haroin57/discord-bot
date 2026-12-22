@@ -72,19 +72,21 @@ def _deepseek_client_config() -> "tuple[dict, str] | None":
 
 async def _ask_openai_via_api(question: str) -> str:
     from openai import AsyncOpenAI
-    client = AsyncOpenAI()
-    resp = await client.chat.completions.create(
-        model=SECOND_OPINION_OPENAI_MODEL,
-        messages=[
-            {"role": "system", "content": _SYSTEM},
-            {"role": "user", "content": question},
-        ],
-        # gpt-5 系は reasoning モデルで、既定 effort だと重い相談で 60s を
-        # 超えて timeout していた（2026-07-02 本番ログ）。第二意見用途は
-        # 即答性優先なので effort を下げる。extra_body 経由なので SDK の
-        # バージョンやモデルが非対応でもリクエスト自体は通る。
-        extra_body={"reasoning_effort": SECOND_OPINION_OPENAI_EFFORT},
-    )
+    # async with: close the per-call transport deterministically instead of
+    # leaving it to the SDK's __del__ (#145).
+    async with AsyncOpenAI() as client:
+        resp = await client.chat.completions.create(
+            model=SECOND_OPINION_OPENAI_MODEL,
+            messages=[
+                {"role": "system", "content": _SYSTEM},
+                {"role": "user", "content": question},
+            ],
+            # gpt-5 系は reasoning モデルで、既定 effort だと重い相談で 60s を
+            # 超えて timeout していた（2026-07-02 本番ログ）。第二意見用途は
+            # 即答性優先なので effort を下げる。extra_body 経由なので SDK の
+            # バージョンやモデルが非対応でもリクエスト自体は通る。
+            extra_body={"reasoning_effort": SECOND_OPINION_OPENAI_EFFORT},
+        )
     return (resp.choices[0].message.content or "").strip()
 
 
@@ -146,17 +148,17 @@ _CLI_GUARD = _AGY_GUARD  # 別名（codex でも使う）
 async def _ask_gemini_via_api(question: str) -> str:
     """Gemini 最上位モデルを Google 直 API（従量課金）で叩く。"""
     from openai import AsyncOpenAI
-    client = AsyncOpenAI(
+    async with AsyncOpenAI(
         api_key=_gemini_key(),
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-    )
-    resp = await client.chat.completions.create(
-        model=SECOND_OPINION_GEMINI_MODEL,
-        messages=[
-            {"role": "system", "content": _SYSTEM},
-            {"role": "user", "content": question},
-        ],
-    )
+    ) as client:
+        resp = await client.chat.completions.create(
+            model=SECOND_OPINION_GEMINI_MODEL,
+            messages=[
+                {"role": "system", "content": _SYSTEM},
+                {"role": "user", "content": question},
+            ],
+        )
     return (resp.choices[0].message.content or "").strip()
 
 
@@ -198,14 +200,14 @@ async def _ask_deepseek(question: str) -> str:
     if cfg is None:
         raise RuntimeError("no DeepSeek API key configured")
     kwargs, model = cfg
-    client = AsyncOpenAI(**kwargs)
-    resp = await client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": _SYSTEM},
-            {"role": "user", "content": question},
-        ],
-    )
+    async with AsyncOpenAI(**kwargs) as client:
+        resp = await client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": _SYSTEM},
+                {"role": "user", "content": question},
+            ],
+        )
     return (resp.choices[0].message.content or "").strip()
 
 
