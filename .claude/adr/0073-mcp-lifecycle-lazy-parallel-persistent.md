@@ -52,17 +52,19 @@
 - brave-search の上限 1 は、本番の契約プランの秒間レート制限を確認していない状態での安全側の値。brave-search 同士は並列にならず（他サーバーとは並列）、プランを確認したら `TOOL_PARALLEL_MCP_CAP_BRAVE_SEARCH` で上げる。
 
 ## Decision (追補 2): ターンをまたいだサーバーの持ち越し（`MCP_POOL_PERSIST`、既定 "1"）
-- `McpPool(persist=True)`（entry だけが指定）は、ターン終了時に「今ターン呼んだ・失敗していない・対象の」サーバーの owner を `_kept_servers` に引き渡す。次のターンは spawn の前にそこから借りる。サーバーは引き続き自分の owner タスクにいて、閉じるのは常に `request_stop()` 経由（その owner タスク内で巻き戻る）。
-- 対象: HTTP/SSE のサーバーと、`MCP_POOL_PERSIST_KEYS`（既定 x-scraper, yfj-quote, nikkei-indexes, polymarket, minkabu-fx）の stdio。対象外（設定より優先）: mem0（リクエストごとの観測スコープ）、playwright、利用者ゲート付きの realestate / nature-remo / kanae-alarm / agentic-inbox、`OBS*` の env か `*obs-*` ヘッダーを持つ設定。
-- 貸し出しは1つの key に1つ、同時に1ターンだけ。使用中なら借りずに新しく spawn し、終了時に重複分を閉じる（ターン間で1プロセスを共有しない。以前の分離を保つ）。設定（command・args・env・cwd・URL・ヘッダー全体）の sha256 が違えば借りずに spawn し、古い方を閉じる。貸す前に stdio の子の終了を確認し、`ping`（2 秒）に答えなければ閉じて spawn し直す。
-- 借りるのは `_config_for` を通した後だけ。つまり `available_configs`、`mcp_control` のスナップショット、restricted の空設定がそのまま効き、無効化・対象外のサーバーは貸さない。
-- 呼び出しが例外・キャンセル・タイムアウトで終わったサーバーは、そのターンが終わったら閉じる（ターン内では従来どおり同じ session を使う）。呼び出しの自動リトライはしない。
-- 上限: `MCP_POOL_IDLE_TTL_S`（既定 300）使われなければ閉じる。`MCP_POOL_MAX_STDIO`（既定 2）を超えたら最後に使った時刻が古い stdio から閉じる（HTTP は数えない）。cgroup v2 の `memory.current` が `memory.high` の 75% を超えていればそのターンは何も持ち越さない。読めない（macOS、cgroup v1、`memory.high=max`）ときは情報なしとして持ち越す（上限 2 が効く）。
-- 停止: bot は `set_kept_task_registrar(_runtime_resources.register_task)` を呼ぶ。持ち越した owner タスクは bot の background task になり、`RuntimeResources._close` がキャンセルすると、それぞれ自分のタスクで巻き戻る。登録が拒否されたら（停止開始後）持ち越さない。
+- `McpPool(persist=True)`（entry の `call_with_tools` だけが指定。テストで固定）は、ターン終了時に「今ターン呼んだ・失敗していない・対象の」サーバーの owner を `_kept_servers` に引き渡す。次のターンは spawn の前にそこから借りる。サーバーは引き続き自分の owner タスクにいて、閉じるのは常に `request_stop()` 経由（その owner タスク内で巻き戻る）。
+- 対象は stdio と HTTP で共通の許可リスト1つ: `MCP_POOL_PERSIST_KEYS`（既定 x-scraper, yfj-quote, nikkei-indexes, polymarket, minkabu-fx, brave-search。"" で何も持ち越さない）。リストに無い HTTP サーバーも持ち越さない。対象外（リストより優先）: mem0（リクエストごとの観測スコープ）、playwright、書き込みをする github / inshi-vault、利用者ゲート付きの realestate / nature-remo / kanae-alarm / agentic-inbox、`OBS*` の env か `*obs-*` ヘッダーを持つ設定。
+- 読み取り専用の呼び出しだけを受けたサーバーだけを持ち越す。追補 1 の `CONCURRENCY_SAFE_MCP_TOOLS` に無い呼び出しが1回でもあれば（借りたサーバーでも）、そのターンの終わりに閉じる。例外・キャンセル・タイムアウトで終わった呼び出しも同じ（ターン内では同じ session を使い続け、自動リトライはしない）。追補 1 の limiter で待っただけで実行されなかった呼び出しは pool の状態を変えない。
+- 貸し出しは1つの key に1つ、同時に1ターンだけ。使用中なら借りずに新しく spawn し、終了時に重複分を閉じる（ターン間で1プロセスを共有しない）。設定（command・args・env・cwd・URL・ヘッダー全体）の sha256 が違えば借りずに spawn し、古い方を閉じる。貸す前に stdio の子の終了を確認し、`ping`（2 秒）に答えなければ閉じて spawn し直す。借りるのは `_config_for` を通した後だけなので、`available_configs`・`mcp_control` のスナップショット・restricted の空設定がそのまま効く。
+- 上限: `MCP_POOL_IDLE_TTL_S`（既定 300）使われなければ閉じる。`MCP_POOL_MAX_STDIO`（既定 2）を超えたら最後に使った時刻が古い stdio から閉じる（HTTP は数えない）。
+- メモリ判定: cgroup v2 の `memory.stat` の `anon`（回収できるページキャッシュを含む `memory.current` ではなく無名メモリ。`anon` が読めなければ `memory.current`）が `memory.high` の 75% を超えたら、そのターンは何も持ち越さない。貸し出し・返却のたびにも判定し、超えていれば使われていない stdio の持ち越しをその場で閉じる。止めるたびに INFO で1行（`MCP pool: memory anon at <N>% of memory.high (limit 75%); ...`）。cgroup が読めない（macOS、cgroup v1、`memory.high=max`）ときは判定せずに持ち越す（fail open）。そのときの上限は `MCP_POOL_MAX_STDIO` の個数だけ。
+- 登録と停止: bot は `set_kept_task_registrar(_runtime_resources.register_task)` を呼び、`RuntimeResources(before_cancel=close_kept_servers)` を渡す。registrar が無い呼び出し元（bot 以外・テスト）では何も持ち越さず、登録が拒否されたら（停止開始後）持ち越さない。停止時は受付を閉じてドレインし、新しいタスクを拒否した後、残りをキャンセルする前に持ち越し中のサーバーを `request_stop()` で閉じて巻き戻りを待つ。この待ちは強制キャンセルの時間枠（`SHUTDOWN_FORCE_CLEANUP_TIMEOUT_S`）の中で、超えたら残りと一緒にキャンセルされる。
 - "0" または `MCP_OWNER_TASKS=0` でターンごとの寿命に戻る。
 
 ## Consequences (追補 2)
 - 続けて同じ検索・相場サーバーを呼ぶターンでは spawn（Context の計測では 1 個あたり約 1.8 s）が消え、代わりに ping 1 往復が入る。本番での効果は未計測。
-- 常駐分のメモリ（stdio 最大 2 個 + HTTP 接続）が bot の cgroup に残る。MemoryHigh までの余裕が小さいので、75% 判定と上限 2 で抑える。判定は 75% を超えた後のターンにだけ効き、既に持ち越した分は TTL か LRU で閉じるまで残る。
+- 常駐分のメモリ（stdio 最大 2 個 + HTTP 接続）が bot の cgroup に残る。判定を超えた後も、持ち越し中のものは次の貸し出し・返却か TTL・LRU まで残る。
+- 固まった持ち越しサーバーのコストは、次に借りるターンの ping 待ち 2 秒と spawn し直し。ping に答えるが内部状態が壊れたサーバーは検出できず、呼び出しが失敗したターンの後で閉じる。
+- owner タスクは作ったターンの contextvars のコピー（request id など）を持ったまま、最長 TTL まで生きる。後のターンで借りたサーバーのログには最初のターンの値が付きうる。
 - 長く生きるプロセスは、bot が SIGKILL されたときに取り残される可能性がターン単位より高い（後始末は従来の stdio transport と同じ）。
-- ping に答えるが内部状態が壊れたサーバーは検出できない。呼び出しが失敗したターンの後で閉じる。
+- 未検証: stdio の子プロセスが TTL・LRU・停止で実際に終了し、ゾンビが残らないことは、macOS 上の偽の transport でしか確かめていない。Linux へのデプロイ後に、`MCP pool: keeping <key> for later turns`、`MCP pool: closing kept <key> (<理由>)`、`MCP reused (kept): <key>`、`MCP kept <key> did not answer a ping`、`MCP pool: memory ... of memory.high` の各行と、bot の cgroup 内の MCP 子プロセスの数を見る。

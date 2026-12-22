@@ -658,12 +658,15 @@ async def _wait_owners(owners: list[_ServerOwner]) -> None:
 # entry point) takes part. A kept server still lives in its owner task, and
 # every close goes through request_stop(), so it unwinds in that task.
 
-_DEFAULT_PERSIST_KEYS = "x-scraper,yfj-quote,nikkei-indexes,polymarket,minkabu-fx"
+_DEFAULT_PERSIST_KEYS = (
+    "x-scraper,yfj-quote,nikkei-indexes,polymarket,minkabu-fx,brave-search"
+)
 # Never kept, whatever MCP_POOL_PERSIST_KEYS says: mem0 carries a per-request
-# observation scope, playwright holds a browser, the rest are gated per user.
+# observation scope, playwright holds a browser, github and inshi-vault write,
+# the rest are gated per user.
 _NEVER_PERSIST_KEYS = frozenset({
     "mem0", "playwright", "realestate", "nature-remo", "kanae-alarm",
-    "agentic-inbox",
+    "agentic-inbox", "github", "inshi-vault",
 })
 _KEPT_PING_TIMEOUT_S = 2.0
 _MEMORY_HIGH_FRACTION = 0.75
@@ -676,9 +679,9 @@ def persist_enabled() -> bool:
     return os.environ.get("MCP_POOL_PERSIST", "1") == "1" and owner_tasks_enabled()
 
 
-def _persist_stdio_keys() -> set[str]:
-    # MCP_POOL_PERSIST_KEYS: comma-separated stdio servers that may be kept
-    # (HTTP servers need no entry); "" keeps no stdio server.
+def _persist_keys() -> set[str]:
+    # MCP_POOL_PERSIST_KEYS: comma-separated servers that may be kept, stdio
+    # and HTTP alike; "" keeps none. _NEVER_PERSIST_KEYS always wins.
     raw = os.environ.get("MCP_POOL_PERSIST_KEYS", _DEFAULT_PERSIST_KEYS)
     return {key.strip() for key in raw.split(",") if key.strip()}
 
@@ -712,7 +715,14 @@ def _persist_eligible(name: str, cfg: dict) -> bool:
         return False  # stamped per request (observation scope)
     if any("obs-" in str(key).lower() for key in cfg.get("headers") or {}):
         return False
-    return _is_http(cfg) or name in _persist_stdio_keys()
+    return name in _persist_keys()
+
+
+def _read_only_call(qualified_name: str) -> bool:
+    # Local import: tool_concurrency imports this module.
+    from services.claude_api.tool_concurrency import CONCURRENCY_SAFE_MCP_TOOLS
+
+    return qualified_name in CONCURRENCY_SAFE_MCP_TOOLS
 
 
 def _config_fingerprint(cfg: dict) -> str:
@@ -721,13 +731,16 @@ def _config_fingerprint(cfg: dict) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _memory_pressure(
+def _memory_use(
     proc_cgroup: str = "/proc/self/cgroup", root: str = "/sys/fs/cgroup"
-) -> bool | None:
-    """True when cgroup v2 ``memory.current`` is above 75% of ``memory.high``.
+) -> tuple[float, str] | None:
+    """The cgroup v2 share of ``memory.high`` in use, and what was measured.
 
-    None when unknown: no cgroup v2 (macOS, cgroup v1) or no ``memory.high``
-    limit. Callers then keep servers, bounded by MCP_POOL_MAX_STDIO.
+    Anonymous memory (``anon`` in ``memory.stat``) is measured, because
+    ``memory.current`` also counts page cache the kernel can reclaim. Without
+    a readable ``anon`` it falls back to ``memory.current``. None when unknown:
+    no cgroup v2 (macOS, cgroup v1) or no ``memory.high`` limit. Callers then
+    keep servers, bounded by MCP_POOL_MAX_STDIO.
     """
     try:
         with open(proc_cgroup, encoding="utf-8") as fh:
@@ -740,13 +753,39 @@ def _memory_pressure(
         high = (base / "memory.high").read_text(encoding="utf-8").strip()
         if high == "max":
             return None
-        current = int((base / "memory.current").read_text(encoding="utf-8").strip())
         limit = int(high)
+        used, kind = None, "anon"
+        try:
+            for line in (base / "memory.stat").read_text(encoding="utf-8").splitlines():
+                name, _, value = line.partition(" ")
+                if name == "anon":
+                    used = int(value)
+                    break
+        except (OSError, ValueError):
+            used = None
+        if used is None:
+            used = int((base / "memory.current").read_text(encoding="utf-8").strip())
+            kind = "current"
     except (OSError, ValueError):
         return None
     if limit <= 0:
         return None
-    return current > _MEMORY_HIGH_FRACTION * limit
+    return used / limit, kind
+
+
+def _memory_blocks_keeping(action: str) -> bool:
+    """True above 75% of ``memory.high``; logs the share and ``action``."""
+    use = _memory_use()
+    if use is None or use[0] <= _MEMORY_HIGH_FRACTION:
+        return False
+    log.info(
+        "MCP pool: memory %s at %.0f%% of memory.high (limit %d%%); %s",
+        use[1],
+        use[0] * 100,
+        int(_MEMORY_HIGH_FRACTION * 100),
+        action,
+    )
+    return True
 
 
 _kept_task_registrar: Callable[[asyncio.Task], object] | None = None
@@ -757,9 +796,10 @@ def set_kept_task_registrar(
 ) -> None:
     """Hand the owner task of every kept server to the process's task tracking.
 
-    The bot passes ``RuntimeResources.register_task``: its shutdown cancels the
-    owner tasks and each one unwinds its server in its own task. A registrar
-    that raises (shutdown has started) means the server is not kept.
+    The bot passes ``RuntimeResources.register_task``, so shutdown accounts
+    for the owner tasks; it also closes kept servers before it cancels tasks.
+    Without a registrar nothing is kept, and a registrar that raises (shutdown
+    has started) means the server is not kept.
     """
     global _kept_task_registrar
     _kept_task_registrar = registrar
@@ -821,6 +861,7 @@ class _KeptServers:
             return None
         entry.cancel_timer()
         entry.lent = True
+        self._relieve_memory()
         return entry
 
     def give_back(
@@ -833,8 +874,17 @@ class _KeptServers:
             self._entries.get(entry.key) is entry
         ):
             self._schedule_expiry(entry)
+            self._relieve_memory()
             return
         self._stop(entry, reason if not entry.retired else "retired")
+
+    def _relieve_memory(self) -> None:
+        # Under memory pressure, idle kept stdio servers close now instead of
+        # at their TTL. Lent ones are in use; HTTP ones hold no process.
+        idle = [e for e in self._entries.values() if e.stdio and not e.lent]
+        if idle and _memory_blocks_keeping("closing idle kept stdio servers"):
+            for entry in idle:
+                self._stop(entry, "memory")
 
     def adopt(
         self,
@@ -855,15 +905,14 @@ class _KeptServers:
         entry = _KeptServer(
             key, fingerprint, owner, handle, stdio, last_used=time.monotonic()
         )
-        if not entry.alive():
-            return False
         registrar = _kept_task_registrar
-        if registrar is not None:
-            try:
-                registrar(owner.task)
-            except Exception as exc:
-                log.info("MCP pool: not keeping %s (%s)", key, exc)
-                return False
+        if registrar is None or not entry.alive():
+            return False  # no process task tracking: never outlive the turn
+        try:
+            registrar(owner.task)
+        except Exception as exc:
+            log.info("MCP pool: not keeping %s (%s)", key, exc)
+            return False
         self._entries[key] = entry
 
         def forget(task: asyncio.Task) -> None:
@@ -969,7 +1018,8 @@ class McpPool:
 
     With ``persist`` (and ``MCP_POOL_PERSIST``) the pool first borrows a kept
     server for an eligible key, and at close hands the eligible owners it
-    called over to ``_kept_servers`` instead of stopping them.
+    called, with read-only calls only, over to ``_kept_servers`` instead of
+    stopping them.
     """
 
     stack: AsyncExitStack
@@ -1158,14 +1208,7 @@ class McpPool:
     def _may_keep(self) -> bool:
         if not (self._borrowed or self._called):
             return False
-        if _memory_pressure():
-            log.info(
-                "MCP pool: memory.current above %d%% of memory.high; "
-                "not keeping servers",
-                int(_MEMORY_HIGH_FRACTION * 100),
-            )
-            return False
-        return True
+        return not _memory_blocks_keeping("not keeping this turn's servers")
 
     def _hand_over(self, owner: _ServerOwner) -> bool:
         name = owner.key
@@ -1253,6 +1296,10 @@ class McpPool:
                 "(the advertised schema is out of date)"
             )
         self._called.add(server)
+        if not _read_only_call(qualified_name):
+            # Only servers that served read-only calls (the parallel-safe list)
+            # are kept: a write may leave state behind for the next turn.
+            self._retired.add(server)
         try:
             return await _dispatch_tool_call(handle, tool_name, args)
         except BaseException:

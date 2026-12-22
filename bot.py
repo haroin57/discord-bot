@@ -348,17 +348,19 @@ def _log_task_exception(task: asyncio.Task) -> None:
         )
 
 
+# Kept MCP servers outlive their turn (issue #151 B4). Shutdown closes them
+# before it cancels the remaining tasks. Their owner tasks are registered too,
+# so that cancel still reaches one that has not stopped by then.
+from services.claude_api.mcp_client import close_kept_servers, set_kept_task_registrar
+
 _runtime_resources = RuntimeResources(
     background_tasks=_background_tasks,
     close_browser=lambda: close_browser_daemon(),
     active_tasks=live_job_tasks,
     drain_timeout_s=SHUTDOWN_DRAIN_TIMEOUT_S,
     force_cancel_timeout_s=SHUTDOWN_FORCE_CLEANUP_TIMEOUT_S,
+    before_cancel=close_kept_servers,
 )
-# Kept MCP servers outlive their turn (issue #151 B4). Their owner tasks are
-# registered here, so shutdown cancels them and each unwinds in its own task.
-from services.claude_api.mcp_client import set_kept_task_registrar
-
 set_kept_task_registrar(_runtime_resources.register_task)
 _turn_outbox = TurnOutbox(os.path.join(STATE_DIR, "bot_turn_outbox.json"))
 # Conversation-privacy registry was populated by the removed Work runtime; it

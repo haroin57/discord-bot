@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import Awaitable, Callable
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 
 async def _cancel_and_await(task: asyncio.Task | None) -> None:
@@ -27,9 +30,13 @@ class RuntimeResources:
         active_tasks: Callable[[], list[asyncio.Task]] | None = None,
         drain_timeout_s: float = 0,
         force_cancel_timeout_s: float = 30,
+        before_cancel: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._background_tasks = background_tasks
         self._close_browser = close_browser
+        # Awaited once at shutdown after new tasks are refused and before the
+        # remaining ones are cancelled, within the force-cancel window.
+        self._before_cancel = before_cancel
         self._active_tasks = active_tasks or (lambda: [])
         self._drain_timeout_s = max(0.0, float(drain_timeout_s))
         self._force_cancel_timeout_s = max(0.0, float(force_cancel_timeout_s))
@@ -176,6 +183,19 @@ class RuntimeResources:
             if message_ids is not None:
                 message_ids.clear()
 
+    async def _run_before_cancel(
+        self, before_cancel: Callable[[], Awaitable[None]], deadline: float
+    ) -> None:
+        hook = asyncio.ensure_future(before_cancel())
+        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+        await asyncio.wait({hook}, timeout=remaining)
+        if not hook.done():
+            # Out of time: it is cancelled with the other owned tasks below.
+            self._background_tasks.add(hook)
+            hook.add_done_callback(self._background_tasks.discard)
+        elif not hook.cancelled() and hook.exception() is not None:
+            log.warning("shutdown hook failed: %r", hook.exception())
+
     async def _close(self) -> None:
         current = asyncio.current_task()
         try:
@@ -204,6 +224,8 @@ class RuntimeResources:
             force_deadline = (
                 asyncio.get_running_loop().time() + self._force_cancel_timeout_s
             )
+            if self._before_cancel is not None:
+                await self._run_before_cancel(self._before_cancel, force_deadline)
             while True:
                 active = {
                     task
