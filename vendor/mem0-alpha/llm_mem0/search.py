@@ -1286,7 +1286,18 @@ async def _expand_queries(query: str, user_id: str, *, rewrite: bool) -> list[st
         queries.append(morpho_variant)
     _timing_add("pre_ms", t_pre)
     if rewrite:
-        variants, hyde, llm_keywords = await _llm_query_variants(query)
+        trio = _llm_query_variants(query)
+        if settings.MEM0_PREWARM_OVERLAP_ENABLED:
+            # A6 (#151): the original/alias/morpho variants are known before
+            # the trio returns. Embed them (and initialise the store client)
+            # meanwhile, so the prewarm after expansion only embeds the
+            # LLM-derived variants. The prewarm never raises and does not
+            # touch ``queries``. false = trio first, then one prewarm of all.
+            (variants, hyde, llm_keywords), _ = await asyncio.gather(
+                trio, _timed("embed_early_ms", _prewarm_query_embeddings(list(queries))),
+            )
+        else:
+            variants, hyde, llm_keywords = await trio
         for v in variants:
             if v and v not in queries:
                 queries.append(v)

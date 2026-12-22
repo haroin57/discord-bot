@@ -103,6 +103,11 @@ _SPECS: dict[str, _Spec] = {
     # Output-invariant (deterministic embeddings). 0 disables the whole feature.
     "MEM0_QUERY_EMBED_CACHE_TTL_S": _Spec(60, int),
     "MEM0_QUERY_EMBED_CACHE_MAX": _Spec(256, int),
+    # A6 (#151): with rewrite on, prewarm the variants known before the helper
+    # trio (original/alias/morpho) while the trio runs; the later prewarm then
+    # embeds only the LLM-derived variants. Same vectors, earlier start.
+    # false = one prewarm of the whole set after the trio, as before.
+    "MEM0_PREWARM_OVERLAP_ENABLED": _Spec(True, _parse_bool),
     # DEPRECATED — no longer consulted on the rerank=True path (a cosine gate
     # after an LLM rerank silently killed non-English queries). Declared so
     # env config that sets it still resolves.

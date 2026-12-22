@@ -241,3 +241,139 @@ async def test_timing_line_names_the_path_taken(
     if "MEM0_CHEAP_FIRST_ENABLED" in env:
         assert line["cheap"] == ("confident" if path == "cheap_first" else "escalate")
         assert float(line["cheap_ms"]) >= 0.0
+
+
+# ---------------------------------------------------------------------------
+# 2. A6: embed the known variants while the helper trio runs
+# ---------------------------------------------------------------------------
+_KNOWN = [_QUERY, "alias form", "morpho variant"]
+_LLM_VARIANTS = ["canonical rewrite", "hypothetical fact sentence", "umbrella striped"]
+
+
+class _Emb:
+    def __init__(self, embedding, index):
+        self.embedding = embedding
+        self.index = index
+
+
+class FakeEmbedder:
+    """OpenAI-style embedder that records every batched ``create`` input."""
+
+    def __init__(self):
+        self.inputs: list[list[str]] = []
+        self.config = type("Cfg", (), {"model": "fake-embed", "embedding_dims": 2})()
+        self.client = type("Client", (), {})()
+        self.client.embeddings = type("Api", (), {})()
+        self.client.embeddings.create = self._create
+        self._pass_dimensions_to_api = False
+
+    def _create(self, *, input, model, encoding_format, **kwargs):
+        self.inputs.append(list(input))
+        return type("Resp", (), {"data": [_Emb([float(len(t)), 1.0], i)
+                                          for i, t in enumerate(input)]})()
+
+    def embed(self, text, memory_action=None):
+        self.inputs.append([text])
+        return [float(len(text)), 1.0]
+
+
+@pytest.fixture
+def known_variants(search, doubles, monkeypatch):
+    async def aliases(query, user_id):
+        return ["alias form"]
+
+    monkeypatch.setattr(search, "_expand_query_via_graph", aliases)
+    monkeypatch.setattr(search, "_expand_query_via_morpho", lambda q: "morpho variant")
+    monkeypatch.delenv("MEM0_PREWARM_OVERLAP_ENABLED", raising=False)
+
+
+async def test_early_prewarm_gets_the_known_set_before_the_trio_resolves(
+        search, doubles, known_variants, monkeypatch):
+    doubles.gate = asyncio.Event()  # the trio cannot resolve until this is set
+    seen = []
+
+    async def prewarm(queries):
+        seen.append((list(queries), doubles.gate.is_set()))
+        doubles.gate.set()
+
+    monkeypatch.setattr(search, "_prewarm_query_embeddings", prewarm)
+    queries = await asyncio.wait_for(search._expand_queries(_QUERY, _USER, rewrite=True), 5)
+    assert seen == [(_KNOWN, False)]
+    assert queries == _KNOWN + _LLM_VARIANTS
+
+
+async def test_overlap_flag_does_not_change_the_query_list(
+        search, doubles, known_variants, monkeypatch):
+    on = await search._expand_queries(_QUERY, _USER, rewrite=True)
+    monkeypatch.setenv("MEM0_PREWARM_OVERLAP_ENABLED", "0")
+    off = await search._expand_queries(_QUERY, _USER, rewrite=True)
+    assert on == off == _KNOWN + _LLM_VARIANTS
+
+
+@pytest.mark.parametrize(("overlap", "batches"), [
+    ("1", [_KNOWN, _LLM_VARIANTS]),
+    ("0", [_KNOWN + _LLM_VARIANTS]),
+])
+async def test_real_cache_second_batch_holds_only_llm_variants(
+        search, doubles, known_variants, monkeypatch, overlap, batches):
+    embedder = FakeEmbedder()
+    mem = type("Mem", (), {"embedding_model": embedder})()
+    monkeypatch.setattr(search, "_get_mem0", lambda: mem)
+    monkeypatch.setenv("MEM0_QUERY_EMBED_CACHE_TTL_S", "60")
+    monkeypatch.setenv("MEM0_PREWARM_OVERLAP_ENABLED", overlap)
+    await search.search_memories_smart(_QUERY, _USER, limit=3, rewrite=True, rerank=True)
+    assert embedder.inputs == batches
+    cache = sys.modules["llm_mem0.query_embed_cache"]
+    assert Path(cache.__file__).resolve() == (_VENDOR / "llm_mem0" / "query_embed_cache.py").resolve()
+
+
+async def test_cancelling_mid_trio_leaves_no_pending_task(
+        search, doubles, known_variants, monkeypatch):
+    doubles.gate = asyncio.Event()  # never set
+    started = asyncio.Event()
+
+    async def prewarm(queries):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(search, "_prewarm_query_embeddings", prewarm)
+    before = set(asyncio.all_tasks())
+    task = asyncio.create_task(search._expand_queries(_QUERY, _USER, rewrite=True))
+    await asyncio.wait_for(started.wait(), 5)
+    for _ in range(400):
+        if len(doubles.llm_calls) == 3:
+            break
+        await asyncio.sleep(0.005)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0)
+    leftover = {t for t in asyncio.all_tasks() if not t.done()} - before
+    assert leftover == set()
+
+
+def test_concurrent_cache_install_wraps_embed_once(search, monkeypatch):
+    import threading
+    import time as _time
+
+    cache_mod = importlib.import_module("llm_mem0.query_embed_cache")
+    original_init = cache_mod.QueryEmbeddingCache.__init__
+
+    def slow_init(self, *args, **kwargs):
+        _time.sleep(0.05)  # widen the check-then-set window
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(cache_mod.QueryEmbeddingCache, "__init__", slow_init)
+    embedder = FakeEmbedder()
+    original_embed = embedder.embed
+    mem = type("Mem", (), {"embedding_model": embedder})()
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(cache_mod.install(mem, 60, 16)))
+               for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len({id(r) for r in results}) == 1
+    assert results[0]._orig_embed == original_embed
+    assert embedder.embed == results[0].embed
