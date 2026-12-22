@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -19,13 +20,24 @@ TEST_ROOT = REPO_ROOT / "tests"
 class Lane:
     expression: str
     collect_all_first: bool = False
+    # Extra PYTHONPATH entries (repo-relative), prepended for the pytest run.
+    pythonpath: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ("tests",)
 
+
+# The Mem0 E2E lane runs the vendored Mem0 alpha from this checkout, never a
+# stale copy installed in the interpreter (ADR-0068).
+_MEM0_E2E_PATHS = ("tests/integration/mem0_e2e",)
 
 LANES = {
     "collection-contract": Lane("contract", collect_all_first=True),
     "unit-fast": Lane("unit"),
     "characterization": Lane("characterization"),
-    "integration": Lane("integration"),
+    "integration": Lane("integration and not mem0_e2e and not mem0_live"),
+    "mem0-e2e": Lane("integration and mem0_e2e and not mem0_live",
+                     pythonpath=("vendor/mem0-alpha",), paths=_MEM0_E2E_PATHS),
+    "mem0-e2e-live": Lane("integration and mem0_live",
+                          pythonpath=("vendor/mem0-alpha",), paths=_MEM0_E2E_PATHS),
     "legacy": Lane("legacy"),
     "offline-eval": Lane("eval"),
 }
@@ -42,8 +54,15 @@ def _pytest_command(*args: str) -> list[str]:
     ]
 
 
-def _run(command: list[str]) -> int:
-    completed = subprocess.run(command, cwd=REPO_ROOT, check=False)
+def _run(command: list[str], pythonpath: tuple[str, ...] = ()) -> int:
+    env = None
+    if pythonpath:
+        env = dict(os.environ)
+        entries = [str(REPO_ROOT / entry) for entry in pythonpath]
+        if env.get("PYTHONPATH"):
+            entries.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(entries)
+    completed = subprocess.run(command, cwd=REPO_ROOT, check=False, env=env)
     return completed.returncode
 
 
@@ -75,12 +94,13 @@ def main(argv: list[str] | None = None) -> int:
         if status:
             return status
 
-    selected = ["-q", "-m", lane.expression, str(TEST_ROOT)]
+    selected = ["-q", "-m", lane.expression, *(str(REPO_ROOT / p) for p in lane.paths)]
     if args.workers:
         selected.extend(("-n", args.workers))
     if args.collect_only:
         selected.append("--collect-only")
-    return _run(_pytest_command(*selected))
+    command = _pytest_command(*selected)
+    return _run(command, lane.pythonpath) if lane.pythonpath else _run(command)
 
 
 if __name__ == "__main__":
