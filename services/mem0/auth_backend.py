@@ -23,6 +23,9 @@ backend は bot が既に持つ認証資産を**複製せずに呼ぶだけ**で
 (client.messages.create 前提) を呼んで AttributeError → fail-open "" に
 なっていた。ここでは chat.completions に正しく分岐する(意図的な修正。
 パリティ検証の除外項目として文書化済み)。
+
+complete() は provider エラーを送出する(fail-open しない)。fail-open の
+判断は呼び出し側の stage が持つ — ADR-0064 参照。
 """
 
 from __future__ import annotations
@@ -38,44 +41,53 @@ log = logging.getLogger(__name__)
 # 定数はここに重複させず、フォールバック呼び出し時に client から取る。
 
 
+class Mem0LLMUnavailableError(RuntimeError):
+    """No helper LLM client (OAuth / OpenRouter / OpenCode) is available."""
+
+
 class BotOAuthBackend(AuthBackend):
     """oauth_manager + cli_compat + フォールバックチェーンの注入 backend。"""
 
     async def complete(self, *, system: str, user_message: str,
                        model: str, max_tokens: int) -> str:
+        """1回の helper completion。provider エラーは**握りつぶさず送出**する。
+
+        llm_mem0.llm.complete_text の契約(失敗は例外で retry policy を持つ
+        stage へ伝える)に従う。旧実装は全例外を fail-open で "" にしており、
+        429 の burst が抽出側で truncated_extraction(決定的失敗)に化けて
+        batch が dead-letter に回っていた(issue #115 / ADR-0064)。失敗して
+        も安全な helper(分類・dedup 判定・rerank 等)は complete_json が
+        自分で fail-open する。CancelledError は BaseException なので素通し。
+        """
         # 遅延 import: sys.modules["services.mem0.client"] は flag=1 では
         # client_alpha ファサード。patch("services.mem0.client.
         # get_anthropic_client") がここに効く。
         from services.mem0 import client as client_mod
         llm_client = await client_mod.get_anthropic_client()
         if llm_client is None:
-            return ""
-        try:
-            if hasattr(llm_client, "messages"):
-                # Anthropic 経路 — CLI 指紋 + Extra Usage 課金ルーティング。
-                # system 引数は cli_compat の task_prompt スロット(system[3])
-                # に入り、CLI 身元の system[0..2] は cli_compat が透過付与。
-                from services.mem0.cli_compat import cli_messages_create, extract_text
-                resp = await cli_messages_create(
-                    llm_client, model=model, max_tokens=max_tokens,
-                    user_message=user_message, task_prompt=system,
-                )
-                return extract_text(resp)
-            # OpenAI 互換フォールバック (OpenRouter / OpenCode の DeepSeek)。
-            resp = await llm_client.chat.completions.create(
-                model=client_mod._DEEPSEEK_V4_FLASH,
-                max_tokens=max_tokens,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user_message},
-                ],
+            raise Mem0LLMUnavailableError("no Mem0 helper LLM client available")
+        if hasattr(llm_client, "messages"):
+            # Anthropic 経路 — CLI 指紋 + Extra Usage 課金ルーティング。
+            # system 引数は cli_compat の task_prompt スロット(system[3])
+            # に入り、CLI 身元の system[0..2] は cli_compat が透過付与。
+            from services.mem0.cli_compat import cli_messages_create, extract_text
+            resp = await cli_messages_create(
+                llm_client, model=model, max_tokens=max_tokens,
+                user_message=user_message, task_prompt=system,
             )
-            if getattr(resp, "choices", None):
-                return resp.choices[0].message.content or ""
-            return ""
-        except Exception as exc:
-            log.warning("BotOAuthBackend.complete failed (fail-open): %s", exc)
-            return ""
+            return extract_text(resp)
+        # OpenAI 互換フォールバック (OpenRouter / OpenCode の DeepSeek)。
+        resp = await llm_client.chat.completions.create(
+            model=client_mod._DEEPSEEK_V4_FLASH,
+            max_tokens=max_tokens,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_message},
+            ],
+        )
+        if getattr(resp, "choices", None):
+            return resp.choices[0].message.content or ""
+        return ""
 
     def mem0_llm_config(self, *, model: str) -> dict:
         """mem0 内部 LLM の config ブロック。bot の _build_config が組む
