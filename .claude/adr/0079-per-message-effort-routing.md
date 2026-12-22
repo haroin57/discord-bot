@@ -13,7 +13,8 @@
   4. marker 自体は cache key を壊さない。marker を残した 2 ターン目は cache_read 8178/8178。3 ターン目に 2 個目の marker（high）を足すと 8194。後ろに thinking のない最初の marker を消すと 8209 で全部 read。
   5. thinking block を持つ assistant ターンの前に marker を挿入すると、200 だが thinking が黙って落ち（drop_block）、その後ろの prefix が作り直される（cache_create 15 → 212、モデルが考え直して出力 175 token）。送ったものを送ったとおりに replay しないと、400 ではなく thinking の連続性と cache を失う。
   6. top-level を high → low → high と変えると、3 ターン目の read は 903 以上のうち 530 だけ。3 ターン目も low なら 903 を read。
-- 未確認: beta がない場合・非対応モデルでの 400 の文言、他のモデル、server-side `fallbacks` と marker の併用、日付付き id、長い tool loop。
+  7. claude-opus-4-8（既定の refusal fallback 先）に marker を送ると 400 invalid_request_error。message は `output_config.effort requires a model that supports per-turn effort; this model does not`。marker のない同じ request は 200。
+- 未確認: beta がない場合の 400 の文言、opus-5-5 と opus-4-8 以外のモデル、server-side `fallbacks` と marker の併用、日付付き id、長い tool loop。
 
 ## Decision:
 **判定（`EFFORT_ROUTER_ENABLED`、既定 false）**
@@ -34,17 +35,19 @@
 - ライブのターンは、組み立て中の request の marker を top-level の effort（`/effort` の level か `CLAUDE_EFFORT`）から順にたどり、いま効いている level を求める。求める level（`/effort` > router > top-level）と違うときだけ marker を 1 個置く。router が low でないのに replay の low が効いているときは、top-level に戻す marker になる。
 - 置き場所は `run_agent_loop` が user ターンを足した直後（ContextVar `live_effort_marker`、loop が読んだ時点で消費）。auto-resume・revision・Agent の subagent には付かない。breakpoint は user message にしか付かないので、marker に `cache_control` は付かない。prefix audit は message の `output_config` を hash に含める。
 - 送ってよいのは次の 3 つを満たすときだけ。それ以外の request からは replay の marker も外す。
-  - 主モデルと refusal fallback 先（server-side の `fallbacks` も client 側の再送も同じ履歴を送る）が、すべて対応表の id そのもの（日付 `-YYYYMMDD` は付いてよい）である。
+  - 主モデルと server-side の fallback 先（request の `fallbacks` に書いた先。サーバーは新しい request なしでそちらに切り替えうる）が、すべて対応表の id そのもの（日付 `-YYYYMMDD` は付いてよい）である。
   - fail-safe で止まっていない。
   - `EFFORT_MARKERS_REPLAY` が 0 でない。
-- fail-safe: marker を含む request が 400 で、エラーの message 欄が `^messages\.\d+\.output_config`、または文書にある非対応モデルの文言で始まるとき、そのモデル id だけをプロセス内で止める（WARNING 1 回）。そのうえで marker なしで 1 回だけ再送する。関係のない 400 では止めない。
+- client 側の refusal 再送は別の request なので、この条件に入れない。loop は request ごとに、そのモデルが marker を受けないなら marker を外して送る（`messages_for_model`、`tool_loop.py` からの呼び出し 1 つ）。履歴は変えないので、主モデルに送った marker は送ったとおりに保存される。別モデルでの再送は cache も thinking の連続性もどのみち失う。
+- fail-safe: marker を含む request が 400 で、エラーの message 欄が `^messages\.\d+\.output_config`、または実測 7 の文言で始まるとき、そのモデル id だけをプロセス内で止める（WARNING 1 回）。そのうえで marker なしで 1 回だけ再送する。関係のない 400 では止めない。
 - `/btw` は送れるときは自分の effort に戻す marker を付け、送れないときは marker を外す（保存しない）。
 - INFO ログは router を呼んだか marker を送ったターンだけに出す。中身は `sent`・`marker`・`reason`（routed/forced/restore/in_force/unsendable/previous_turn/checks）・level・文字数・各条件の真偽で、本文は出さない。
-- protected の変更は `tool_loop.py`（marker を足すだけ）と `message_codec.py`（正規化で通すだけ）に絞った。`request_shape.py` と `client.py` は変えていない。この PR の最後の commit で manifest と `PROTECTED_EVIDENCE_DIGEST` を再固定した。兄弟 PR（MCP 読み取りツールの並列実行）も `tool_loop.py` を再固定するので、後からマージする方が manifest の行と digest を計算し直す。
+- protected の変更は `tool_loop.py`（marker を足すのと、モデルごとに外す呼び出し）と `message_codec.py`（正規化で通すだけ）に絞った。`request_shape.py` と `client.py` は変えていない。この PR の最後の commit で manifest と `PROTECTED_EVIDENCE_DIGEST` を再固定した。兄弟 PR（MCP 読み取りツールの並列実行）も `tool_loop.py` を再固定するので、後からマージする方が manifest の行と digest を計算し直す。
 
 ## Consequences:
 - 既定 env では #153 とバイト単位で同じ。router は off、保存済みの marker もないので、system message も行のフィールドも出ない。
-- flag は既定 off のまま。既定の `FABLE_REFUSAL_FALLBACK_MODEL`（claude-opus-4-8、非対応）では marker は 1 個も出ない。使うときは、fallback 先を対応表の id にするか `FABLE_REFUSAL_FALLBACK_ENABLED=0` にする。
+- flag は既定 off のまま。on にすると、主モデルが claude-opus-5-5 なら、refusal fallback 先が既定の claude-opus-4-8 のままでも marker が出る（fallback の設定を変える必要はない）。コード上の既定 `CLAUDE_MODEL`（claude-opus-4-8）は marker を受けない。主モデルが Fable で、server-side の `fallbacks` が Opus 4.8 を指す間も、marker は出ない。
+- refusal で Opus 4.8 に切り替えた再送には marker が付かず、行には主モデルに送った marker が残る。sticky pin で Opus 4.8 が実効モデルの間は送るときに外し、新しい行にも書かない。pin が切れて主モデルに戻ると、保存済みの marker がそのまま replay される。
 - on にしたら最初にターンごとの `cache_read` を見る。次に実測 5 の thinking 落ちを見る（marker の後で cache_create や出力 token が跳ねていないか）。
 - router を off に戻しても、保存済みの marker は replay され続ける（バイトは安定）。次のターンで top-level に戻す marker が 1 個付く。`EFFORT_MARKERS_REPLAY=0` は全部外すので、channel ごとに cache の作り直しが 1 回起き、外した marker の後ろの thinking は落ちうる。
 - 非対応モデルに切り替えたターンは marker なしで送る（モデルが変わると cache はどのみち切れる）。対応モデルに戻ると、保存済みの marker がそのまま戻る。fail-safe はプロセス内だけで、再起動すると marker が戻り、作り直しが 1 回起きる。拒否が続くなら、プロセスとモデルごとに 400 と再送が 1 回ずつ出る。
