@@ -238,11 +238,12 @@ class TestMaybeWaitBeforeRequest:
         assert 0 < sleep_arg <= ratelimit._GAP_WHEN_WARNING_S
 
     async def test_maybe_wait_fallback_sleeps(self):
-        """fallback_percentage > 0 → sleep up to _GAP_WHEN_HARD_S (10 s)."""
+        """status=rejected with fallback_percentage > 0 → sleep up to _GAP_WHEN_HARD_S (10 s)."""
         import time
 
         from services.claude_api import ratelimit
 
+        ratelimit._state.status = "rejected"
         ratelimit._state.fallback_percentage = 0.5
         ratelimit._state.last_request_at = time.time()
 
@@ -251,7 +252,69 @@ class TestMaybeWaitBeforeRequest:
 
         mock_sleep.assert_awaited_once()
         sleep_arg = mock_sleep.await_args.args[0]
-        assert 0 < sleep_arg <= ratelimit._GAP_WHEN_HARD_S
+        assert ratelimit._GAP_WHEN_WARNING_S < sleep_arg <= ratelimit._GAP_WHEN_HARD_S
+
+    async def test_maybe_wait_rejected_without_fallback_uses_warning_gap(self):
+        import time
+
+        from services.claude_api import ratelimit
+
+        ratelimit._state.status = "rejected"
+        ratelimit._state.fallback_percentage = 0.0
+        ratelimit._state.last_request_at = time.time()
+
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            await ratelimit.maybe_wait_before_request()
+
+        mock_sleep.assert_awaited_once()
+        assert 0 < mock_sleep.await_args.args[0] <= ratelimit._GAP_WHEN_WARNING_S
+
+    async def test_maybe_wait_allowed_with_fallback_does_not_sleep(self):
+        """#151: fallback=0.50 on every response while status=allowed is not a throttle."""
+        import time
+
+        from services.claude_api import ratelimit
+
+        ratelimit._state.status = "allowed"
+        ratelimit._state.fallback_percentage = 0.5
+        ratelimit._state.last_request_at = time.time()
+
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            await ratelimit.maybe_wait_before_request()
+
+        mock_sleep.assert_not_called()
+
+    async def test_maybe_wait_allowed_warning_with_fallback_uses_warning_gap(self):
+        import time
+
+        from services.claude_api import ratelimit
+
+        ratelimit._state.status = "allowed_warning"
+        ratelimit._state.fallback_percentage = 0.5
+        ratelimit._state.last_request_at = time.time()
+
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            await ratelimit.maybe_wait_before_request()
+
+        mock_sleep.assert_awaited_once()
+        assert 0 < mock_sleep.await_args.args[0] <= ratelimit._GAP_WHEN_WARNING_S
+
+    async def test_maybe_wait_legacy_flag_restores_fallback_hard_gap(self, monkeypatch):
+        import time
+
+        from services.claude_api import ratelimit
+
+        monkeypatch.setenv("RATELIMIT_PACE_ON_FALLBACK_PCT", "1")
+        ratelimit._state.status = "allowed"
+        ratelimit._state.fallback_percentage = 0.5
+        ratelimit._state.last_request_at = time.time()
+
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            await ratelimit.maybe_wait_before_request()
+
+        mock_sleep.assert_awaited_once()
+        sleep_arg = mock_sleep.await_args.args[0]
+        assert ratelimit._GAP_WHEN_WARNING_S < sleep_arg <= ratelimit._GAP_WHEN_HARD_S
 
     async def test_maybe_wait_elapsed_gap_no_sleep(self):
         """If enough time has already elapsed since last_request_at, no sleep."""
@@ -282,12 +345,30 @@ class TestMaybeWaitBeforeRequest:
 
         assert ratelimit._state.last_request_at >= before
 
-    async def test_maybe_wait_surpassed_threshold_sleeps(self):
-        """seven_d_utilization >= seven_d_surpassed > 0 also triggers the gap."""
+    async def test_maybe_wait_surpassed_threshold_does_not_sleep_when_allowed(self):
+        """#151: the 7-day branch must not add a sleep while status=allowed."""
         import time
 
         from services.claude_api import ratelimit
 
+        ratelimit._state.status = "allowed"
+        ratelimit._state.fallback_percentage = 0.5
+        ratelimit._state.seven_d_utilization = 0.80
+        ratelimit._state.seven_d_surpassed = 0.75
+        ratelimit._state.last_request_at = time.time()
+
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            await ratelimit.maybe_wait_before_request()
+
+        mock_sleep.assert_not_called()
+
+    async def test_maybe_wait_surpassed_threshold_sleeps(self, monkeypatch):
+        """Legacy rule: seven_d_utilization >= seven_d_surpassed > 0 also triggers the gap."""
+        import time
+
+        from services.claude_api import ratelimit
+
+        monkeypatch.setenv("RATELIMIT_PACE_ON_FALLBACK_PCT", "1")
         ratelimit._state.seven_d_utilization = 0.80
         ratelimit._state.seven_d_surpassed = 0.75
         ratelimit._state.last_request_at = time.time()
