@@ -86,6 +86,8 @@ def filter_rows(rows):
             row.pop("context_snapshot", None)
             row.pop("api_messages", None)
             row.pop("channel_delta", None)
+            # The sent turn embeds the same recall/delta blocks (ADR-0078).
+            row.pop("sent_content", None)
         filtered.append(row)
     return policy.filter_context_rows(filtered, context.owner_id,
         channel_id=context.channel_id, is_private=context.private)

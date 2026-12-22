@@ -47,6 +47,7 @@ import asyncio
 import functools
 import json
 import logging
+import os
 import re
 import time
 import weakref
@@ -157,8 +158,25 @@ def proactive_hard_threshold_tokens() -> int:
     the in-loop mid-turn fold only fires as a last-resort circuit breaker when
     a single turn balloons toward the window ceiling (e.g. a giant tool_result)
     before it can reach a boundary — the overflow/crash case the external
-    review said must NOT be removed. Percent via PROACTIVE_COMPACT_HARD_PCT.
+    review said must NOT be removed. Percent via PROACTIVE_COMPACT_HARD_PCT,
+    honoured only when that variable is set in the environment.
     """
+    # ADR-0078: an explicitly set PROACTIVE_COMPACT_HARD_PCT decouples the
+    # in-loop fold from the boundary trigger, so a lowered
+    # HISTORY_COMPACT_PCT_OVERRIDE (smaller context) does not also make the
+    # blocking mid-turn summary fire inside tool-heavy turns. Read from the
+    # environment, not config: the config default (97) differs from today's
+    # delegated value, and an unset variable must keep exactly that value.
+    raw = os.environ.get("PROACTIVE_COMPACT_HARD_PCT", "").strip()
+    if raw:
+        try:
+            pct = float(raw)
+        except ValueError:
+            pct = 0.0
+        if pct > 0:
+            return max(
+                _COMPACT_FLOOR_TOKENS, int(effective_context_window() * pct / 100.0),
+            )
     # free-code parity: the CLI uses ONE threshold for both the boundary check
     # and the per-turn in-loop check (autoCompactIfNeeded). Delegate so the
     # in-loop fold fires at the same point as boundary compaction. The

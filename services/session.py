@@ -518,6 +518,27 @@ def _prepare_api_messages(
     return prepared
 
 
+def storable_sent_content(sent_user_content: object) -> str | None:
+    """The sent user turn to persist verbatim, or None for the compact form.
+
+    HISTORY_PERSIST_SENT_USER_TURN=1 switches this on (ADR-0078); the default
+    0 keeps today's compact row. Only plain-text turns up to
+    COMPACT_HISTORY_SENT_USER_CHARS (default 40000) qualify: image turns are a
+    block list and an oversized turn would bloat every later replay.
+    """
+    if os.environ.get("HISTORY_PERSIST_SENT_USER_TURN", "0") != "1":
+        return None
+    if not isinstance(sent_user_content, str) or not sent_user_content:
+        return None
+    try:
+        cap = int(os.environ.get("COMPACT_HISTORY_SENT_USER_CHARS", "40000"))
+    except ValueError:
+        cap = 40000
+    if len(sent_user_content) > cap:
+        return None
+    return sent_user_content
+
+
 def build_compact_history_entries(
     raw_user_text: str,
     prompt_text: str,
@@ -529,6 +550,7 @@ def build_compact_history_entries(
     source_id: str = "",
     api_messages: list[dict] | None = None,
     channel_delta: dict | None = None,
+    sent_user_content: object = None,
 ) -> tuple[dict, dict]:
     """Build the user+assistant JSONL pair without re-saving the full prompt.
 
@@ -559,6 +581,11 @@ def build_compact_history_entries(
     record (``TurnDeltaRecord.row_fields()``): the Discord id of the message
     being answered and, on admin turns, the channel-scoped watermark
     ``seen_until_message_id``. Absent on old rows and non-Discord callers.
+
+    ``sent_user_content`` (optional, ADR-0078) is the user turn exactly as it
+    went to the API. With ``HISTORY_PERSIST_SENT_USER_TURN=1`` a text-only turn
+    within ``COMPACT_HISTORY_SENT_USER_CHARS`` is stored as ``sent_content``
+    and replayed verbatim; anything else keeps the compact form.
     """
     snapshot = extract_context_snapshot(prompt_text) or previous_context_snapshot
     user_entry: dict = {
@@ -587,6 +614,9 @@ def build_compact_history_entries(
         # load_api_replay_channel prepends it to this user turn on replay.
         if isinstance(channel_delta.get("channel_delta"), dict):
             user_entry["channel_delta"] = channel_delta["channel_delta"]
+    sent = storable_sent_content(sent_user_content)
+    if sent is not None:
+        user_entry["sent_content"] = sent
     # Strip any text-form tool-call XML from the display string too, so the
     # web view / BM25 index / flattened-replay fallback never carry poison.
     # If the reply was nothing but a text-form call, the display string ends
@@ -731,6 +761,14 @@ def _tail_jsonl(
             # compaction both read it). Absent on old rows.
             if entry["role"] == "user" and isinstance(entry.get("channel_delta"), dict):
                 msg["channel_delta"] = entry["channel_delta"]
+            # ADR-0078: the user turn as it was sent (API replay only — it
+            # holds the whole prompt, so display callers never see it).
+            if (
+                include_context_snapshot
+                and entry["role"] == "user"
+                and isinstance(entry.get("sent_content"), str)
+            ):
+                msg["sent_content"] = entry["sent_content"]
             if include_context_snapshot and isinstance(
                 entry.get("context_snapshot"), str
             ):
@@ -1270,14 +1308,25 @@ class ReplayLoad(tuple):
 
     Still a 3-tuple for every existing caller; entry.py reads ``coverage``
     to fold rows into a summary before they leave the replay window.
+    ``reanchored`` (ADR-0078) is True when the stable replay window moved its
+    first row on this load (first sight included): the cached message prefix
+    is rebuilt anyway. False when the window kept its anchor or is not in use.
     """
 
     coverage: "WindowCoverage | None"
+    reanchored: bool
 
-    def __new__(cls, messages, snapshot, snapshot_ts, coverage=None):
+    def __new__(cls, messages, snapshot, snapshot_ts, coverage=None, reanchored=False):
         instance = super().__new__(cls, (messages, snapshot, snapshot_ts))
         instance.coverage = coverage
+        instance.reanchored = reanchored
         return instance
+
+
+def _stable_anchor(channel_id: int) -> str | None:
+    """First-row fingerprint the stable replay window holds for the channel."""
+    entry = _stable_api_replay_window._anchors.get(channel_id)
+    return entry[0] if entry else None
 
 
 def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
@@ -1308,10 +1357,16 @@ def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
     coverage = WindowCoverage(
         rows, window_rows=minimum_rows, aged_out=tail_stats.get("aged_out", 0),
     )
+    reanchored = False
     if extra_rows:
+        # Re-anchor detection without touching stable_replay: compare the
+        # window's anchor fingerprint for this channel around select().
+        anchor_before = _stable_anchor(channel_id)
         rows = _stable_api_replay_window.select(
             channel_id, rows, minimum_rows=minimum_rows, extra_rows=extra_rows,
         )
+        anchor_after = _stable_anchor(channel_id)
+        reanchored = anchor_after is not None and anchor_after != anchor_before
     # Self-heal channels already poisoned by persisted sentinel/error replies:
     # drop assistant rows whose content is "(no response)" or an error message.
     # Replaying them primes the model to keep refusing (ADR-0008). New writes are
@@ -1395,6 +1450,15 @@ def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
         # field on the user role, so we prepend it into the content. Deterministic
         # so the cached prefix stays stable; only top-level user turns (plain
         # strings) get the prefix — tool_result turns live inside api_messages.
+        # ADR-0078: a row that recorded the turn as sent replays those exact
+        # bytes — the sent turn already carries the speaker header and the
+        # channel delta, so neither prefix is added again. Honoured whatever
+        # HISTORY_PERSIST_SENT_USER_TURN says now: flipping the flag off must
+        # not rewrite rows already in the cached prefix.
+        sent = row.get("sent_content")
+        if isinstance(sent, str) and sent:
+            messages.append({"role": "user", "content": sent})
+            continue
         content = row["content"]
         author = row.get("author")
         if isinstance(author, str) and author:
@@ -1412,7 +1476,9 @@ def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
     # whatever the per-row sanitization dropped, no tool_use may reach the
     # API without its tool_result and vice versa.
     messages = _prune_orphan_tool_blocks(messages)
-    return ReplayLoad(messages, latest_snapshot, latest_snapshot_ts, coverage)
+    return ReplayLoad(
+        messages, latest_snapshot, latest_snapshot_ts, coverage, reanchored,
+    )
 
 
 # `LazyHistory` and `load_all_history` were removed in Phase D — they were

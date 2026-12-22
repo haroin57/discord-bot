@@ -19,7 +19,6 @@ return the localized error message without retrying.
 
 import asyncio
 import logging
-import functools
 import os
 import time
 from contextlib import AsyncExitStack
@@ -65,7 +64,10 @@ from services.claude_api.compaction import (
     reset_rapid_refill,
     start_background_compaction,
 )
-from services.claude_api.microcompact import microcompact_tool_results, sticky_microcompact
+from services.claude_api.microcompact import (
+    microcompact_tool_results,
+    select_microcompact,
+)
 from services.mcp_selector import (
     get_mcp_servers_by_keys,
     select_mcp_servers,
@@ -84,6 +86,7 @@ from services.session import (
     load_history_channel,
     prompt_has_context_snapshot,
     set_session,
+    storable_sent_content,
 )
 
 from services.claude_api.client import (
@@ -622,10 +625,13 @@ async def call_with_tools(
                         _gap_min = (
                             datetime.now(timezone.utc) - _sdt
                         ).total_seconds() / 60.0
-                    _mc = (
-                        functools.partial(sticky_microcompact, channel_id)
-                        if _mc_sticky
-                        else microcompact_tool_results
+                    # ADR-0078: on a stable-window re-anchor the sticky path
+                    # may switch to reanchor_microcompact
+                    # (MICROCOMPACT_ON_REANCHOR, default off).
+                    _mc = select_microcompact(
+                        channel_id,
+                        sticky=_mc_sticky,
+                        reanchored=getattr(loaded_replay, "reanchored", False) is True,
                     )
                     prior_history, _mc_saved = _mc(
                         prior_history,
@@ -1968,6 +1974,38 @@ async def call_with_tools(
                 api_messages = new_turns[1:] if len(new_turns) > 1 else None
                 from services.channel_context import current_row_fields
 
+                # ADR-0078: the user turn exactly as sent (new_turns[0]). Only
+                # admin turns replay the transcript, so only they can reuse it.
+                _sent_user = (
+                    new_turns[0].get("content")
+                    if new_turns and new_turns[0].get("role") == "user"
+                    else None
+                )
+                _raw_user = raw_user_text or prompt_text or ""
+                if isinstance(_sent_user, str):
+                    _sent_chars = len(_sent_user)
+                elif isinstance(_sent_user, list):
+                    _sent_chars = sum(
+                        len(b.get("text", "") or "")
+                        for b in _sent_user
+                        if isinstance(b, dict)
+                    )
+                else:
+                    _sent_chars = 0
+                _persist_sent = (
+                    None if restricted else storable_sent_content(_sent_user)
+                )
+                # Sizes only: what HISTORY_PERSIST_SENT_USER_TURN would cost.
+                log.info(
+                    "[PROMPT_BREAKDOWN ch=%d] persist_user_turn: sent_chars=%d "
+                    "raw_chars=%d sent_text_only=%s sent_stored=%s",
+                    channel_id,
+                    _sent_chars,
+                    len(_raw_user),
+                    isinstance(_sent_user, str),
+                    _persist_sent is not None,
+                )
+
                 user_entry, assistant_entry = build_compact_history_entries(
                     raw_user_text=raw_user_text or prompt_text,
                     prompt_text=prompt_text,
@@ -1978,6 +2016,7 @@ async def call_with_tools(
                     api_messages=api_messages,
                     # ADR-0070: watermark + what the turn saw of the channel.
                     channel_delta=current_row_fields(channel_id),
+                    sent_user_content=_persist_sent,
                 )
                 await asyncio.to_thread(append_jsonl, channel_id, user_entry)
                 await asyncio.to_thread(append_jsonl, channel_id, assistant_entry)
