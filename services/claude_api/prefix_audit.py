@@ -40,6 +40,8 @@ def _components(payload: dict):
         yield f"system[{index}]", _block(block)
     for index, message in enumerate(payload.get("messages", [])):
         yield f"messages[{index}].role", message.get("role")
+        if "output_config" in message:
+            yield f"messages[{index}].output_config", message["output_config"]
         content = message.get("content")
         blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
         for block_index, block in enumerate(blocks or []):

@@ -125,21 +125,83 @@ def route_request(
     return RouteDecision(tier, score, ",".join(reasons) or "no_signal", judgment)
 
 
+# ADR-0079 effort router: a whitelist. A low level holds for the whole tool
+# loop of the turn, so anything that may start work stays at the configured
+# effort; when unsure, the turn is not routed low.
+_URL_RE = re.compile(r"https?://|www\.|discord\.com/channels/", re.IGNORECASE)
+_CODE_RE = re.compile(
+    r"```|Traceback \(most recent call last\)|^\s*File \".*\", line \d+|"
+    r"\b\w+(Error|Exception)\b|^\s*(\$|>>>) ",
+    re.MULTILINE,
+)
+# Bare continuations / acknowledgements: after a plan or a checkpoint these
+# start (or resume) the work.
+_ACK_WORDS = frozenset({
+    "はい", "うん", "ええ", "おけ", "おk", "ok", "okay", "okey", "k", "yes", "yep",
+    "yeah", "y", "sure", "go", "go ahead", "do it", "yes do it", "proceed",
+    "continue", "next", "please", "lgtm", "了解", "りょ", "りょうかい", "承知",
+    "続けて", "つづけて", "続き", "続きを", "続行", "次", "次へ", "やって",
+    "やっちゃって", "お願い", "おねがい", "お願いします", "よろしく",
+    "それで", "それでいい", "それでお願い", "いいよ", "いいね", "いけ", "進めて",
+    "ゴー", "どうぞ", "頼む", "たのむ", "はーい", "はいはい", "うんうん",
+    "おっけー", "おっけ", "オッケー", "オッケ", "おk", "それな",
+})
+_SELECTION_RE = re.compile(r"^(\d+|[a-zA-Z]|[一二三四五]|[①-⑨])\s*(番|つ目|案|で|にする|で行こう|で!|$)")
+_EN_TASK_RE = re.compile(
+    r"\b(deploy|fix|run|test|tests|build|check|find|search|look ?up|write|create|"
+    r"make|update|upgrade|delete|remove|install|merge|push|commit|review|"
+    r"summari[sz]e|translate|explain|show|list|open|read|investigate|debug|"
+    r"refactor|implement|add|change|rename|restart|stop|kill|send|post|"
+    r"schedule|remind|calculate|compare|analy[sz]e|plan|draft|generate|"
+    r"convert|fetch|download|upload|edit|set ?up|configure|do it|go ahead|"
+    r"status|progress|what happened|how did it go)\b",
+    re.IGNORECASE,
+)
+_JA_TASK_RE = re.compile(
+    r"(して|やって|直して|回して|見て|調べて|書いて|作って|まとめて|要約|教えて|"
+    r"消して|送って|確認|デプロイ|テスト|実行|修正|追加|変更|削除|インストール|"
+    r"ビルド|翻訳|検索|計算|説明|ください|下さい|お願い|頼む|てくれ|てほしい|"
+    r"て欲しい|しろ|せよ|しよう|しましょう|どうなった|どうなってる|進捗|状況|"
+    r"続き|あれ|例の|さっきの|前の)"
+)
+_ACK_STRIP_RE = re.compile(r"[\s。、．，,.!！?？~〜ー♪w笑]+$")
+
+
+def _is_bare_continuation(text: str) -> bool:
+    core = _ACK_STRIP_RE.sub("", text.strip()).lower()
+    if not core:
+        return True
+    return core in _ACK_WORDS or bool(_SELECTION_RE.match(core))
+
+
 def effort_route_checks(
     raw_user_text: str, *, has_attachments: bool, user_id: int | None = None,
-    tier: str | None = None, max_chars: int,
+    tier: str | None = None, max_chars: int, content_chars: int | None = None,
+    is_reply: bool = False, is_forward: bool = False,
 ) -> dict[str, bool]:
-    """ADR-0079: the conditions a turn must meet for the low effort level."""
+    """ADR-0079: the conditions a turn must meet for the low effort level.
+
+    ``content_chars`` is the length of everything the users wrote that goes
+    into the turn (the text plus channel-delta lines); the raw text length
+    when not given. Replies and forwards never qualify.
+    """
     from services.invest_kb import is_investment_query
     from services.mcp_selector import pick_mcp_servers
     from services.mem0.search import should_use_memory_llm_mode
 
     text = (raw_user_text or "").strip()
+    chars = len(text) if content_chars is None else content_chars
     decision = route_request(text, has_attachments=has_attachments, auto_enabled=True)
     base_servers = set(pick_mcp_servers("", user_id=user_id))
     return {
         "no_attachments": not has_attachments,
-        "short": len(text) <= max_chars,
+        "not_reply": not is_reply,
+        "not_forward": not is_forward,
+        "short": chars <= max_chars,
+        "no_url": not _URL_RE.search(text),
+        "no_code": not _CODE_RE.search(text),
+        "not_continuation": not _is_bare_continuation(text),
+        "no_task_cue": not (_EN_TASK_RE.search(text) or _JA_TASK_RE.search(text)),
         "plain": decision.score == 0 and not decision.judgment,
         "no_mcp": set(pick_mcp_servers(text, user_id=user_id)) <= base_servers,
         "no_recall": not should_use_memory_llm_mode(text),
@@ -148,16 +210,55 @@ def effort_route_checks(
     }
 
 
-def route_effort(
-    raw_user_text: str, *, has_attachments: bool, user_id: int | None = None,
-    tier: str | None = None, max_chars: int, low_effort: str = "low",
-) -> str | None:
-    """``low_effort`` when every check passes, else None (configured effort)."""
-    checks = effort_route_checks(
-        raw_user_text, has_attachments=has_attachments, user_id=user_id,
-        tier=tier, max_chars=max_chars,
+def previous_turn_plain(history: list[dict]) -> bool:
+    """ADR-0079: the last replayed turn used no tools and did not pause.
+
+    Looks at the messages after the last user turn with new input (a user
+    message without tool_result blocks). A tool_use / server_tool_use block or
+    a checkpoint note there means the turn was working, so a follow-up may
+    continue that work. No previous turn counts as plain.
+    """
+    from services.claude_api.loop_contracts import (
+        _AUTO_RESUME_NOTE,
+        _CHECKPOINT_NOTE,
+        AUTO_RESUME_DIRECTIVE,
     )
-    return low_effort if all(checks.values()) else None
+
+    notes = (
+        _CHECKPOINT_NOTE, _AUTO_RESUME_NOTE,
+        "⏸️ 作業をここまで保存しました", "⏳ 作業をここまで保存しました",
+    )
+    start = None
+    for index in range(len(history) - 1, -1, -1):
+        message = history[index]
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(b, dict) and b.get("type") == "tool_result" for b in content
+        ):
+            continue
+        start = index
+        break
+    if start is None:
+        return True
+    opening = history[start].get("content")
+    if isinstance(opening, str) and AUTO_RESUME_DIRECTIVE in opening:
+        return False
+    for message in history[start + 1:]:
+        if message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in ("tool_use", "server_tool_use"):
+                return False
+            text = block.get("text")
+            if isinstance(text, str) and any(note in text for note in notes):
+                return False
+    return True
 
 
 async def decide_tier(

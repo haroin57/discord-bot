@@ -1,12 +1,17 @@
 """Per-message effort markers (ADR-0079).
 
 A marker is the effort-only system message the Messages API reads as "reply
-at this effort from here on": placed right after a user turn with new input it
-applies to that turn's reply and holds until the next marker. Markers are
-never stored. A user row keeps the level its turn asked for in ``effort``, and
-every request rebuilds the markers from the rows with ``next_effort_marker``,
-the one rule both the replay walk and the live turn use, so a replayed turn
-carries the bytes it was sent with.
+at this effort from here on": placed right after a user turn it applies to that
+turn's reply and holds until the next marker. The top-level effort never
+changes per turn (changing it loses the message cache).
+
+Markers are stored as sent, never derived. A user row carries
+``effort_marker`` only when its request actually contained the marker, and
+replay puts exactly the stored markers back. Inserting, moving or removing a
+marker inside history that was already sent makes the API drop the thinking
+blocks after it, so nothing here re-computes old markers. The live turn walks
+the markers in the request it is building to find the level in force and adds
+a marker only when the level it wants differs.
 """
 
 from __future__ import annotations
@@ -15,15 +20,15 @@ import logging
 import re
 from collections.abc import Awaitable
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import TypeVar
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
 
-MID_CONVERSATION_OUTPUT_CONFIG_BETA = "mid-conversation-output-config-2026-07-01"
 EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
-# Models documented to take per-message effort (thinking on). Any other model
-# gets the markers stripped at request time, so its requests do not change.
+# Models documented to take per-message effort (thinking on). Exact ids, plus
+# an optional dated snapshot suffix; anything else never gets a marker.
 PER_MESSAGE_EFFORT_MODELS = (
     "claude-fable-5-2",
     "claude-fable-5-1",
@@ -34,44 +39,54 @@ PER_MESSAGE_EFFORT_MODELS = (
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
 )
+_MODEL_RE = re.compile(
+    "(?:" + "|".join(re.escape(m) for m in PER_MESSAGE_EFFORT_MODELS) + r")(?:-\d{8})?",
+)
 
-# Level the pipeline routed this turn to (None: the configured effort).
-current_turn_effort_route: ContextVar[str | None] = ContextVar(
+# 400 messages (the error's ``message`` field) that mean the API refused a
+# marker. The first is the shape seen on 2026-12-22; the second is the
+# documented unsupported-model text. Anything else is not ours to handle.
+_REJECTIONS = (
+    re.compile(r"^messages\.\d+\.output_config\b"),
+    re.compile(r"^output_config\.effort requires a model that supports per-turn effort"),
+)
+
+
+@dataclass(frozen=True)
+class EffortRoute:
+    """What the pipeline's router decided from the message alone."""
+
+    level: str | None
+    chars: int = 0
+    checks: dict[str, bool] = field(default_factory=dict)
+
+
+# Router decision for this turn (None: router off or not consulted).
+current_turn_effort_route: ContextVar[EffortRoute | None] = ContextVar(
     "current_turn_effort_route", default=None,
 )
 # Marker the agent loop appends right after the live user turn. The provider
-# sets it around the first loop call of a request only, so auto-resume and
-# revision turns (inside the stored expansion) never get one, as on replay.
+# sets it around the loop call for the user turn only; the loop consumes it,
+# so auto-resume, revision and nested (Agent tool) loops never get one.
 live_effort_marker: ContextVar[dict | None] = ContextVar(
     "live_effort_marker", default=None,
 )
 
-# Set once when the API rejects the markers (fail-safe): from then on this
-# process sends none and ignores stored levels. A restart re-enables them.
-_disabled_reason: str | None = None
-
-_REJECTIONS = (
-    re.compile(r"messages\.\d+\.output_config: Extra inputs are not permitted"),
-    re.compile(r"output_config\.effort requires a model that supports per-turn effort"),
-    re.compile(
-        r"(output_config|effort)[^\n]*thinking|thinking[^\n]*(output_config|effort)",
-        re.IGNORECASE,
-    ),
-)
+# Fail-safe: model ids the API refused markers for, with the reason. Requests
+# to them carry no marker until the process restarts.
+_disabled: dict[str, str] = {}
 
 
-def effort_markers_enabled() -> bool:
-    """EFFORT_ROUTER_ENABLED, unless the fail-safe turned markers off."""
+def router_enabled() -> bool:
     import config
 
-    return bool(getattr(config, "EFFORT_ROUTER_ENABLED", False)) and _disabled_reason is None
+    return bool(getattr(config, "EFFORT_ROUTER_ENABLED", False))
 
 
-def configured_effort() -> str:
-    """The top-level effort every request sends (CLAUDE_EFFORT)."""
+def markers_replay_enabled() -> bool:
     import config
 
-    return str(config.CLAUDE_EFFORT)
+    return bool(getattr(config, "EFFORT_MARKERS_REPLAY", True))
 
 
 def effort_level(value: object) -> str | None:
@@ -90,38 +105,48 @@ def is_effort_marker(message: object) -> bool:
     )
 
 
-def next_effort_marker(
-    current: str, level: str | None, configured: str,
-) -> tuple[str | None, str]:
-    """Marker to place after a user turn with new input, and the level after it.
+def has_effort_markers(messages: object) -> bool:
+    return isinstance(messages, list) and any(is_effort_marker(m) for m in messages)
 
-    ``current`` is the level in force before the turn (the configured effort
-    at the start of the replay window). A turn that asked for ``level`` gets a
-    marker when that differs from ``current``; a turn that asked for nothing
-    gets a restore marker back to ``configured`` when ``current`` differs.
+
+def strip_effort_markers(messages: list[dict]) -> list[dict]:
+    return [m for m in messages if not is_effort_marker(m)]
+
+
+def stored_effort_marker(value: object) -> dict | None:
+    """The marker a user row stored as sent, rebuilt verbatim (None: none)."""
+    if isinstance(value, dict) and effort_level(value.get("effort")) is not None:
+        return {"role": "system", "content": [], "output_config": dict(value)}
+    return None
+
+
+def level_in_effect(history: list[dict], top_level: str | None) -> str | None:
+    """The effort the markers in ``history`` leave in force at its end."""
+    current = top_level
+    for message in history:
+        if is_effort_marker(message):
+            current = effort_level(message["output_config"].get("effort")) or current
+    return current
+
+
+def live_marker(
+    history: list[dict], top_level: str | None, wanted: str | None,
+) -> dict | None:
+    """Marker for the live user turn: only when ``wanted`` is not in force.
+
+    ``top_level`` is the request's top-level effort; ``wanted`` None means
+    "the top-level effort", which restores it after an earlier marker.
     """
-    target = level or configured
-    if target == current:
-        return None, current
-    return target, target
+    target = effort_level(wanted) or effort_level(top_level)
+    if target is None or target == level_in_effect(history, top_level):
+        return None
+    return effort_marker(target)
 
 
-def requested_effort(forced: object, routed: object) -> str | None:
+def requested_effort(forced: object, route: object) -> str | None:
     """Level a turn asks for: a /effort override wins over the router."""
-    return effort_level(forced) or effort_level(routed)
-
-
-def live_marker(replay_current: object, level: str | None) -> dict | None:
-    """Marker for the live user turn, continuing the replay walk.
-
-    ``replay_current`` is the level in force after the replayed rows
-    (``ReplayLoad.effort_current``; anything else means nothing was replayed),
-    so this is the step the walk takes for the same row on the next request.
-    """
-    configured = configured_effort()
-    current = replay_current if isinstance(replay_current, str) else configured
-    marker, _ = next_effort_marker(current, level, configured)
-    return effort_marker(marker) if marker is not None else None
+    level = getattr(route, "level", None)
+    return effort_level(forced) or effort_level(level)
 
 
 async def with_live_marker(marker: dict | None, coro: Awaitable[T]) -> T:
@@ -133,40 +158,71 @@ async def with_live_marker(marker: dict | None, coro: Awaitable[T]) -> T:
         live_effort_marker.reset(token)
 
 
-def has_effort_markers(messages: object) -> bool:
-    return isinstance(messages, list) and any(is_effort_marker(m) for m in messages)
-
-
-def strip_effort_markers(messages: list[dict]) -> list[dict]:
-    return [m for m in messages if not is_effort_marker(m)]
+def _model_key(model: str | None) -> str:
+    return (model or "").strip().lower()
 
 
 def supports_per_message_effort(model: str | None) -> bool:
-    name = (model or "").strip().lower()
-    return any(name == m or name.startswith(m + "-") for m in PER_MESSAGE_EFFORT_MODELS)
+    return _MODEL_RE.fullmatch(_model_key(model)) is not None
 
 
-def markers_sendable(model: str | None) -> bool:
-    return effort_markers_enabled() and supports_per_message_effort(model)
+def markers_disabled_for(model: str | None) -> bool:
+    return _model_key(model) in _disabled
+
+
+def markers_sendable(model: str | None, fallback_models: tuple[str, ...] = ()) -> bool:
+    """True when a request to ``model`` may carry markers.
+
+    Every model the request can end up on (the primary and each refusal
+    fallback, server-side or client-side) must take them, and none may have
+    been refused by the fail-safe. EFFORT_MARKERS_REPLAY=0 turns them all off.
+    """
+    if not markers_replay_enabled():
+        return False
+    return all(
+        supports_per_message_effort(m) and not markers_disabled_for(m)
+        for m in (model, *fallback_models)
+    )
+
+
+def refusal_fallback_models(model: str | None) -> tuple[str, ...]:
+    from config import refusal_fallback_target
+
+    target = refusal_fallback_target(model)
+    return (target,) if target else ()
+
+
+def request_markers_sendable(model: str | None) -> bool:
+    return markers_sendable(model, refusal_fallback_models(model))
+
+
+def rejection_message(exc: BaseException) -> str:
+    """The API error's ``message`` field ("" when there is none)."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            return error["message"]
+    return ""
 
 
 def is_effort_marker_rejection(exc: BaseException) -> bool:
-    """A 400 that names the per-message effort field or its prerequisites."""
+    """A 400 whose message names the per-message effort field."""
     if getattr(exc, "status_code", None) != 400:
         return False
-    text = str(exc)
-    return any(pattern.search(text) for pattern in _REJECTIONS)
+    message = rejection_message(exc)
+    return any(pattern.search(message) for pattern in _REJECTIONS)
 
 
-def disable_effort_markers(reason: str) -> bool:
-    """Turn markers off for the rest of the process; logs once."""
-    global _disabled_reason
-    if _disabled_reason is not None:
+def disable_effort_markers(model: str | None, reason: str) -> bool:
+    """Stop sending markers to ``model`` for the rest of the process."""
+    key = _model_key(model)
+    if not key or key in _disabled:
         return False
-    _disabled_reason = reason
+    _disabled[key] = reason
     log.warning(
-        "effort markers disabled for this process (%s); stored levels are "
-        "ignored until restart",
-        reason,
+        "effort markers disabled for %s in this process (%s); requests to it "
+        "carry none until restart",
+        key, reason,
     )
     return True

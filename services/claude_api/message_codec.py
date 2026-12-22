@@ -2,6 +2,7 @@
 
 from services.effort_markers import is_effort_marker
 
+
 def _block_to_dict(block) -> dict | None:
     """Convert an Anthropic content block to a replayable dictionary."""
     btype = getattr(block, "type", None)
