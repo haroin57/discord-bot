@@ -153,6 +153,9 @@ class RuntimeResources:
             return
         self._renderers.pop(id(renderer), None)
         try:
+            aclose = getattr(renderer, "aclose", None)
+            if aclose is not None:
+                await aclose()  # #151 B9: stop the stream-preview pump
             await _cancel_and_await(getattr(renderer, "tool_notice_task", None))
             notice_message = getattr(renderer, "tool_notice_msg", None)
             if notice_message is not None:

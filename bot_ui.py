@@ -12,6 +12,7 @@ content, and this class owns everything about the status message.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import inspect
 import logging
 import os
@@ -52,6 +53,13 @@ def ack_background_enabled() -> bool:
     # recall starts without waiting for Discord; "0" restores the old serial
     # awaits before ticket.wait().
     return os.environ.get("TURN_ACK_BACKGROUND_ENABLED", "1") == "1"
+
+
+def stream_render_decoupled() -> bool:
+    # STREAM_RENDER_DECOUPLED: "1" (default) renders the text / plan / scratch
+    # stream previews in one pump task per LiveRenderer, so the model stream
+    # never waits for Discord; "0" restores the inline, throttled renders.
+    return os.environ.get("STREAM_RENDER_DECOUPLED", "1") == "1"
 
 
 class StatusController:
@@ -646,6 +654,10 @@ class LiveRenderer:
     TOOL_BATCH_WINDOW_S = 0.08
     TOOL_NOTICE_MAX_LINES = 8
     SCRATCH_PREVIEW_TAIL_CHARS = 1500
+    # #151 B9 pump: a slot's second render follows its first after this short
+    # delay, later ones keep STREAM_EDIT_INTERVAL_S; aclose() waits this long.
+    STREAM_FIRST_FOLLOWUP_S = 0.5
+    PUMP_CLOSE_WAIT_S = 5.0
 
     def __init__(
         self,
@@ -708,6 +720,22 @@ class LiveRenderer:
             "last_edit": 0.0,
             "kind": None,
             "summary": [],
+        }
+
+        # ── #151 B9: stream-preview pump ─────────────────────────────────────
+        # Previews only store their latest value (one slot per kind) and wake
+        # one task, which renders the slots and the queued finalize ops in
+        # arrival order. A commit / final render bumps the text generation so
+        # no older text preview can render after it.
+        self._decoupled = stream_render_decoupled()
+        self._pump_ops: deque[dict] = deque()
+        self._open_slots: dict[str, dict] = {}
+        self._pump_wake = asyncio.Event()
+        self._pump_task: asyncio.Task | None = None
+        self._pump_closed = False
+        self._text_generation = 0
+        self._cadence = {
+            kind: {"renders": 0, "last": 0.0} for kind in ("text", "plan", "scratch")
         }
 
     # ── public read-only accessors (bot.py reads these after the turn) ───────
@@ -1017,10 +1045,21 @@ class LiveRenderer:
                 self._mark_lost("block fallback text")
 
     async def render_incremental(
-        self, full_text: str, *, final: bool = False, force: bool = False
+        self,
+        full_text: str,
+        *,
+        final: bool = False,
+        force: bool = False,
+        generation: int | None = None,
     ) -> None:
         full_text = full_text or ""
+        if self._decoupled and final:
+            self._preempt_text()
         async with self._render_lock:
+            if generation is not None and (
+                generation != self._text_generation or self._final_rendered
+            ):
+                return  # #151 B9: a commit or the final render superseded it
             now_mono = time.monotonic()
             if (
                 not final
@@ -1090,9 +1129,14 @@ class LiveRenderer:
         # forces a render; the post-stream final flush is authoritative).
         turn_timing.mark("first_text_delta")
         sep = "\n\n" if self._acc["committed"] else ""
-        await self.render_incremental(
-            self._acc["committed"] + sep + (partial_turn_text or ""),
-        )
+        full_text = self._acc["committed"] + sep + (partial_turn_text or "")
+        if self._decoupled:
+            # #151 B9: hand the latest text to the pump; never await Discord.
+            # Whitespace-only text shows nothing, so it is not a render.
+            if full_text.strip():
+                self._offer("text", (full_text,))
+            return
+        await self.render_incremental(full_text)
 
     async def incremental_send(self, text: str) -> None:
         text = (text or "").strip()
@@ -1106,7 +1150,153 @@ class LiveRenderer:
             len(text),
             len(self._acc["committed"]),
         )
+        if self._decoupled:
+            self._preempt_text()
         await self.render_incremental(self._acc["committed"], force=True)
+        if self._decoupled:
+            self._note_render("text")
+
+    # ── stream-preview pump (#151 B9) ────────────────────────────────────────
+    def _offer(self, kind: str, args: tuple) -> None:
+        """Store the latest preview of ``kind`` for the pump (latest wins)."""
+        if self._pump_closed:
+            return
+        slot = self._open_slots.get(kind)
+        if slot is None:
+            slot = {
+                "kind": kind,
+                "args": args,
+                "gen": self._text_generation,
+                "dropped": False,
+            }
+            self._open_slots[kind] = slot
+            self._pump_ops.append(slot)
+        else:
+            slot["args"] = args
+        self._wake_pump()
+
+    def _barrier(self, kind: str, operation) -> None:
+        """Queue ``operation`` after every ``kind`` preview offered so far."""
+        if self._pump_closed:
+            return
+        self._open_slots.pop(kind, None)  # later previews queue behind it
+        self._pump_ops.append({"kind": "barrier", "run": operation})
+        self._wake_pump()
+
+    def _wake_pump(self) -> None:
+        task = self._pump_task
+        if task is None or task.done():
+            self._pump_task = self._track_task(self._pump(), name="live_render_pump")
+        self._pump_wake.set()
+
+    def _preempt_text(self) -> None:
+        """A commit or the final render supersedes every queued text preview."""
+        self._text_generation += 1
+        slot = self._open_slots.pop("text", None)
+        if slot is not None:
+            slot["dropped"] = True
+        self._pump_wake.set()
+
+    def _cadence_delay(self, kind: str) -> float:
+        cadence = self._cadence[kind]
+        if cadence["renders"] == 0:
+            return 0.0  # the first non-empty preview is posted at once
+        gap = (
+            self.STREAM_FIRST_FOLLOWUP_S
+            if cadence["renders"] == 1
+            else self.STREAM_EDIT_INTERVAL_S
+        )
+        return cadence["last"] + gap - time.monotonic()
+
+    def _note_render(self, kind: str) -> None:
+        """Start the next cadence window when a render actually finished."""
+        now_mono = time.monotonic()
+        self._cadence[kind]["renders"] += 1
+        self._cadence[kind]["last"] = now_mono
+        state = {"text": self._acc, "plan": self._plan_state, "scratch": self._scratch_state}
+        state[kind]["last_edit"] = now_mono
+
+    async def _pump(self) -> None:
+        while True:
+            if not self._pump_ops:
+                if self._pump_closed:
+                    return
+                self._pump_wake.clear()
+                await self._pump_wake.wait()
+                continue
+            op = self._pump_ops[0]
+            kind = op["kind"]
+            # Trailing edge: a slot alone in the queue waits out its cadence
+            # window (woken early by a newer value, a pre-emption or aclose),
+            # then renders its latest value. A slot with work queued behind it
+            # renders at once so it never holds up a finalize or another kind.
+            if kind != "barrier" and not op["dropped"] and len(self._pump_ops) == 1:
+                delay = self._cadence_delay(kind)
+                if delay > 0:
+                    self._pump_wake.clear()
+                    try:
+                        await asyncio.wait_for(self._pump_wake.wait(), delay)
+                    except TimeoutError:
+                        pass
+                    continue
+            self._pump_ops.popleft()
+            if self._open_slots.get(kind) is op:
+                del self._open_slots[kind]
+            try:
+                if kind == "barrier":
+                    await op["run"]()
+                elif not op["dropped"]:
+                    await self._render_slot(op)
+            except Exception as exc:
+                log.warning(
+                    "[rid=%s] live %s render failed: %s", get_request_id(), kind, exc
+                )
+
+    async def _render_slot(self, op: dict) -> None:
+        kind = op["kind"]
+        if kind == "text":
+            if op["gen"] != self._text_generation:
+                return
+            await self.render_incremental(op["args"][0], force=True, generation=op["gen"])
+            if op["gen"] == self._text_generation and not self._final_rendered:
+                self._note_render("text")
+        elif kind == "plan":
+            await self._plan_preview_now(*op["args"])
+            self._note_render("plan")
+        else:
+            await self._scratch_preview_now(*op["args"])
+            self._note_render("scratch")
+
+    async def settle_stream(self) -> None:
+        """The model call is over: drop queued text previews and wait for an
+        in-flight one, so none lands after the publish decision."""
+        if not self._decoupled:
+            return
+        self._preempt_text()
+        async with self._render_lock:
+            pass
+
+    async def aclose(self) -> None:
+        """Stop the pump (idempotent). Queued previews are dropped; queued
+        finalize ops still run and an in-flight render finishes (so a posted
+        draft is registered), bounded by PUMP_CLOSE_WAIT_S, then the task is
+        cancelled."""
+        self._pump_closed = True
+        for slot in self._open_slots.values():
+            slot["dropped"] = True
+        self._open_slots.clear()
+        task = self._pump_task
+        if task is None or task.done():
+            return
+        self._pump_wake.set()
+        try:
+            done, _pending = await asyncio.wait({task}, timeout=self.PUMP_CLOSE_WAIT_S)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if not done:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     # ── parallel tool-call notice ────────────────────────────────────────────
     async def flush_tool_notice(self) -> None:
@@ -1186,10 +1376,16 @@ class LiveRenderer:
         silent while the model works out its scratch notes (tool_loop.py
         forwards ``input_json`` stream events here). Throttled the same as
         prose streaming; a single message is edited in place per turn."""
+        if self._decoupled:
+            self._offer("scratch", (section, content, op))  # #151 B9
+            return
         now_mono = time.monotonic()
         if (now_mono - self._scratch_state["last_edit"]) < self.STREAM_EDIT_INTERVAL_S:
             return
         self._scratch_state["last_edit"] = now_mono
+        await self._scratch_preview_now(section, content, op)
+
+    async def _scratch_preview_now(self, section: str, content: str, op: str) -> None:
         self._scratch_state["section"] = section
         tail = (content or "")[-self.SCRATCH_PREVIEW_TAIL_CHARS :]
         quoted = "\n".join(f"> {line}" for line in tail.splitlines()) or "> …"
@@ -1205,6 +1401,12 @@ class LiveRenderer:
         """Collapse the live Scratchpad draft into a 1-line subtext summary
         once its content_block closes, so the finished write doesn't leave a
         multi-line quote block cluttering the channel."""
+        if self._decoupled:
+            self._barrier("scratch", self._scratch_finalize_now)  # #151 B9
+            return
+        await self._scratch_finalize_now()
+
+    async def _scratch_finalize_now(self) -> None:
         section = self._scratch_state.get("section")
         existing = self._scratch_state.get("msg")
         if section is None or existing is None:
@@ -1228,10 +1430,16 @@ class LiveRenderer:
         single message is edited in place. Raw reasoning shows live, then
         ``plan_finalize`` collapses it into a capped 1-line subtext summary."""
         turn_timing.mark("first_thinking_delta" if kind == "計画" else "first_verify_delta")
+        if self._decoupled:
+            self._offer("plan", (text, kind))  # #151 B9
+            return
         now_mono = time.monotonic()
         if (now_mono - self._plan_state["last_edit"]) < self.STREAM_EDIT_INTERVAL_S:
             return
         self._plan_state["last_edit"] = now_mono
+        await self._plan_preview_now(text, kind)
+
+    async def _plan_preview_now(self, text: str, kind: str) -> None:
         self._plan_state["kind"] = kind
         emoji = "🔎" if kind == "検証" else "🧠"
         tail = (text or "")[-self.SCRATCH_PREVIEW_TAIL_CHARS :]
@@ -1248,6 +1456,12 @@ class LiveRenderer:
         """Collapse the live plan/verify draft into capped 1-line subtext
         summaries once its content_block closes, so raw reasoning doesn't stay
         in the channel. Repeated blocks of the same kind fold into ``×N``."""
+        if self._decoupled:
+            self._barrier("plan", self._plan_finalize_now)  # #151 B9
+            return
+        await self._plan_finalize_now()
+
+    async def _plan_finalize_now(self) -> None:
         kind = self._plan_state.get("kind")
         existing = self._plan_state.get("msg")
         if kind is None or existing is None:

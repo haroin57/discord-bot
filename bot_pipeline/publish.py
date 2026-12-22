@@ -305,6 +305,11 @@ async def prepare_response(
     strip_numeric_inline_code: Callable[[str], str],
 ) -> str | None:
     """Tear down transient UI and return the canonical response text."""
+    # #151 B9: the model call is over; no stream preview may land after the
+    # live_sent_any decision below.
+    settle_stream = getattr(renderer, "settle_stream", None)
+    if settle_stream is not None:
+        await settle_stream()
     pending_notice_task = renderer.tool_notice_task
     if pending_notice_task and not pending_notice_task.done():
         pending_notice_task.cancel()
