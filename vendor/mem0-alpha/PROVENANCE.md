@@ -105,8 +105,14 @@ default 8 s) to the four recall helper calls (`complete_json` already accepted
 it), runs the smart recall's fan-out on a bounded `mem0-recall` thread pool,
 and adds default-off knobs: a sub-query cap, a speculative helper trio and a
 kept rerank for cheap-first, a rerank candidate cap and snippet budget, and a
-switch for the LLM keyword helper. `settings.py` declares the new settings;
-`query_embed_cache.py` serialises `install()` with a lock. Existing callers
+switch for the LLM keyword helper. The recall helper budget never exceeds
+`MEM0_HELPER_TIMEOUT_S`; one total budget per smart recall
+(`MEM0_RECALL_TOTAL_BUDGET_S`, default 16 s) caps each helper call and skips
+the rerank when too little time is left; a failed, timed-out or skipped
+rerank falls back through the plain path's distance gate
+(`MEM0_RERANK_FAILOPEN_GATED`, default on); the kept cheap-first rerank adds
+the episode bundle like the full rerank path. `settings.py` declares the new
+settings; `query_embed_cache.py` serialises `install()` with a lock. Existing callers
 are unchanged. `SNAPSHOT.sha256` re-pins only the files changed here
 (`search.py`, `settings.py`, `query_embed_cache.py`, `pyproject.toml`).
 `query_embed_cache.py` was tracked but unlisted and is now listed; re-pinning

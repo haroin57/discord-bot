@@ -39,7 +39,9 @@ botの人格・システムプロンプト、認証・モデルは変更して�
 | `MEM0_HELPER_TIMEOUT_S` | 60 | 1回の補助LLM処理の期限です。0超〜600秒を受理します。 |
 | `MEM0_RECALL_TIMING_LOG` | true | recall ごとに `[MEM0_RECALL_TIMING ...]` を1行出します（段ごとのms・経路・件数のみ。本文とuser idは出しません）。結果は変わりません。 |
 | `MEM0_PREWARM_OVERLAP_ENABLED` | true | rewrite時、元クエリ・alias・morphoのembeddingを補助LLM 3本と並行して始めます。falseで3本の後に一括します。 |
-| `MEM0_RECALL_HELPER_TIMEOUT_S` | 8 | recallの補助LLM（rewrite / HyDE / keywords / rerank）1回の期限です。0以下・不正値・600超は `MEM0_HELPER_TIMEOUT_S` を継承します。期限切れはfail-openです（rerankは距離ゲート無しのベクトル順上位）。 |
+| `MEM0_RECALL_HELPER_TIMEOUT_S` | 8 | recallの補助LLM（rewrite / HyDE / keywords / rerank）1回の期限です。`MEM0_HELPER_TIMEOUT_S` より長くはしません。0以下・不正値・600超は `MEM0_HELPER_TIMEOUT_S` を継承します。期限切れはfail-openです。 |
+| `MEM0_RECALL_TOTAL_BUDGET_S` | 16 | smart recall 1回全体の予算です。補助LLMの各呼び出しは min(上の期限, 残り時間 − 1.5秒) を期限にします。残りが足りなければ（補助LLMは0.5秒、rerankは2秒未満）呼ばずにfail-openします。0以下で無効になり、呼び出しごとの期限だけに戻ります。 |
+| `MEM0_RERANK_FAILOPEN_GATED` | true | rerankが失敗・期限切れ・予算切れのとき、候補を `MEM0_RELEVANCE_MAX_DISTANCE` のゲートに通してから上位を返します。falseでゲート無しのベクトル順上位に戻ります。 |
 | `MEM0_RECALL_THREADS` | 8 | smart recall内のfan-outを動かす専用スレッド数です。起動後最初の利用時に1度だけ読みます。0で既定executor（`asyncio.to_thread`）に戻ります。 |
 | `MEM0_QUERY_VARIANTS_MAX` | 0 | sub-query数の上限です。0は上限無し。正の値では元クエリ > morpho > HyDE > keywords > rewrite > aliasの順に残します。 |
 | `MEM0_CHEAP_FIRST_SPECULATIVE` | false | `MEM0_CHEAP_FIRST_ENABLED` 有効時のみ。cheap判定と並行して補助LLM 3本を先に始め、確信ありなら取り消し、escalateなら結果を使います。 |
@@ -53,7 +55,7 @@ botの人格・システムプロンプト、認証・モデルは変更して�
 
 長文のdirect呼出しで安定IDがない場合は、未保存の応答に `continuation_id` を返します。同じ入力・出典を、そのIDを `request_id` として再送します。同じIDで入力を変更すると拒否します。MCPはこの再試行方法を応答に含めます。
 
-`MEM0_RECALL_TIMING_LOG` から `MEM0_ADMIN_FORCE_LLM_MODE` までは #151（recallの応答時間、ADR-0075）で追加しました。既定値で挙動が変わるのは `MEM0_PREWARM_OVERLAP_ENABLED`（embeddingの開始が早まるだけで、返る記憶は同じです）、`MEM0_RECALL_HELPER_TIMEOUT_S`、`MEM0_RECALL_THREADS` です。品質に効くノブは既定で無効です。
+`MEM0_RECALL_TIMING_LOG` から `MEM0_ADMIN_FORCE_LLM_MODE` までは #151（recallの応答時間、ADR-0075）で追加しました。既定値で挙動が変わるのは `MEM0_PREWARM_OVERLAP_ENABLED`（embeddingの開始が早まるだけで、返る記憶は同じです）、`MEM0_RECALL_HELPER_TIMEOUT_S`、`MEM0_RECALL_TOTAL_BUDGET_S`、`MEM0_RERANK_FAILOPEN_GATED`、`MEM0_RECALL_THREADS` です。補助LLMかrerankが予算を超えたrecallは、以前と違う記憶を返します（その補助LLMのvariantは落ち、rerankはゲートを通したfail-openになります）。品質に効くノブは既定で無効です。
 
 rewriteとrerankのモデル（A5）: vendored版の `MEM0_REWRITE_MODEL` と `MEM0_RERANK_MODEL` の既定値は、すでに小型のhelperモデル（`settings.py` の `DEFAULT_HELPER_MODEL`）です。これを大きなモデルで上書きした配備では、#151の計測でrecall 1回あたりrewriteで約0.65秒、rerankで約0.3秒が増えていました。戻す操作はenv 2行と再起動です。小型モデルのrerank品質は、6件の合成チェック以上には評価していません。どちらを使うかは運用者の判断であり、無条件に小型モデルへ切り替える推奨ではありません。
 
