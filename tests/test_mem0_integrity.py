@@ -234,14 +234,18 @@ class TestProjectionDelivery:
         def slow_handler(lease):
             handled_ids.append(lease.id)
             entered.set()
-            assert release.wait(1)
+            assert release.wait(5)
 
+        # Real time, so leave room for a loaded runner: with a 30 ms lease the
+        # heartbeat thread only had to be descheduled for 30 ms for the lease to
+        # expire. The sleep still outlasts the lease, so a worker that never
+        # renewed it would lose the row to the competing lease below.
         worker = ProjectionWorker(
             repository,
             {"bm25": slow_handler},
             retry_seconds=0,
-            lease_seconds=0.03,
-            heartbeat_interval=0.005,
+            lease_seconds=0.6,
+            heartbeat_interval=0.05,
         )
         thread = threading.Thread(
             target=lambda: results.append(worker.run_once(limit=1))
@@ -249,7 +253,7 @@ class TestProjectionDelivery:
         thread.start()
         try:
             assert entered.wait(1)
-            time.sleep(0.08)
+            time.sleep(0.9)
             competing = repository.lease_outbox("competing-worker", limit=20)
             assert handled_ids[0] not in {lease.id for lease in competing}
         finally:
