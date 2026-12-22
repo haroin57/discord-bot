@@ -567,6 +567,19 @@ _KEYWORD_EXTRACT_PROMPT = """ユーザーの質問から、Mem0 検索に使う�
 {{"keywords":["ユーザー","森川あかり","髪色"],"aliases":["akari"]}}"""
 
 
+def _recall_helper_timeout() -> float | None:
+    """B2: per-call budget for the recall helpers; None = MEM0_HELPER_TIMEOUT_S.
+
+    The shared helper timeout (60 s) is longer than the host's whole-recall
+    deadline, so a slow helper never reached its fail-open path: the recall
+    was cancelled and the turn got no memories at all.
+    """
+    budget = settings.MEM0_RECALL_HELPER_TIMEOUT_S
+    if isinstance(budget, float) and math.isfinite(budget) and 0 < budget <= 600:
+        return budget
+    return None
+
+
 async def _extract_keywords_via_llm(query: str) -> str:
     """LLM-based content-word extraction. Returns whitespace-joined
     keywords (+ aliases) or empty string on any failure."""
@@ -583,6 +596,7 @@ async def _extract_keywords_via_llm(query: str) -> str:
         model=settings.MEM0_KEYWORD_MODEL,
         max_tokens=settings.MEM0_KEYWORD_MAX_TOKENS,
         caller="search.keyword_extract",
+        timeout_s=_recall_helper_timeout(),
     )
     if not isinstance(data, dict):
         return ""
@@ -623,6 +637,7 @@ async def _generate_hypothetical_fact(query: str) -> str:
         model=settings.MEM0_HYDE_MODEL,
         max_tokens=settings.MEM0_HYDE_MAX_TOKENS,
         caller="search.hyde",
+        timeout_s=_recall_helper_timeout(),
     )
     out = (data or {}).get("hypothetical", "") if isinstance(data, dict) else ""
     return out.strip() if isinstance(out, str) else ""
@@ -640,6 +655,7 @@ async def _rewrite_query(query: str) -> list[str]:
         model=settings.MEM0_REWRITE_MODEL,
         max_tokens=settings.MEM0_REWRITE_MAX_TOKENS,
         caller="search.rewrite_query",
+        timeout_s=_recall_helper_timeout(),
     )
     if not isinstance(data, dict):
         return []
@@ -749,6 +765,9 @@ async def _rerank_memories(query: str, memories: list[dict], top_k: int = 5) -> 
         model=settings.MEM0_RERANK_MODEL,
         max_tokens=settings.MEM0_RERANK_MAX_TOKENS,
         caller="search.rerank",
+        # On timeout this fails open to memories[:top_k] in boosted vector
+        # order, without the plain path's distance gate.
+        timeout_s=_recall_helper_timeout(),
     )
     if not isinstance(data, dict) or not isinstance(data.get("top"), list):
         return memories[:top_k]

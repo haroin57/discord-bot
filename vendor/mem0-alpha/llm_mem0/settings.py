@@ -30,6 +30,14 @@ def _parse_bool(raw: str) -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off", "")
 
 
+def _parse_budget(raw: str) -> float:
+    """Seconds; an unparsable value reads as 0 (= inherit, not the default)."""
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class _Spec(NamedTuple):
     default: Any
     cast: Callable[[str], Any]
@@ -83,6 +91,11 @@ _SPECS: dict[str, _Spec] = {
     "MEM0_KEYWORD_MAX_TOKENS": _Spec(300, int),
     "MEM0_RERANK_MAX_TOKENS": _Spec(400, int),
     "MEM0_HELPER_TIMEOUT_S": _Spec(60.0, float),
+    # B2 (#151): budget for each recall-path helper call (rewrite, HyDE,
+    # keywords, rerank). Shorter than the host's whole-recall deadline so a
+    # slow helper fails open instead of losing the recall. <= 0, invalid or
+    # > 600 = inherit MEM0_HELPER_TIMEOUT_S (the pre-#151 behaviour).
+    "MEM0_RECALL_HELPER_TIMEOUT_S": _Spec(8.0, _parse_budget),
 
     # Cooperative bot recovery; standalone callers opt into their own worker.
     "MEM0_BATCH_RECOVERY_ENABLED": _Spec(True, _parse_bool),

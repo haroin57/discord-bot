@@ -377,3 +377,43 @@ def test_concurrent_cache_install_wraps_embed_once(search, monkeypatch):
     assert len({id(r) for r in results}) == 1
     assert results[0]._orig_embed == original_embed
     assert embedder.embed == results[0].embed
+
+
+# ---------------------------------------------------------------------------
+# 3. B2: a per-helper budget for the recall helpers
+# ---------------------------------------------------------------------------
+_RECALL_CALLERS = ("search.rewrite_query", "search.hyde", "search.keyword_extract",
+                   "search.rerank")
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    (None, 8.0), ("2.5", 2.5), ("0", None), ("-1", None), ("nan", None), ("inf", None),
+    ("601", None), ("eight", None),
+])
+async def test_recall_helpers_get_their_own_budget(search, doubles, monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("MEM0_RECALL_HELPER_TIMEOUT_S", raising=False)
+    else:
+        monkeypatch.setenv("MEM0_RECALL_HELPER_TIMEOUT_S", raw)
+    await search.search_memories_smart(_QUERY, _USER, limit=3, rewrite=True, rerank=True)
+    # None = complete_json falls back to MEM0_HELPER_TIMEOUT_S, as before #151.
+    assert doubles.timeouts == {caller: expected for caller in _RECALL_CALLERS}
+
+
+async def test_hung_helper_fails_open_at_the_recall_budget(search, monkeypatch):
+    import time as _time
+
+    from llm_mem0 import auth
+
+    class HangingBackend:
+        async def complete(self, **kwargs):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(auth, "get_auth_backend", lambda: HangingBackend())
+    monkeypatch.setenv("MEM0_HELPER_TIMEOUT_S", "60")
+    monkeypatch.setenv("MEM0_RECALL_HELPER_TIMEOUT_S", "0.05")
+    t0 = _time.perf_counter()
+    assert await asyncio.wait_for(search._rewrite_query(_QUERY), 5) == []
+    assert await asyncio.wait_for(search._rerank_memories(
+        _QUERY, [_row("m1", 0.9), _row("m2", 0.2)], top_k=1), 5) == [_row("m2", 0.2)]
+    assert _time.perf_counter() - t0 < 3
