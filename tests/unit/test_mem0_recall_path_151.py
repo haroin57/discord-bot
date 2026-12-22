@@ -488,3 +488,42 @@ async def test_smart_recall_fanout_uses_the_pool_but_a_dedup_search_does_not(
     names.clear()
     await search.search_memories(_QUERY, _USER, limit=3)  # how ingest's dedup calls it
     assert names and not any(n.startswith("mem0-recall") for n in names)
+
+
+# ---------------------------------------------------------------------------
+# 5. C8: optional cap on the sub-queries
+# ---------------------------------------------------------------------------
+_ALL_VARIANTS = [_QUERY, "alias one", "alias two", "morpho variant", "canonical rewrite",
+                 "hypothetical fact sentence", "umbrella striped"]
+
+
+@pytest.fixture
+def many_variants(search, doubles, monkeypatch):
+    async def aliases(query, user_id):
+        return ["alias one", "alias two"]
+
+    monkeypatch.setattr(search, "_expand_query_via_graph", aliases)
+    monkeypatch.setattr(search, "_expand_query_via_morpho", lambda q: "morpho variant")
+
+
+@pytest.mark.parametrize(("cap", "expected"), [
+    ("0", _ALL_VARIANTS),
+    ("7", _ALL_VARIANTS),
+    ("4", [_QUERY, "morpho variant", "hypothetical fact sentence", "umbrella striped"]),
+    ("6", [_QUERY, "alias one", "morpho variant", "canonical rewrite",
+           "hypothetical fact sentence", "umbrella striped"]),
+    ("1", [_QUERY]),
+])
+async def test_query_variant_cap_keeps_the_most_specific_in_order(
+        search, doubles, many_variants, monkeypatch, caplog, cap, expected):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    monkeypatch.setenv("MEM0_QUERY_VARIANTS_MAX", cap)
+    await search.search_memories_smart(_QUERY, _USER, limit=3, rewrite=True, rerank=True)
+    assert doubles.fanout_sets == [expected]
+    (line,) = _timing_lines(caplog)
+    assert line["queries"] == f"{len(expected)}/{len(_ALL_VARIANTS)}"
+
+
+async def test_query_variant_cap_without_rewrite(search, doubles, many_variants, monkeypatch):
+    monkeypatch.setenv("MEM0_QUERY_VARIANTS_MAX", "2")
+    assert await search._expand_queries(_QUERY, _USER, rewrite=False) == [_QUERY, "morpho variant"]

@@ -126,6 +126,10 @@ _SPECS: dict[str, _Spec] = {
     # default executor used by ingest/dedup. Read once, at first use.
     # 0 = asyncio.to_thread (shared default executor), as before.
     "MEM0_RECALL_THREADS": _Spec(8, int),
+    # C8 (#151): cap on the sub-queries one smart recall fans out. Kept by
+    # priority original > morpho > HyDE > keywords > rewrites > aliases, in
+    # their existing order. 0 = no cap (every variant is searched), as before.
+    "MEM0_QUERY_VARIANTS_MAX": _Spec(0, int),
     # DEPRECATED — no longer consulted on the rerank=True path (a cosine gate
     # after an LLM rerank silently killed non-English queries). Declared so
     # env config that sets it still resolves.

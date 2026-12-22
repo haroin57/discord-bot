@@ -1321,6 +1321,12 @@ async def _expand_queries(query: str, user_id: str, *, rewrite: bool) -> list[st
     """
     t_pre = time.perf_counter()
     queries = [query]
+    origin = {query: "original"}  # C8: the layer each variant came from
+
+    def add(variant: str, layer: str) -> None:
+        queries.append(variant)
+        origin.setdefault(variant, layer)
+
     # Graph-based alias expansion runs even when LLM rewrite is disabled
     # — it's a cheap sqlite lookup, no extra LLM round-trip.
     alias_variants = await _expand_query_via_graph(query, user_id)
@@ -1331,7 +1337,7 @@ async def _expand_queries(query: str, user_id: str, *, rewrite: bool) -> list[st
         )
         for a in alias_variants:
             if a not in queries:
-                queries.append(a)
+                add(a, "alias")
     # Morphological variant: "森川あかりで誰が一番好き？" → "森川 あかり
     # 一番 好き" weights the proper nouns rather than letting stop-particles
     # drag the vector toward the question-form centroid.
@@ -1339,7 +1345,7 @@ async def _expand_queries(query: str, user_id: str, *, rewrite: bool) -> list[st
     morpho_variant = await asyncio.to_thread(_expand_query_via_morpho, query)
     if morpho_variant and morpho_variant not in queries:
         log.info("morpho_expand: %r → %r", (query or "")[:60], morpho_variant)
-        queries.append(morpho_variant)
+        add(morpho_variant, "morpho")
     _timing_add("pre_ms", t_pre)
     if rewrite:
         trio = _llm_query_variants(query)
@@ -1356,18 +1362,37 @@ async def _expand_queries(query: str, user_id: str, *, rewrite: bool) -> list[st
             variants, hyde, llm_keywords = await trio
         for v in variants:
             if v and v not in queries:
-                queries.append(v)
+                add(v, "rewrite")
         if hyde and hyde not in queries:
             log.info("hyde: %r → %r", (query or "")[:60], hyde[:80])
-            queries.append(hyde)
+            add(hyde, "hyde")
         if llm_keywords and llm_keywords not in queries:
             log.info(
                 "llm_keywords: %r → %r",
                 (query or "")[:60], llm_keywords[:120],
             )
-            queries.append(llm_keywords)
-    _timing_set(queries=f"{len(queries)}/{len(queries)}")
+            add(llm_keywords, "keywords")
+    total = len(queries)
+    queries = _cap_query_variants(queries, origin, settings.MEM0_QUERY_VARIANTS_MAX)
+    _timing_set(queries=f"{len(queries)}/{total}")
     return queries
+
+
+# C8: most specific first. A plain slice would drop HyDE/keywords before the
+# aliases, because aliases are appended first.
+_VARIANT_PRIORITY = {"original": 0, "morpho": 1, "hyde": 2, "keywords": 3,
+                     "rewrite": 4, "alias": 5}
+
+
+def _cap_query_variants(queries: list[str], origin: dict[str, str], cap: int) -> list[str]:
+    """C8 (#151): keep at most ``cap`` sub-queries by layer priority; the
+    survivors keep their existing order. cap <= 0 = no cap (all kept)."""
+    if cap <= 0 or len(queries) <= cap:
+        return queries
+    ranked = sorted(range(len(queries)),
+                    key=lambda i: (_VARIANT_PRIORITY[origin[queries[i]]], i))
+    keep = set(ranked[:cap])
+    return [q for i, q in enumerate(queries) if i in keep]
 
 
 async def _llm_query_variants(query: str) -> tuple[list[str], str, str]:
