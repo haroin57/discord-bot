@@ -30,8 +30,10 @@ def _reset_bot_state(monkeypatch):
     patcher.stop()
 
 
-def _patches(captured: dict):
+def _patches(captured: dict, text: str | None = None):
     """Patch enough of on_message to reach the Mem0 recall call and capture it."""
+    text = text or LONG_QUERY
+
     async def fake_recall(*args, **kwargs):
         captured["args"] = args
         captured["kwargs"] = kwargs
@@ -39,12 +41,12 @@ def _patches(captured: dict):
 
     return [
         patch("bot.search_memories_smart", fake_recall),
-        patch("bot.strip_mention", return_value=LONG_QUERY),
+        patch("bot.strip_mention", return_value=text),
         patch("bot.call_with_tools", new_callable=AsyncMock,
               return_value=("ok", None, False)),
         patch("bot.get_http_session", new_callable=AsyncMock, return_value=MagicMock()),
         patch("bot.download_attachments", new_callable=AsyncMock, return_value=[]),
-        patch("bot.resolve_message_links", new_callable=AsyncMock, return_value=LONG_QUERY),
+        patch("bot.resolve_message_links", new_callable=AsyncMock, return_value=text),
         patch("bot.extract_image_paths", return_value=[]),
         patch("bot.split_message", return_value=["ok"]),
         patch("bot.cleanup_attachments"),
@@ -56,6 +58,8 @@ def _patches(captured: dict):
 
 # > MEM0_MIN_QUERY_LENGTH (20) so the recall branch fires.
 LONG_QUERY = "VIストラテジーについて前に話したことを覚えてますか詳しく教えて"
+# Same length class, but no recall intent (should_use_memory_llm_mode is False).
+PLAIN_QUERY = "今日の夕飯の献立について相談したいので候補を三つ挙げてください"
 
 
 class TestRecallLimit:
@@ -106,3 +110,27 @@ class TestRecallLimit:
         # if it did, the limit must be the restricted one (never the wide admin limit).
         if "kwargs" in captured:
             assert captured["kwargs"].get("limit") == MEM0_RECALL_LIMIT_RESTRICTED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force", [True, False])
+    async def test_admin_force_llm_mode_flag(self, monkeypatch, force):
+        """#151 B1: MEM0_ADMIN_FORCE_LLM_MODE=false drops the admin override,
+        so a non-recall admin message no longer pays for rewrite+rerank."""
+        import bot
+
+        monkeypatch.setattr("bot.ADMIN_USER_IDS", {12345})
+        monkeypatch.setattr("config.MEM0_ADMIN_FORCE_LLM_MODE", force)
+        msg = _make_message(is_dm=True, author_id=12345, content=PLAIN_QUERY)
+
+        captured: dict = {}
+        ctxs = _patches(captured, PLAIN_QUERY)
+        for c in ctxs:
+            c.start()
+        try:
+            await bot.bot.on_message(msg)
+        finally:
+            for c in reversed(ctxs):
+                c.stop()
+
+        assert captured["kwargs"].get("rewrite") is force
+        assert captured["kwargs"].get("rerank") is force

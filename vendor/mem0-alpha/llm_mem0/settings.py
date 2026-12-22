@@ -30,6 +30,14 @@ def _parse_bool(raw: str) -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off", "")
 
 
+def _parse_budget(raw: str) -> float:
+    """Seconds; an unparsable value reads as 0 (= inherit, not the default)."""
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class _Spec(NamedTuple):
     default: Any
     cast: Callable[[str], Any]
@@ -82,7 +90,26 @@ _SPECS: dict[str, _Spec] = {
     "MEM0_HYDE_MAX_TOKENS": _Spec(200, int),
     "MEM0_KEYWORD_MAX_TOKENS": _Spec(300, int),
     "MEM0_RERANK_MAX_TOKENS": _Spec(400, int),
+    # B1 (#151): rerank prompt size. MAX_CANDIDATES: hand the model only the
+    # top N after the boost sort (never fewer than top_k); 0 = all, as before.
+    # SNIPPET_CHARS: per-candidate budget, clamped to 400..1300 (1300 = as before).
+    "MEM0_RERANK_MAX_CANDIDATES": _Spec(0, int),
+    "MEM0_RERANK_SNIPPET_CHARS": _Spec(1300, int),
+    # #151: when the rerank call fails or times out, its fallback keeps only the
+    # candidates within MEM0_RELEVANCE_MAX_DISTANCE (the plain path's gate).
+    # false = the ungated vector-order fallback, as before.
+    "MEM0_RERANK_FAILOPEN_GATED": _Spec(True, _parse_bool),
     "MEM0_HELPER_TIMEOUT_S": _Spec(60.0, float),
+    # B2 (#151): budget for each recall-path helper call (rewrite, HyDE,
+    # keywords, rerank). Shorter than the host's whole-recall deadline so a
+    # slow helper fails open instead of losing the recall. <= 0, invalid or
+    # > 600 = inherit MEM0_HELPER_TIMEOUT_S (the pre-#151 behaviour).
+    "MEM0_RECALL_HELPER_TIMEOUT_S": _Spec(8.0, _parse_budget),
+    # #151: one deadline per smart recall, started at entry. Each recall
+    # helper call gets min(its budget, time left - a reserve); with too little
+    # time left the rerank is skipped (gated fail-open). <= 0 or non-finite =
+    # off: per-call budgets only, as before.
+    "MEM0_RECALL_TOTAL_BUDGET_S": _Spec(16.0, float),
 
     # Cooperative bot recovery; standalone callers opt into their own worker.
     "MEM0_BATCH_RECOVERY_ENABLED": _Spec(True, _parse_bool),
@@ -103,6 +130,20 @@ _SPECS: dict[str, _Spec] = {
     # Output-invariant (deterministic embeddings). 0 disables the whole feature.
     "MEM0_QUERY_EMBED_CACHE_TTL_S": _Spec(60, int),
     "MEM0_QUERY_EMBED_CACHE_MAX": _Spec(256, int),
+    # A6 (#151): with rewrite on, prewarm the variants known before the helper
+    # trio (original/alias/morpho) while the trio runs; the later prewarm then
+    # embeds only the LLM-derived variants. Same vectors, earlier start.
+    # false = one prewarm of the whole set after the trio, as before.
+    "MEM0_PREWARM_OVERLAP_ENABLED": _Spec(True, _parse_bool),
+    # C7 (#151): worker threads of the pool that runs a smart recall's
+    # blocking fan-out calls (Chroma, BM25, lineage, prewarm), apart from the
+    # default executor used by ingest/dedup. Read once, at first use.
+    # 0 = asyncio.to_thread (shared default executor), as before.
+    "MEM0_RECALL_THREADS": _Spec(8, int),
+    # C8 (#151): cap on the sub-queries one smart recall fans out. Kept by
+    # priority original > morpho > HyDE > keywords > rewrites > aliases, in
+    # their existing order. 0 = no cap (every variant is searched), as before.
+    "MEM0_QUERY_VARIANTS_MAX": _Spec(0, int),
     # DEPRECATED — no longer consulted on the rerank=True path (a cosine gate
     # after an LLM rerank silently killed non-English queries). Declared so
     # env config that sets it still resolves.
@@ -117,6 +158,9 @@ _SPECS: dict[str, _Spec] = {
     "MEM0_BM25_LIMIT": _Spec(20, int),
     # HyDE: expand the query with a hypothetical answer before embedding.
     "MEM0_HYDE_ENABLED": _Spec(True, _parse_bool),
+    # B1 (#151): the LLM keyword-extraction helper of the query trio. false =
+    # skip it (the Janome morpho variant still runs). true = as before.
+    "MEM0_LLM_KEYWORDS_ENABLED": _Spec(True, _parse_bool),
     # Hide archived (superseded) rows at retrieval time.
     "MEM0_HIDE_ARCHIVED": _Spec(True, _parse_bool),
     # Episode bundling: group facts sharing an episode id, capped for prompt size.
@@ -182,6 +226,16 @@ _SPECS: dict[str, _Spec] = {
     # function of the cheap confidence read.
     "MEM0_CHEAP_FIRST_ENABLED": _Spec(False, _parse_bool),
     "MEM0_CHEAP_FIRST_ESCALATE_DISTANCE": _Spec(0.75, float),
+    # B1 (#151), both only with MEM0_CHEAP_FIRST_ENABLED. SPECULATIVE: start the
+    # helper trio alongside the cheap read; cancel it when confident, reuse it
+    # on escalation. KEEP_RERANK: the confident path still runs the rerank on
+    # the cheap candidates. false/false = the cheap-first tier as before.
+    "MEM0_CHEAP_FIRST_SPECULATIVE": _Spec(False, _parse_bool),
+    "MEM0_CHEAP_FIRST_KEEP_RERANK": _Spec(False, _parse_bool),
+    # One INFO "[MEM0_RECALL_TIMING ...]" line per smart recall with per-stage
+    # milliseconds (no query/memory text, no user ids). Log only: results are
+    # identical either way. false = no timing record, no line.
+    "MEM0_RECALL_TIMING_LOG": _Spec(True, _parse_bool),
 
     # --- Phase ② forgetting (decay.py) ---------------------------------------
     # Tier thresholds in ACT-R activation units, calibrated against the

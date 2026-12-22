@@ -32,6 +32,10 @@ from collections import OrderedDict
 log = logging.getLogger(__name__)
 
 _CACHE_ATTR = "_kanae_query_embed_cache"
+# install() is check-then-set on the embedder instance. Two prewarms can now
+# overlap (the early one of one recall next to another recall's), and an
+# unlocked race would wrap ``embed`` twice and lose the first cache.
+_INSTALL_LOCK = threading.Lock()
 
 
 class QueryEmbeddingCache:
@@ -165,19 +169,20 @@ def install(mem, ttl_s: float, maxsize: int):
     emb = getattr(mem, "embedding_model", None)
     if emb is None:
         return None
-    existing = getattr(emb, _CACHE_ATTR, None)
-    if isinstance(existing, QueryEmbeddingCache):
-        existing._ttl = float(ttl_s)
-        existing._maxsize = max(1, int(maxsize))
-        return existing
-    try:
-        cache = QueryEmbeddingCache(emb, ttl_s, maxsize)
-        emb.embed = cache.embed  # instance-attribute shadow of the method
-        setattr(emb, _CACHE_ATTR, cache)
-        return cache
-    except Exception as exc:  # pragma: no cover - defensive
-        log.warning("query embed cache install failed (%s); skipping", type(exc).__name__)
-        return None
+    with _INSTALL_LOCK:
+        existing = getattr(emb, _CACHE_ATTR, None)
+        if isinstance(existing, QueryEmbeddingCache):
+            existing._ttl = float(ttl_s)
+            existing._maxsize = max(1, int(maxsize))
+            return existing
+        try:
+            cache = QueryEmbeddingCache(emb, ttl_s, maxsize)
+            emb.embed = cache.embed  # instance-attribute shadow of the method
+            setattr(emb, _CACHE_ATTR, cache)
+            return cache
+        except Exception as exc:  # pragma: no cover - defensive
+            log.warning("query embed cache install failed (%s); skipping", type(exc).__name__)
+            return None
 
 
 def prewarm_sync(mem, texts, ttl_s: float, maxsize: int):

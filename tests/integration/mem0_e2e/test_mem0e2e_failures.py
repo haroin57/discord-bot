@@ -55,6 +55,26 @@ async def test_hung_recall_times_out_and_the_turn_still_answers(discord, world, 
     assert "<retrieved_memories" not in turn.prompt
 
 
+async def test_hung_recall_helper_fails_open_within_its_budget(discord, world, ids, script, monkeypatch):
+    if not world.alpha:
+        pytest.skip("the per-helper recall budget (#151) lives in the vendored alpha path")
+    import config
+
+    value = mark("BUDGET")
+    await world.add(ids.haroin, f"先輩は {value} の資料を持っています。")
+    # Shorter than the inherited 10 s helper timeout of the e2e env: without
+    # the recall budget the whole recall would be cancelled here.
+    monkeypatch.setattr(config, "MEM0_RECALL_TIMEOUT_S", 5.0)
+    monkeypatch.setenv("MEM0_RECALL_HELPER_TIMEOUT_S", "0.3")
+    script.add("rewrite", error="hang")
+    turn = await discord.send(ids.haroin, f"かなえ {value} の資料って誰が持ってたっけ、確認したい")
+    assert turn.reached
+    assert script.calls_of("rewrite"), "the hung helper was never asked"
+    start = turn.prompt.find("<retrieved_memories")
+    assert start >= 0, "the recall was lost instead of failing open"
+    assert value in turn.prompt[start:turn.prompt.find("</retrieved_memories>", start)]
+
+
 @pytest.mark.parametrize("operation", ["query", "get"])
 async def test_store_exception_during_recall_does_not_break_the_turn(
         operation, discord, world, ids, script, monkeypatch):

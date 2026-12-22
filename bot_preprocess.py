@@ -276,7 +276,10 @@ def launch_context_tasks(
         # the Haiku round-trip runs concurrently with prompt prep and is
         # dwarfed by the main response. They also get a wider recall window.
         # Non-admins keep the cheaper, narrower path.
-        if caller_is_admin and mem0_smart_search:
+        # MEM0_ADMIN_FORCE_LLM_MODE=false (#151) drops the admin override.
+        from config import MEM0_ADMIN_FORCE_LLM_MODE
+
+        if caller_is_admin and mem0_smart_search and MEM0_ADMIN_FORCE_LLM_MODE:
             mem0_llm_mode = True
         _recall_limit = (
             mem0_recall_limit if caller_is_admin else mem0_recall_limit_restricted
