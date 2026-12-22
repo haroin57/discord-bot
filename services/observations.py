@@ -46,7 +46,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 JST = timezone(timedelta(hours=9))
 
@@ -62,6 +62,13 @@ _UNIQUE_KEY_V1 = ("source_msg_id", "metric", "meal_slot", "item", "supersedes")
 _COLUMNS = ("id", "user_id", "metric", "value", "value_low", "value_high", "unit", "basis",
             "observed_date", "meal_slot", "item", "inputs_json", "method", "source_msg_id",
             "supersedes", "created_at")
+
+# Identifiers in this statement come only from the fixed _COLUMNS tuple and
+# every value is bound; _bound_values() rejects a row whose keys drift from it.
+_INSERT_SQL = (
+    f"INSERT INTO observations ({', '.join(_COLUMNS)}) "  # nosec B608 - identifiers are a fixed tuple; values are bound
+    f"VALUES ({', '.join('?' for _ in _COLUMNS)})"
+)
 
 _TABLE_SQL = f"""
 CREATE TABLE IF NOT EXISTS observations (
@@ -394,6 +401,22 @@ def get_store(path: str | os.PathLike | None = None) -> "ObservationStore":
     return store
 
 
+def _bound_values(row: dict[str, Any]) -> tuple[Any, ...]:
+    """Return ``row``'s values in ``_COLUMNS`` order, refusing any other key set.
+
+    A real check rather than ``assert``: asserts vanish under ``python -O``, and
+    this is what keeps a future dynamic key from reaching the SQL text.
+    """
+    if set(row) != set(_COLUMNS):
+        # RuntimeError, not ObservationError: this is a programming error and
+        # must not be reported to the user as invalid input.
+        raise RuntimeError(
+            f"observation row columns drifted: unexpected={sorted(set(row) - set(_COLUMNS))}, "
+            f"missing={sorted(set(_COLUMNS) - set(row))}"
+        )
+    return tuple(row[column] for column in _COLUMNS)
+
+
 def _unique_keys(conn: sqlite3.Connection) -> set[tuple[str, ...]]:
     """Column tuples of the table's UNIQUE constraints."""
     keys = set()
@@ -416,7 +439,9 @@ def _migrate_unique_key(conn: sqlite3.Connection) -> None:
             columns = ", ".join(_COLUMNS)
             conn.execute("ALTER TABLE observations RENAME TO observations_v1")
             conn.execute(_TABLE_SQL)
-            conn.execute(f"INSERT INTO observations ({columns}) SELECT {columns} FROM observations_v1")
+            conn.execute(
+                f"INSERT INTO observations ({columns}) SELECT {columns} FROM observations_v1"  # nosec B608 - identifiers are the fixed _COLUMNS tuple; no values
+            )
             conn.execute("DROP TABLE observations_v1")  # drops the v1 indexes with it
             for statement in _INDEX_SQL:
                 conn.execute(statement)
@@ -608,9 +633,7 @@ class ObservationStore:
                 "supersedes": target_id,
                 "created_at": time.time(),
             }
-            columns = ", ".join(row)
-            marks = ", ".join("?" for _ in row)
-            conn.execute(f"INSERT INTO observations ({columns}) VALUES ({marks})", tuple(row.values()))
+            conn.execute(_INSERT_SQL, _bound_values(row))
             return LogResult("inserted", row, True, row["id"])
 
     @staticmethod

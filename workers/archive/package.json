@@ -9,11 +9,11 @@
     "build": "wrangler deploy --dry-run --env='' --outdir dist",
     "test": "npm run build && node --test test/*.test.mjs"
   },
-  "overrides": { "sharp": "0.35.4" },
+  "overrides": { "sharp": "0.35.6" },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20260908.1",
-    "miniflare": "5.20260908.0-alpha",
+    "@cloudflare/workers-types": "5.20261208.1",
+    "miniflare": "5.20261208.1",
     "typescript": "7.0.2",
-    "wrangler": "4.130.0"
+    "wrangler": "4.173.1"
   }
 }
