@@ -455,7 +455,7 @@ Admin（開発者）とRestricted（一般ユーザー）で完全に異なるCl
 単純なベクトル検索ではなく5段パイプライン: alias展開(graph) → query rewrite(Haiku) → multi-query vector search → 1-hop graph展開 → LLM rerank。書き込みはSonnet fact抽出 + importance gating + 2段階dedup + Hebbian reinforcement（重複候補のmention_count加算で重要度が自然上昇）。Entity Graphで日英cross-language検索も対応。
 
 ### 6.6 セッション持続 (JSONL履歴ベース)
-Anthropic Messages APIはステートレスなので、JSONL transcriptを毎ターン保存し、次のターンで全履歴をreplay。30分TTL内の同一チャンネル会話はsynthetic session IDで管理。再開時はプロンプトを軽量化（ヘッダー・コンテキスト省略）してトークン節約。MCP互換性チェックで、必要なMCPサーバーが変わった場合は自動的に新規セッション。
+Anthropic Messages APIはステートレスなので、JSONL transcriptを毎ターン保存し、次のターンで全履歴をreplay。60分TTL（`SESSION_TTL_S`）内の同一チャンネル会話はsynthetic session IDで管理し、プロンプトを軽量化（ヘッダー省略）してトークン節約。TTL は lean/full の切替だけを決め、transcript とチャンネル文脈（`<channel_delta>`）は TTL と無関係に毎ターン引き継ぐ（ADR-0070）。MCP互換性チェックで、必要なMCPサーバーが変わった場合は自動的に新規セッション。
 
 ### 6.7 Rate-limit Pacing
 Anthropic APIの`anthropic-ratelimit-unified-*`レスポンスヘッダーを毎回観測し、5h/7d utilization, fallback-percentageを追跡。warning状態で3秒、throttle状態で10秒のペーシングギャップを自動挿入。fallback>=99%の場合のみリクエストを完全ブロック（overageパスを許容するため、rejected状態でもブロックしない）。

@@ -930,6 +930,43 @@ async def call_with_tools(
                         exc,
                     )
 
+            # 7c. Replay-window coverage (ADR-0070): rows about to leave the
+            # MAX_MESSAGES_PER_CHANNEL*2 / HISTORY_MAX_AGE_DAYS window without
+            # a covering summary row are folded in the background first, so
+            # short-message channels no longer lose old turns silently. Runs
+            # even when prior_history is empty (everything already aged out).
+            if not restricted and loaded_replay is not None:
+                try:
+                    from config import HISTORY_WINDOW_COMPACT_ENABLED
+
+                    _coverage = getattr(loaded_replay, "coverage", None)
+                    _plan = (
+                        _coverage.compaction_plan()
+                        if HISTORY_WINDOW_COMPACT_ENABLED and _coverage is not None
+                        else None
+                    )
+                    if _plan is not None:
+                        _spawned = start_background_compaction(
+                            channel_id, api_client, **_plan,
+                        )
+                        log.info(
+                            "[ch=%d] window-coverage compaction: reason=%s "
+                            "slack_rows=%d uncovered_rows=%d aged_out=%d — "
+                            "dispatched to background (spawned=%s)",
+                            channel_id,
+                            _plan.get("reason"),
+                            _coverage.slack_rows,
+                            _coverage.uncovered_rows,
+                            _coverage.aged_out,
+                            _spawned,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "[ch=%d] window-coverage check failed (non-fatal): %s",
+                        channel_id,
+                        exc,
+                    )
+
             # 8. Retry loop around run_agent_loop. The loop range
             # (TRANSIENT_MAX_ATTEMPTS) is the single source of truth for the
             # attempt count — there is no separate max_attempts to keep in

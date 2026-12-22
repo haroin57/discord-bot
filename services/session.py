@@ -614,11 +614,14 @@ def _tail_jsonl(
     *,
     include_context_snapshot: bool = False,
     max_age_days: int | None = None,
+    include_timestamp: bool = False,
+    stats: dict | None = None,
 ) -> list[dict]:
     """Read the last `max_entries` valid role='user'/'assistant' rows from a JSONL file.
 
     When ``max_age_days`` is set, entries whose ``timestamp`` is older than
-    that many days are silently dropped.
+    that many days are silently dropped (counted in ``stats["aged_out"]``
+    when a ``stats`` dict is passed, so callers can tell a row fell out).
 
     Reads from the end of the file in chunks to avoid loading huge transcripts
     into memory on hot-path access. Accumulates chunks in a list and joins
@@ -693,6 +696,8 @@ def _tail_jsonl(
                         if ts.tzinfo is None:
                             ts = ts.replace(tzinfo=_tz.utc)
                         if ts < cutoff_dt:
+                            if stats is not None and not entry.get("is_compact_summary"):
+                                stats["aged_out"] = stats.get("aged_out", 0) + 1
                             continue
                     except (ValueError, TypeError):
                         pass
@@ -720,6 +725,8 @@ def _tail_jsonl(
                 msg["is_compact_summary"] = True
                 if isinstance(entry.get("keep_tail_rows"), int):
                     msg["keep_tail_rows"] = entry["keep_tail_rows"]
+            if include_timestamp and entry.get("timestamp"):
+                msg["timestamp"] = entry["timestamp"]
             # ADR-0070: the channel context this turn showed (replay and
             # compaction both read it). Absent on old rows.
             if entry["role"] == "user" and isinstance(entry.get("channel_delta"), dict):
@@ -1159,20 +1166,121 @@ def history_file_path(channel_id: int) -> str:
     return _history_file(channel_id)
 
 
-def load_compaction_rows(channel_id: int) -> list[dict]:
-    """Row-level replay window (compact-summary applied) for compaction."""
+def load_compaction_rows(
+    channel_id: int,
+    *,
+    include_aged: bool = False,
+) -> list[dict]:
+    """Row-level replay window (compact-summary applied) for compaction.
+
+    ``include_aged`` (window-coverage compaction, ADR-0070) also returns rows
+    already past ``HISTORY_MAX_AGE_DAYS`` — they must be summarized, not
+    dropped — and stamps each row's ``timestamp`` for the age floor.
+    """
     from config import HISTORY_MAX_AGE_DAYS
 
     _validate_channel_id(channel_id)
     rows = _tail_jsonl(
         _history_file(channel_id),
         MAX_MESSAGES_PER_CHANNEL * 2,
-        max_age_days=HISTORY_MAX_AGE_DAYS,
+        max_age_days=None if include_aged else HISTORY_MAX_AGE_DAYS,
+        include_timestamp=include_aged,
     )
     return _apply_compact_summary(rows)
 
 
-def load_api_replay_channel(channel_id: int) -> tuple[list[dict], str, str]:
+class WindowCoverage:
+    """Whether replay-window rows are about to fall out un-summarized.
+
+    Rows from ``uncovered_start`` onwards (the verbatim tail kept by the
+    latest summary plus everything after it) are covered by nothing but the
+    window itself. ``slack_rows`` is how many more rows can be appended
+    before the oldest of them leaves the ``window_rows`` tail.
+    """
+
+    __slots__ = (
+        "window_rows", "rows", "summary_index", "uncovered_start",
+        "oldest_needed_ms", "aged_out",
+    )
+
+    def __init__(self, rows: list[dict], *, window_rows: int, aged_out: int) -> None:
+        self.window_rows = window_rows
+        self.rows = len(rows)
+        self.summary_index: int | None = None
+        for index, row in enumerate(rows):
+            if row.get("is_compact_summary"):
+                self.summary_index = index
+        keep = 0
+        if self.summary_index is not None:
+            raw_keep = rows[self.summary_index].get("keep_tail_rows")
+            keep = raw_keep if isinstance(raw_keep, int) and raw_keep > 0 else 0
+            self.uncovered_start = max(0, self.summary_index - keep)
+        else:
+            self.uncovered_start = 0
+        needed = []
+        if self.uncovered_start < len(rows):
+            needed.append(rows[self.uncovered_start])
+        if self.summary_index is not None:
+            needed.append(rows[self.summary_index])
+        stamps = [_timestamp_ms(row.get("timestamp")) for row in needed]
+        known = [stamp for stamp in stamps if stamp is not None]
+        self.oldest_needed_ms = min(known) if known else None
+        self.aged_out = aged_out
+
+    @property
+    def uncovered_rows(self) -> int:
+        summary = 1 if self.summary_index is not None else 0
+        return max(0, self.rows - self.uncovered_start - summary)
+
+    @property
+    def slack_rows(self) -> int:
+        return self.window_rows - (self.rows - self.uncovered_start)
+
+    def compaction_plan(self, *, now_ms: int | None = None) -> dict | None:
+        """Kwargs for ``compact_channel_history`` when rows are about to drop."""
+        from config import (
+            HISTORY_MAX_AGE_DAYS,
+            HISTORY_WINDOW_COMPACT_MARGIN_DAYS,
+            HISTORY_WINDOW_COMPACT_MARGIN_ROWS,
+        )
+
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        reasons: list[str] = []
+        plan: dict = {}
+        if self.aged_out > 0 and self.summary_index is None:
+            reasons.append("aged_out")
+            plan["include_aged"] = True
+        if self.uncovered_rows > 0:
+            if self.slack_rows < HISTORY_WINDOW_COMPACT_MARGIN_ROWS:
+                reasons.append("rows")
+            horizon_days = max(0, HISTORY_MAX_AGE_DAYS - HISTORY_WINDOW_COMPACT_MARGIN_DAYS)
+            threshold = now - horizon_days * 86_400_000
+            if self.oldest_needed_ms is not None and self.oldest_needed_ms < threshold:
+                reasons.append("age")
+                plan["include_aged"] = True
+                plan["cover_before_ms"] = threshold
+        if not reasons:
+            return None
+        plan["reason"] = "+".join(reasons)
+        return plan
+
+
+class ReplayLoad(tuple):
+    """``(messages, snapshot, snapshot_ts)`` plus the window ``coverage``.
+
+    Still a 3-tuple for every existing caller; entry.py reads ``coverage``
+    to fold rows into a summary before they leave the replay window.
+    """
+
+    coverage: "WindowCoverage | None"
+
+    def __new__(cls, messages, snapshot, snapshot_ts, coverage=None):
+        instance = super().__new__(cls, (messages, snapshot, snapshot_ts))
+        instance.coverage = coverage
+        return instance
+
+
+def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
     """Variant of load_history_channel for the API path.
 
     Returns ``(messages, latest_snapshot, snapshot_timestamp)`` where
@@ -1188,11 +1296,17 @@ def load_api_replay_channel(channel_id: int) -> tuple[list[dict], str, str]:
     _validate_channel_id(channel_id)
     extra_rows = max(0, min(MAX_MESSAGES_PER_CHANNEL, int(os.environ.get("CLAUDE_API_REPLAY_EXTRA_ROWS", "0"))))
     minimum_rows = MAX_MESSAGES_PER_CHANNEL * 2
+    tail_stats: dict = {}
     rows = _tail_jsonl(
         _history_file(channel_id),
         minimum_rows + extra_rows + (1 if extra_rows else 0),
         include_context_snapshot=True,
         max_age_days=HISTORY_MAX_AGE_DAYS,
+        include_timestamp=True,
+        stats=tail_stats,
+    )
+    coverage = WindowCoverage(
+        rows, window_rows=minimum_rows, aged_out=tail_stats.get("aged_out", 0),
     )
     if extra_rows:
         rows = _stable_api_replay_window.select(
@@ -1298,7 +1412,7 @@ def load_api_replay_channel(channel_id: int) -> tuple[list[dict], str, str]:
     # whatever the per-row sanitization dropped, no tool_use may reach the
     # API without its tool_result and vice versa.
     messages = _prune_orphan_tool_blocks(messages)
-    return messages, latest_snapshot, latest_snapshot_ts
+    return ReplayLoad(messages, latest_snapshot, latest_snapshot_ts, coverage)
 
 
 # `LazyHistory` and `load_all_history` were removed in Phase D — they were

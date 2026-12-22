@@ -148,6 +148,9 @@ def build_runtime_paths(
         mermaid_output_dir=render_paths["MERMAID_OUTPUT_DIR"],
         table_renders_dir=render_paths["TABLE_RENDERS_DIR"],
         math_renders_dir=render_paths["MATH_RENDERS_DIR"],
+        # Lean-header TTL only: past it the next turn re-sends the trusted
+        # header; transcript and channel context continue regardless
+        # (ADR-0070). CLAUDE.md documents the same 60 minutes.
         session_ttl_s=_parse_positive_int(environ, "SESSION_TTL_S", 60 * 60),
     )
 

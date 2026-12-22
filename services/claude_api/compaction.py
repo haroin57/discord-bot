@@ -44,6 +44,7 @@ Deliberate deviations from the official CLI:
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import re
@@ -463,6 +464,24 @@ def compute_keep_boundary(rows: list[dict], keep_chars: int) -> int:
     return boundary
 
 
+def age_floor_boundary(rows: list[dict], cover_before_ms: int) -> int:
+    """Smallest keep boundary that summarizes every row older than the cutoff.
+
+    Extended forward to a user row so the verbatim tail still starts on a
+    clean user turn (or past the end: everything is summarized).
+    """
+    from services.session import _timestamp_ms
+
+    floor = 0
+    for index, row in enumerate(rows):
+        stamp = _timestamp_ms(row.get("timestamp"))
+        if stamp is not None and stamp < cover_before_ms:
+            floor = index + 1
+    while floor < len(rows) and rows[floor].get("role") != "user":
+        floor += 1
+    return floor
+
+
 _API_MSG_FALLBACK_CHARS = 2000
 
 
@@ -581,7 +600,7 @@ def _channel_lock(channel_id: int) -> asyncio.Lock:
     return _compact_locks.setdefault(channel_id, asyncio.Lock())
 
 
-def start_background_compaction(channel_id: int, api_client) -> bool:
+def start_background_compaction(channel_id: int, api_client, **coverage) -> bool:
     """Dispatch compact_channel_history(force=True) as a background task.
 
     Returns True when a new task was spawned, False when one is already in
@@ -591,6 +610,9 @@ def start_background_compaction(channel_id: int, api_client) -> bool:
     entry.py's structure-safe microcompact), the summary row lands mid-flight,
     and the NEXT turn reloads the collapsed replay. No status callback — the
     whole point is that the user never watches this run.
+
+    ``coverage`` (ADR-0070 window coverage) is forwarded to
+    compact_channel_history: ``include_aged`` / ``cover_before_ms`` / ``reason``.
     """
     task = _bg_tasks.get(channel_id)
     if task is not None and not task.done():
@@ -598,7 +620,9 @@ def start_background_compaction(channel_id: int, api_client) -> bool:
 
     async def _run() -> None:
         try:
-            await compact_channel_history(channel_id, api_client, None, force=True)
+            await compact_channel_history(
+                channel_id, api_client, None, force=True, **coverage,
+            )
         except Exception as exc:  # noqa: BLE001 — background task must not die loudly
             log.warning(
                 "[ch=%d] background compaction task failed (non-fatal): %s",
@@ -619,6 +643,9 @@ async def compact_channel_history(
     force: bool = False,
     custom_instructions: str | None = None,
     auto_continue: bool = True,
+    include_aged: bool = False,
+    cover_before_ms: int | None = None,
+    reason: str = "",
 ) -> "CompactionResult | None":
     """Serialized (per channel) entry point — see _compact_channel_history.
 
@@ -632,6 +659,8 @@ async def compact_channel_history(
         return await _compact_channel_history(
             channel_id, api_client, status_callback, force=force,
             custom_instructions=custom_instructions, auto_continue=auto_continue,
+            include_aged=include_aged, cover_before_ms=cover_before_ms,
+            reason=reason,
         )
 
 
@@ -643,6 +672,9 @@ async def _compact_channel_history(
     force: bool = False,
     custom_instructions: str | None = None,
     auto_continue: bool = True,
+    include_aged: bool = False,
+    cover_before_ms: int | None = None,
+    reason: str = "",
 ) -> "CompactionResult | None":
     """Summarize the older replay window into a compact-summary JSONL row.
 
@@ -656,6 +688,11 @@ async def _compact_channel_history(
     paths (audit #3/#7), where the caller already observed real usage tokens
     above the proactive floor (chars under-/over-estimate tokens by 2-4x on
     JP/code transcripts, so the char gate must not veto a token decision).
+
+    Window coverage (ADR-0070): ``include_aged`` also loads rows already past
+    HISTORY_MAX_AGE_DAYS so they are summarized instead of silently dropped,
+    and ``cover_before_ms`` forces every row older than it into the summary
+    (never into the verbatim tail, which would age out right after).
     """
     if not HISTORY_COMPACT_ENABLED:
         log.info("[ch=%d] compaction skipped: disabled via env", channel_id)
@@ -670,7 +707,13 @@ async def _compact_channel_history(
         )
         return None
 
-    rows = await asyncio.to_thread(load_compaction_rows, channel_id)
+    if include_aged or cover_before_ms is not None:
+        load_rows = functools.partial(
+            load_compaction_rows, channel_id, include_aged=True,
+        )
+    else:
+        load_rows = functools.partial(load_compaction_rows, channel_id)
+    rows = await asyncio.to_thread(load_rows)
     total_chars = sum(_row_chars(r) for r in rows)
     if not force and total_chars <= HISTORY_COMPACT_TRIGGER_CHARS:
         log.debug(
@@ -679,12 +722,15 @@ async def _compact_channel_history(
         )
         return None
     log.info(
-        "[ch=%d] compaction trigger: chars=%d trigger=%d force=%s rows=%d",
+        "[ch=%d] compaction trigger: chars=%d trigger=%d force=%s rows=%d "
+        "reason=%s",
         channel_id, total_chars, HISTORY_COMPACT_TRIGGER_CHARS, force,
-        len(rows),
+        len(rows), reason or "tokens",
     )
 
     boundary = compute_keep_boundary(rows, HISTORY_COMPACT_KEEP_CHARS)
+    if cover_before_ms is not None:
+        boundary = max(boundary, age_floor_boundary(rows, cover_before_ms))
     old_rows, keep_rows = rows[:boundary], rows[boundary:]
     if not old_rows:
         log.info(
@@ -872,7 +918,7 @@ async def _compact_channel_history(
     # value-identical row later in the window (same second, same role, same
     # text) from being mistaken for the anchor.
     last_old = old_rows[-1]
-    fresh_rows = await asyncio.to_thread(load_compaction_rows, channel_id)
+    fresh_rows = await asyncio.to_thread(load_rows)
     anchor = None
     for i in range(min(boundary - 1, len(fresh_rows) - 1), -1, -1):
         r = fresh_rows[i]

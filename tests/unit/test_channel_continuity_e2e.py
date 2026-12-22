@@ -327,3 +327,32 @@ async def test_1222_downtime_messages_visible_on_second_ping(
     session._stable_api_replay_window.__init__(max_channels=10)
     rebuilt, _s, _t = session.load_api_replay_channel(CHANNEL)
     assert rebuilt == messages
+
+
+async def test_return_after_ttl_keeps_context_and_marks_the_gap(capture):
+    """Past the TTL the turn is full again, but nothing is cut: the transcript
+    replays and the delta opens with the time-gap line."""
+    import json as _json
+    from datetime import datetime, timezone
+
+    then_ms = int(time.time() * 1000) - 14 * 3_600_000
+    stamp = datetime.fromtimestamp(then_ms / 1000, timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S%z")
+    watermark = session.ms_to_snowflake(then_ms)
+    with open(session._history_file(CHANNEL), "a", encoding="utf-8") as handle:
+        for row in (
+            {"role": "user", "content": "昨夜の話", "author": "先輩",
+             "seen_until_message_id": str(watermark), "timestamp": stamp},
+            {"role": "assistant", "content": "おやすみなさい", "timestamp": stamp},
+        ):
+            handle.write(_json.dumps(row, ensure_ascii=False) + "\n")
+    channel_message(now_id(-60_000), SECOND_ADMIN_ID, "b0nchichi", "朝の発言")
+    channel = make_channel(channel_id=CHANNEL)
+    result = await drive(capture, author_id=ADMIN_ID, channel=channel,
+                         content=f"{WAKE_KEYWORD} おはよう", message_id=now_id())
+    prompt = result.prompt
+    assert prompt.startswith("[Trusted context")
+    assert "[前のターンから 14 時間空いています]" in prompt
+    assert prompt.index("[前のターンから") < prompt.index("朝の発言")
+    messages, _s, _t = session.load_api_replay_channel(CHANNEL)
+    assert "昨夜の話" in messages[0]["content"]
