@@ -5,7 +5,9 @@ The server config is the bot's own ``config.MCP_SERVERS_MEMORY["mem0"]``
 ``ADMIN_USER_IDS``), spawned through ``services.claude_api.mcp_client`` and
 spoken to with the official ``mcp`` ``ClientSession``. The only additions to
 the env are the lane's ``PYTHONPATH`` (fakes bootstrap + vendored alpha) and
-``MEM0_E2E_FAKES=1``.
+``MEM0_E2E_FAKES=1``, plus ``MEM0_MCP_ADD_ASYNC=0`` for the cases that assert
+the synchronous ``stored N`` reply (the bot's default queues ``add`` into the
+outbox the bot drains; ADR-0074, covered by the async case below).
 """
 
 from __future__ import annotations
@@ -46,7 +48,7 @@ def world(request, chroma_server, lane_tmp):
 
 
 @contextlib.asynccontextmanager
-async def stdio_server():
+async def stdio_server(*, async_add: bool = False):
     """Spawn + session in one task: the session's anyio cancel scope must be
     exited by the task that entered it (see mcp_client._enter_task_affine_session)."""
     from config import MCP_SERVERS_MEMORY
@@ -57,6 +59,8 @@ async def stdio_server():
         MEM0_E2E_FAKES="1",
         PYTHONPATH=os.pathsep.join([str(support.BOOT_DIR), str(support.VENDOR_ALPHA)]),
     )
+    if not async_add:
+        cfg["env"]["MEM0_MCP_ADD_ASYNC"] = "0"
     cfg["startup_timeout"] = 60
     processes = []
     async with contextlib.AsyncExitStack() as stack:
@@ -91,6 +95,30 @@ async def _test_stdio_lists_tools_and_round_trips(stdio):
     assert (await stdio.call("add", user_message=f"先輩は {value} を聴いています。",
                              assistant_message="いいですね")).startswith("stored 1")
     assert value in await stdio.call("search", query=f"{value} を聴いています")
+
+
+async def test_stdio_async_add_is_stored_by_the_bot_drain(world):
+    """Default bot config: ``add`` only queues; the bot's worker stores it (ADR-0074)."""
+    from services.mem0 import add_outbox
+
+    outbox = add_outbox.bot_outbox_dir()
+    assert outbox == os.path.join(world.env["BOT_STATE_DIR"], "mem0_add_outbox")
+    value = mark("ASYNC")
+    query = f"{value} を聴いています"
+    async with stdio_server(async_add=True) as stdio:
+        reply = await stdio.call("add", user_message=f"先輩は {value} を聴いています。",
+                                 assistant_message="いいですね")
+        assert reply.startswith("queued for background extraction (job="), reply
+        assert add_outbox.pending_count(outbox) == 1
+        assert value not in (await stdio.call("search", query=query)).split("(no memories found")[0]
+
+        drained = 0
+        while await add_outbox.drain_once(outbox, world.mem0.add_memories):
+            drained += 1
+        assert drained == 1
+        assert add_outbox.pending_count(outbox) == 0
+        assert not os.path.isdir(os.path.join(outbox, add_outbox.DEAD_DIR))
+        assert value in await stdio.call("search", query=query)
 
 
 async def test_stdio_serves_both_admins_without_cross_talk(world):

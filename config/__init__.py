@@ -1757,6 +1757,11 @@ MCP_SERVERS_MEMORY: dict = {
                           "BOT_STATE_DIR", "BOT_AUX_LLM_PROVIDER", "CODEX_BIN",
                           "OAUTH_PRIMARY_CREDENTIALS_PATH", "OAUTH_FAILOVER_CREDENTIALS_PATH"}},
             "MEM0_MCP_ALLOWED_USER_IDS": _mem0_mcp_allowed_user_ids(),
+            # Issue #151 A1 / ADR-0074: this bot-owned child queues `add` here and
+            # the bot drains it (services/mem0/add_outbox.py). The shared HTTP
+            # daemon never gets it and stays synchronous. MEM0_MCP_ADD_ASYNC=0 in
+            # the bot env (copied above) restores the synchronous add.
+            "MEM0_ADD_OUTBOX_DIR": os.path.join(STATE_DIR, "mem0_add_outbox"),
             "PYTHON_DOTENV_DISABLED": "1",
             "OAUTH_NO_REFRESH": "1",
         },

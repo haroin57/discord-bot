@@ -68,6 +68,7 @@ from services.mem0 import (  # noqa: E402
     search_memories_smart,
 )
 from services.mem0.api_contracts import contracts  # noqa: E402
+from services.mem0 import add_outbox as _add_outbox  # noqa: E402
 
 # Log to stderr only — stdout is reserved for MCP protocol
 logging.basicConfig(
@@ -229,6 +230,22 @@ async def _memory_owner(memory_id: str) -> str | None:
     return str(owner) if owner else None
 
 
+async def _enqueue_add(outbox_dir: str, user_id: str, msgs: list[dict[str, str]],
+                       metadata: dict) -> str | None:
+    """Queue one ``add`` durably; None means "fall back to the synchronous add"."""
+    job = {"user_id": user_id, "messages": msgs, "metadata": metadata or None,
+           "request_id": (metadata or {}).get("request_id")}
+    try:
+        return await asyncio.to_thread(_add_outbox.enqueue, outbox_dir, job)
+    except _add_outbox.OutboxFull:
+        log.warning("mem0 add outbox is full (%d jobs); storing synchronously",
+                    _add_outbox.max_jobs())
+    except Exception as exc:
+        log.warning("mem0 add outbox enqueue failed (%s); storing synchronously",
+                    type(exc).__name__)
+    return None
+
+
 mcp = FastMCP("mem0")
 
 
@@ -374,6 +391,13 @@ async def add(
         })
     msgs.append({"role": "user", "content": user_message})
     msgs.append({"role": "assistant", "content": assistant_message})
+    # Issue #151 A1: queue for the bot's background worker instead of awaiting
+    # extraction here (MEM0_MCP_ADD_ASYNC=0 or no outbox dir -> synchronous).
+    outbox_dir = _add_outbox.outbox_dir_from_env()
+    if outbox_dir is not None:
+        job_id = await _enqueue_add(outbox_dir, user_id, msgs, metadata)
+        if job_id is not None:
+            return _add_outbox.QUEUED_REPLY.format(job_id=job_id)
     try:
         result = await add_memories(msgs, user_id=user_id, **({"metadata": metadata} if metadata else {}))
     except Exception:

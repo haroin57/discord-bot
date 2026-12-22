@@ -724,6 +724,15 @@ async def on_ready():
         _track_task(bot_record.alpha_recovery_worker(
             add_memories=add_memories, allowed_user_ids=ADMIN_USER_IDS,
         ), name="mem0_batch_recovery")
+        # Issue #151 A1 (ADR-0074): the mem0 MCP child only queues `add`; this
+        # worker runs the extraction. No stdio mem0 child -> nothing to drain.
+        from services.mem0 import add_outbox as mem0_add_outbox
+
+        _add_outbox_dir = mem0_add_outbox.bot_outbox_dir()
+        if _add_outbox_dir:
+            _track_task(mem0_add_outbox.drain_worker(
+                _add_outbox_dir, add_memories,
+            ), name="mem0_add_outbox")
 
 
 # ---------------------------------------------------------------------------
