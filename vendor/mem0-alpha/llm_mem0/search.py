@@ -23,6 +23,59 @@ from .settings import settings
 log = logging.getLogger(__name__)
 _AS_OF: ContextVar[int | None] = ContextVar("mem0_retrieval_as_of", default=None)
 
+# Per-recall timing record for the [MEM0_RECALL_TIMING ...] line. Owned by
+# search_memories_smart; helpers only add numbers, model names and enum labels
+# (never query/memory text or user ids). Child tasks share the same dict
+# through their copied context. None = not inside a timed recall.
+_RECALL_TIMING: ContextVar[dict | None] = ContextVar("mem0_recall_timing", default=None)
+_TIMING_FIELDS = (
+    "path", "total_ms", "pre_ms", "trio_ms", "rewrite_ms", "hyde_ms", "keywords_ms",
+    "rewrite_n", "hyde_n", "keywords_n", "rewrite_model", "hyde_model", "keywords_model",
+    "get_mem0_ms", "embed_early_ms", "embed_ms", "fanout_ms", "graph_ms",
+    "rerank_ms", "rerank_model", "rerank_in", "rerank_sent", "cheap", "cheap_ms",
+    "core", "core_ms", "queries", "kept", "best_distance", "query_len",
+)
+
+
+def _elapsed_ms(t0: float) -> float:
+    return round((time.perf_counter() - t0) * 1000.0, 1)
+
+
+def _timing_set(**fields) -> None:
+    record = _RECALL_TIMING.get()
+    if record is not None:
+        record.update(fields)
+
+
+def _timing_add(key: str, t0: float) -> None:
+    """Accumulate: a stage may run twice (cheap tier, then escalation)."""
+    record = _RECALL_TIMING.get()
+    if record is not None:
+        record[key] = round(record.get(key, 0.0) + _elapsed_ms(t0), 1)
+
+
+async def _timed(key: str, awaitable):
+    t0 = time.perf_counter()
+    try:
+        return await awaitable
+    finally:
+        _timing_add(key, t0)
+
+
+def _fmt_distance(value) -> str:
+    return "none" if value is None else f"{value:.3f}"
+
+
+def _log_recall_timing(record: dict) -> None:
+    try:
+        record["total_ms"] = _elapsed_ms(record.pop("_t0"))
+        record.setdefault("path", "error")
+        parts = (f"{key}={''.join(str(record[key]).split())}"
+                 for key in _TIMING_FIELDS if key in record)
+        log.info("[MEM0_RECALL_TIMING %s]", " ".join(parts))
+    except Exception as exc:  # metrics must never affect the recall result
+        log.warning("recall timing log failed (non-fatal): %s", type(exc).__name__)
+
 
 # Caller-side gate for the rewrite/rerank stages. The default conversation
 # turn skips these to save ~4 LLM round-trips; turns that explicitly ask for
@@ -683,6 +736,7 @@ async def _rerank_memories(query: str, memories: list[dict], top_k: int = 5) -> 
         f"</untrusted_candidate>"
         for i, m in enumerate(memories)
     )
+    _timing_set(rerank_sent=len(memories))
     data = await complete_json(
         system=(
             "You rerank Mem0 candidate memories by relevance to the "
@@ -923,6 +977,7 @@ async def get_core_memories(
     *, current_channel_id: str | None = None,
 ) -> list[dict]:
     # Single-flight the provider fill only; recheck scope for every caller.
+    t0 = time.perf_counter()
     lock = _CORE_LOCKS.setdefault(user_id, asyncio.Lock())
     try:
         async with lock:
@@ -930,8 +985,13 @@ async def get_core_memories(
                 user_id, max_items, current_channel_id=current_channel_id,
             )
     except Exception as exc:
+        _timing_set(core="error")
         log.warning("core memory support lookup failed: %s", exc)
         return []
+    finally:
+        # core_ms includes the single-flight wait, i.e. contention with a
+        # concurrent fill (C6 metrics; see invalidate_core_cache).
+        _timing_add("core_ms", t0)
 
 
 async def _get_core_memories_locked(
@@ -948,6 +1008,7 @@ async def _get_core_memories_locked(
     会話間でキャッシュ汚染する（キャッシュ計算は check_scope=False）。
     """
     if not settings.MEM0_CORE_MEMORY_ENABLED or max_items <= 0:
+        _timing_set(core="off")
         return []
     now = time.monotonic()
     revision = await asyncio.to_thread(_read_core_revision)
@@ -962,6 +1023,7 @@ async def _get_core_memories_locked(
         if "_complete" in hit[1] or requested_scope in hit[1] or not settings.MEM0_SCOPE_FILTER_ENABLED:
             cached, support_removed = await _core_from_buckets(hit[1], current_channel_id, max_items)
             if not support_removed:
+                _timing_set(core="hit")
                 return cached
             # A future lineage retirement can take effect without a new
             # revision or repaired valid_to. Discard this truncated snapshot
@@ -971,6 +1033,7 @@ async def _get_core_memories_locked(
                 if _CORE_CACHE.get(user_id) is hit:
                     _CORE_CACHE.pop(user_id, None)
     try:
+        _timing_set(core="fill")
         from .client import get_all_memories
         all_mems = await get_all_memories(user_id)
         all_mems = await _filter_supported_facts(all_mems)
@@ -1016,6 +1079,7 @@ async def _get_core_memories_locked(
             if generation != _CORE_GENERATION or config != (*_core_config(), after_revision):
                 # A lifecycle mutation raced the provider snapshot; don't
                 # return/cache facts whose current validity is unknown.
+                _timing_set(core="raced")
                 return []
             if revision is not None:
                 if user_id not in _CORE_CACHE and len(_CORE_CACHE) >= _CORE_CACHE_USERS:
@@ -1024,6 +1088,7 @@ async def _get_core_memories_locked(
         result, _ = await _core_from_buckets(buckets, current_channel_id, max_items)
         return result
     except Exception as exc:
+        _timing_set(core="error")
         log.warning("core memory fetch failed (non-fatal): %s", exc)
         return []
 
@@ -1198,6 +1263,7 @@ async def _expand_queries(query: str, user_id: str, *, rewrite: bool) -> list[st
     paraphrase, LLM keyword extraction) run in parallel. Downstream merge
     dedupes, so redundancy between layers is harmless.
     """
+    t_pre = time.perf_counter()
     queries = [query]
     # Graph-based alias expansion runs even when LLM rewrite is disabled
     # — it's a cheap sqlite lookup, no extra LLM round-trip.
@@ -1218,12 +1284,9 @@ async def _expand_queries(query: str, user_id: str, *, rewrite: bool) -> list[st
     if morpho_variant and morpho_variant not in queries:
         log.info("morpho_expand: %r → %r", (query or "")[:60], morpho_variant)
         queries.append(morpho_variant)
+    _timing_add("pre_ms", t_pre)
     if rewrite:
-        variants, hyde, llm_keywords = await asyncio.gather(
-            _rewrite_query(query),
-            _generate_hypothetical_fact(query),
-            _extract_keywords_via_llm(query),
-        )
+        variants, hyde, llm_keywords = await _llm_query_variants(query)
         for v in variants:
             if v and v not in queries:
                 queries.append(v)
@@ -1236,7 +1299,30 @@ async def _expand_queries(query: str, user_id: str, *, rewrite: bool) -> list[st
                 (query or "")[:60], llm_keywords[:120],
             )
             queries.append(llm_keywords)
+    _timing_set(queries=f"{len(queries)}/{len(queries)}")
     return queries
+
+
+async def _llm_query_variants(query: str) -> tuple[list[str], str, str]:
+    """The helper-model trio: canonical rewrite, HyDE paraphrase, LLM keywords.
+
+    Run in parallel; each helper fails open on its own ([] / "" / ""), so this
+    only raises on cancellation.
+    """
+    t0 = time.perf_counter()
+    variants, hyde, llm_keywords = await asyncio.gather(
+        _timed("rewrite_ms", _rewrite_query(query)),
+        _timed("hyde_ms", _generate_hypothetical_fact(query)),
+        _timed("keywords_ms", _extract_keywords_via_llm(query)),
+    )
+    _timing_add("trio_ms", t0)
+    _timing_set(
+        rewrite_n=len(variants) if isinstance(variants, list) else 0,
+        hyde_n=int(bool(hyde)), keywords_n=int(bool(llm_keywords)),
+        rewrite_model=settings.MEM0_REWRITE_MODEL, hyde_model=settings.MEM0_HYDE_MODEL,
+        keywords_model=settings.MEM0_KEYWORD_MODEL,
+    )
+    return variants, hyde, llm_keywords
 
 
 async def _prewarm_query_embeddings(queries: list[str]) -> None:
@@ -1250,7 +1336,11 @@ async def _prewarm_query_embeddings(queries: list[str]) -> None:
         return
     try:
         from .query_embed_cache import prewarm_sync
+        t0 = time.perf_counter()
         mem = await asyncio.to_thread(_get_mem0)
+        record = _RECALL_TIMING.get()
+        if record is not None:
+            record.setdefault("get_mem0_ms", _elapsed_ms(t0))  # first call pays init
         if mem is None:
             return
         await asyncio.to_thread(
@@ -1342,6 +1432,10 @@ async def search_memories_smart(
     """
     if not (query or "").strip() or not user_id or limit <= 0:
         return []
+    # Set before core_task is created so the core fetch records into it too.
+    timing = ({"_t0": time.perf_counter(), "query_len": len(query)}
+              if settings.MEM0_RECALL_TIMING_LOG else None)
+    timing_token = _RECALL_TIMING.set(timing)
     # core memory はクエリ検索と独立なので並行に走らせる（TTL cache 命中時は即返る）。
     core_task = (
         asyncio.create_task(
@@ -1353,6 +1447,10 @@ async def search_memories_smart(
         return await _search_memories_smart_with_core(
             query, user_id, limit, rewrite, rerank, current_channel_id, core_task,
         )
+    except asyncio.CancelledError:
+        if timing is not None:
+            timing["path"] = "cancelled"
+        raise
     finally:
         # Preprocessing can be cancelled while query expansion is still busy.
         # Its parallel recall task is owned by this call, not the next turn.
@@ -1360,6 +1458,9 @@ async def search_memories_smart(
             if not core_task.done():
                 core_task.cancel()
             await asyncio.gather(core_task, return_exceptions=True)
+        _RECALL_TIMING.reset(timing_token)
+        if timing is not None:
+            _log_recall_timing(timing)
 
 
 async def _cheap_first_recall(
@@ -1374,15 +1475,18 @@ async def _cheap_first_recall(
     pipeline (byte-identical to the flag-off path), making the escalated
     result set converge on the reference semantics.
     """
+    t_cheap = time.perf_counter()
     cheap_queries = await _expand_queries(query, user_id, rewrite=False)
-    await _prewarm_query_embeddings(cheap_queries)
-    cheap_candidates = await _search_multi_hybrid(
+    await _timed("embed_ms", _prewarm_query_embeddings(cheap_queries))
+    cheap_candidates = await _timed("fanout_ms", _search_multi_hybrid(
         cheap_queries, user_id, limit=20,
         apply_distance_filter=not rerank,
         current_channel_id=current_channel_id,
-    )
+    ))
     confidence = assess_recall_confidence(cheap_candidates)
     escalate = should_escalate_recall(confidence)
+    _timing_set(cheap="escalate" if escalate else "confident",
+                best_distance=_fmt_distance(confidence["best_distance"]))
     log.info(
         "[MEM0_CHEAP_FIRST escalate=%s status=%s best_distance=%s candidates=%d]",
         escalate, confidence["status"],
@@ -1390,13 +1494,14 @@ async def _cheap_first_recall(
         confidence["candidate_count"],
     )
     if escalate:
+        _timing_add("cheap_ms", t_cheap)
         return None
     # Confident: enrich with the LLM-free graph expansion, then return via the
     # plain-path reinforcement boost + distance gate. No helper LLM, no rerank.
     try:
-        cheap_candidates = await _graph_expand_candidates(
+        cheap_candidates = await _timed("graph_ms", _graph_expand_candidates(
             cheap_candidates, user_id, current_channel_id=current_channel_id,
-        )
+        ))
     except Exception as exc:
         log.warning("graph_expand failed (non-fatal): %s", exc)
     _apply_reinforcement_boost(cheap_candidates)
@@ -1406,6 +1511,8 @@ async def _cheap_first_recall(
         if _distance(r) is None or _distance(r) <= max_distance
     ][:limit]
     _log_smart_metrics(query, cheap_candidates, len(filtered), 0, rerank=False)
+    _timing_add("cheap_ms", t_cheap)
+    _timing_set(path="cheap_first", kept=len(filtered))
     final = await _finalize_smart_result(
         filtered, core_task, limit, confidence, fok_block=False)
     _fire_recall_reinforcement(final)
@@ -1432,7 +1539,7 @@ async def _search_memories_smart_with_core(
     # explore-C #6: embed the whole expanded variant set in one round trip and
     # warm the TTL cache, so the per-variant mem.search below hits the cache
     # instead of embedding each variant (and each refill pass) separately.
-    await _prewarm_query_embeddings(queries)
+    await _timed("embed_ms", _prewarm_query_embeddings(queries))
     # Phase A-1: hybrid retrieval (vector + BM25 RRF fusion). Falls back to
     # vector-only when MEM0_HYBRID_ENABLED=false. Same return shape as
     # search_memories_multi, so the downstream rerank / graph_expand keep
@@ -1441,19 +1548,19 @@ async def _search_memories_smart_with_core(
     # rerank=True のときは cosine 距離の pre-filter を外す: LLM reranker が
     # 関連度を判定するのに、その前段で「遠いが関連ある」候補を機械的に
     # 落とすのは設計矛盾（rerank=False パスは従来通り距離ゲート維持）。
-    candidates = await _search_multi_hybrid(
+    candidates = await _timed("fanout_ms", _search_multi_hybrid(
         queries, user_id, limit=20,
         apply_distance_filter=not rerank,
         current_channel_id=current_channel_id,
-    )
+    ))
 
     # Graph expansion (spreading activation): rescue facts that share an
     # entity with the user's intent but didn't make the cosine cut.
     # Non-fatal on failure.
     try:
-        candidates = await _graph_expand_candidates(
+        candidates = await _timed("graph_ms", _graph_expand_candidates(
             candidates, user_id, current_channel_id=current_channel_id,
-        )
+        ))
     except Exception as exc:
         log.warning("graph_expand failed (non-fatal): %s", exc)
 
@@ -1470,8 +1577,10 @@ async def _search_memories_smart_with_core(
         confidence["candidate_count"],
     )
     fok_block = settings.MEM0_FOK_ENABLED and confidence["status"] == "no_memory"
+    _timing_set(best_distance=_fmt_distance(confidence["best_distance"]))
 
     if fok_block:
+        _timing_set(path="fok", kept=0)
         # Nothing in the whole candidate pool cleared even the loose
         # relevance bar — skip the rerank LLM call entirely (it would only
         # be picking a "least bad" option from noise) and return a
@@ -1489,13 +1598,15 @@ async def _search_memories_smart_with_core(
         # at 0.65 silently killed every Japanese conversational query
         # (incident 2026-05-19, ADR-0002). Plain-path callers below get a
         # loose sanity gate instead, since no LLM judge ran there.
-        reranked = await _rerank_memories(query, candidates, top_k=limit)
+        _timing_set(rerank_in=len(candidates), rerank_model=settings.MEM0_RERANK_MODEL)
+        reranked = await _timed("rerank_ms", _rerank_memories(query, candidates, top_k=limit))
         bundle_added = await _expand_episode_bundle(
             reranked, user_id, current_channel_id,
         )
         _log_smart_metrics(
             query, candidates, len(reranked), bundle_added, rerank=True,
         )
+        _timing_set(path="rerank", kept=len(reranked))
         final = await _finalize_smart_result(
             reranked, core_task, limit, confidence, fok_block=False)
         _fire_recall_reinforcement(final)
@@ -1512,6 +1623,7 @@ async def _search_memories_smart_with_core(
         if _distance(r) is None or _distance(r) <= max_distance
     ][:limit]
     _log_smart_metrics(query, candidates, len(filtered), 0, rerank=False)
+    _timing_set(path="plain", kept=len(filtered))
     final = await _finalize_smart_result(
         filtered, core_task, limit, confidence, fok_block=False)
     _fire_recall_reinforcement(final)

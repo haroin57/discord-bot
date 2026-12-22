@@ -1,0 +1,243 @@
+"""Issue #151: the vendored Mem0 recall path (timing line, overlap, budgets).
+
+Every test imports ``llm_mem0`` from this checkout's ``vendor/mem0-alpha``:
+the shared venv may hold an older installed copy, so the fixture puts the
+vendor directory first and drops any cached ``llm_mem0`` modules for the
+duration of the test. Nothing here talks to Chroma, an LLM or the network;
+``search_memories_smart`` runs against in-process doubles.
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib
+import logging
+import socket
+import sys
+from pathlib import Path
+
+import pytest
+
+_VENDOR = Path(__file__).resolve().parents[2] / "vendor" / "mem0-alpha"
+_QUERY = "where did the striped umbrella end up"  # >= 8 chars: keywords helper runs
+_USER = "222333"
+
+
+def _is_alpha_module(name: str) -> bool:
+    return name == "llm_mem0" or name.startswith("llm_mem0.")
+
+
+@pytest.fixture
+def search(monkeypatch, tmp_path):
+    """``llm_mem0.search`` imported from the worktree's vendor directory."""
+    for name in [n for n in sys.modules if _is_alpha_module(n)]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.syspath_prepend(str(_VENDOR))
+    monkeypatch.setenv("LLM_MEM0_STATE_DIR", str(tmp_path / "state"))
+    module = importlib.import_module("llm_mem0.search")
+    yield module
+    executor = getattr(module, "_RECALL_EXECUTOR", None)
+    if executor is not None:
+        executor.shutdown(wait=False)
+    for name in [n for n in sys.modules if _is_alpha_module(n)]:
+        del sys.modules[name]
+
+
+def _row(fid: str, distance: float) -> dict:
+    return {"id": fid, "memory": f"fact {fid}", "score": distance, "metadata": {}}
+
+
+class Doubles:
+    """Recorder for the helper LLM calls and the retrieval fan-out."""
+
+    def __init__(self, distance: float = 0.3):
+        self.distance = distance
+        self.llm_calls: list[str] = []
+        self.timeouts: dict[str, object] = {}
+        self.fanout_sets: list[list[str]] = []
+        self.gate: asyncio.Event | None = None  # set => trio helpers wait on it
+
+    async def complete_json(self, *, system, user_message, model, max_tokens,
+                            caller="llm", timeout_s=None, **kwargs):
+        self.llm_calls.append(caller)
+        self.timeouts[caller] = timeout_s
+        if self.gate is not None and caller != "search.rerank":
+            await self.gate.wait()
+        return {
+            "search.rewrite_query": {"queries": ["canonical rewrite"]},
+            "search.hyde": {"hypothetical": "hypothetical fact sentence"},
+            "search.keyword_extract": {"keywords": ["umbrella", "striped"], "aliases": []},
+            "search.rerank": {"top": [1, 2]},
+        }.get(caller)
+
+    async def multi(self, queries, user_id, *, limit, apply_distance_filter,
+                    current_channel_id=None):
+        self.fanout_sets.append(list(queries))
+        return [_row("m1", self.distance), _row("m2", self.distance + 0.1)]
+
+
+@pytest.fixture
+def doubles(search, monkeypatch):
+    d = Doubles()
+
+    async def identity_graph(candidates, user_id, *, current_channel_id=None):
+        return candidates
+
+    async def no_aliases(query, user_id):
+        return []
+
+    async def supported(rows):
+        return rows
+
+    async def zero(*args, **kwargs):
+        return 0
+
+    def denied(*args, **kwargs):
+        raise AssertionError("network forbidden in recall unit tests")
+
+    monkeypatch.setattr(socket.socket, "connect", denied)
+    monkeypatch.setattr(socket, "create_connection", denied)
+    monkeypatch.setattr(search, "complete_json", d.complete_json)
+    monkeypatch.setattr(search, "_search_multi_hybrid", d.multi)
+    monkeypatch.setattr(search, "_graph_expand_candidates", identity_graph)
+    monkeypatch.setattr(search, "_expand_query_via_graph", no_aliases)
+    monkeypatch.setattr(search, "_expand_query_via_morpho", lambda q: "")
+    monkeypatch.setattr(search, "_filter_supported_facts", supported)
+    monkeypatch.setattr(search, "_expand_episode_bundle", zero)
+    monkeypatch.setattr(search, "_fire_recall_reinforcement", lambda rows: None)
+    monkeypatch.setattr(search, "_get_mem0", lambda: None)
+    for name in ("MEM0_FOK_ENABLED", "MEM0_CHEAP_FIRST_ENABLED", "MEM0_RECALL_TIMING_LOG",
+                 "MEM0_HYDE_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+    return d
+
+
+@pytest.fixture
+def core_store(search, monkeypatch):
+    """Core-memory provider double: one importance-5 Live fact per user."""
+    from llm_mem0 import client
+
+    state = {"calls": 0, "during_fill": None}
+
+    async def get_all(user_id, *args, **kwargs):
+        state["calls"] += 1
+        if state["during_fill"] is not None:
+            state["during_fill"]()
+        return [{"id": "core1", "memory": "core fact", "user_id": user_id,
+                 "metadata": {"importance": 5, "tier": 0}}]
+
+    monkeypatch.setattr(client, "get_all_memories", get_all)
+    monkeypatch.setattr(search, "_CORE_CACHE", {})
+    return state
+
+
+def _timing_lines(caplog) -> list[dict[str, str]]:
+    out = []
+    for record in caplog.records:
+        message = record.getMessage()
+        if message.startswith("[MEM0_RECALL_TIMING "):
+            body = message[len("[MEM0_RECALL_TIMING "):-1]
+            out.append(dict(part.split("=", 1) for part in body.split()))
+    return out
+
+
+def test_module_under_test_is_the_vendored_copy(search):
+    vendored = (_VENDOR / "llm_mem0").resolve()
+    assert Path(search.__file__).resolve() == vendored / "search.py"
+    settings_module = sys.modules["llm_mem0.settings"]
+    assert Path(settings_module.__file__).resolve() == vendored / "settings.py"
+    assert "MEM0_RECALL_TIMING_LOG" in settings_module._SPECS
+
+
+# ---------------------------------------------------------------------------
+# 1. [MEM0_RECALL_TIMING ...] line
+# ---------------------------------------------------------------------------
+async def test_timing_line_on_rerank_path_has_stages_and_no_private_text(
+        search, doubles, core_store, caplog):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    result = await search.search_memories_smart(
+        _QUERY, _USER, limit=3, rewrite=True, rerank=True, include_core=True,
+        current_channel_id="111")
+    assert [r["id"] for r in result] == ["core1", "m1", "m2"]
+    lines = _timing_lines(caplog)
+    assert len(lines) == 1
+    line = lines[0]
+    for key in ("total_ms", "pre_ms", "trio_ms", "rewrite_ms", "hyde_ms", "keywords_ms",
+                "embed_ms", "fanout_ms", "graph_ms", "rerank_ms", "core_ms"):
+        assert float(line[key]) >= 0.0, key
+    assert line["path"] == "rerank"
+    assert line["core"] == "fill"
+    assert line["rerank_in"] == "2" and line["rerank_sent"] == "2"
+    assert line["kept"] == "2"
+    assert line["best_distance"] == "0.300"
+    assert line["query_len"] == str(len(_QUERY))
+    assert (line["rewrite_n"], line["hyde_n"], line["keywords_n"]) == ("1", "1", "1")
+    assert line["queries"] == "4/4"
+    assert line["rerank_model"] == search.settings.MEM0_RERANK_MODEL
+    raw = next(r.getMessage() for r in caplog.records
+               if r.getMessage().startswith("[MEM0_RECALL_TIMING"))
+    for private in (_QUERY, "striped", _USER, "111", "fact m1", "core fact"):
+        assert private not in raw
+
+
+async def test_timing_line_reports_core_cache_hit_and_raced_fill(
+        search, doubles, core_store, caplog):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    await search.search_memories_smart(_QUERY, _USER, limit=3, rewrite=False, rerank=False,
+                                       include_core=True)
+    await search.search_memories_smart(_QUERY, _USER, limit=3, rewrite=False, rerank=False,
+                                       include_core=True)
+    # A write invalidating the core cache while a fill is in flight (C6).
+    core_store["during_fill"] = lambda: search.invalidate_core_cache(_USER)
+    search._CORE_CACHE.clear()
+    await search.search_memories_smart(_QUERY, _USER, limit=3, rewrite=False, rerank=False,
+                                       include_core=True)
+    assert [line["core"] for line in _timing_lines(caplog)] == ["fill", "hit", "raced"]
+    assert all(line["path"] == "plain" for line in _timing_lines(caplog))
+    assert core_store["calls"] == 2
+
+
+async def test_timing_flag_off_keeps_results_and_logs_nothing(
+        search, doubles, core_store, caplog, monkeypatch):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    on = await search.search_memories_smart(_QUERY, _USER, limit=3, include_core=True)
+    monkeypatch.setattr(search, "_CORE_CACHE", {})
+    monkeypatch.setenv("MEM0_RECALL_TIMING_LOG", "0")
+    off = await search.search_memories_smart(_QUERY, _USER, limit=3, include_core=True)
+    assert on == off
+    assert len(_timing_lines(caplog)) == 1
+
+
+async def test_cancelled_recall_still_logs_one_line(search, doubles, caplog):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    doubles.gate = asyncio.Event()  # never set: the trio hangs
+    task = asyncio.create_task(search.search_memories_smart(_QUERY, _USER, limit=3))
+    for _ in range(400):
+        await asyncio.sleep(0.005)
+        if len(doubles.llm_calls) == 3:
+            break
+    assert sorted(doubles.llm_calls) == ["search.hyde", "search.keyword_extract",
+                                         "search.rewrite_query"]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    lines = _timing_lines(caplog)
+    assert len(lines) == 1 and lines[0]["path"] == "cancelled"
+
+
+@pytest.mark.parametrize(("env", "distance", "path"), [
+    ({"MEM0_FOK_ENABLED": "1"}, 1.5, "fok"),
+    ({"MEM0_CHEAP_FIRST_ENABLED": "1"}, 0.2, "cheap_first"),
+    ({"MEM0_CHEAP_FIRST_ENABLED": "1"}, 0.9, "rerank"),
+])
+async def test_timing_line_names_the_path_taken(
+        search, doubles, caplog, monkeypatch, env, distance, path):
+    caplog.set_level(logging.INFO, logger="llm_mem0.search")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    doubles.distance = distance
+    await search.search_memories_smart(_QUERY, _USER, limit=3)
+    (line,) = _timing_lines(caplog)
+    assert line["path"] == path
+    if "MEM0_CHEAP_FIRST_ENABLED" in env:
+        assert line["cheap"] == ("confident" if path == "cheap_first" else "escalate")
+        assert float(line["cheap_ms"]) >= 0.0

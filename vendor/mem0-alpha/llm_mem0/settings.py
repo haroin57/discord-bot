@@ -182,6 +182,10 @@ _SPECS: dict[str, _Spec] = {
     # function of the cheap confidence read.
     "MEM0_CHEAP_FIRST_ENABLED": _Spec(False, _parse_bool),
     "MEM0_CHEAP_FIRST_ESCALATE_DISTANCE": _Spec(0.75, float),
+    # One INFO "[MEM0_RECALL_TIMING ...]" line per smart recall with per-stage
+    # milliseconds (no query/memory text, no user ids). Log only: results are
+    # identical either way. false = no timing record, no line.
+    "MEM0_RECALL_TIMING_LOG": _Spec(True, _parse_bool),
 
     # --- Phase ② forgetting (decay.py) ---------------------------------------
     # Tier thresholds in ACT-R activation units, calibrated against the
