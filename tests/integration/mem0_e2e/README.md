@@ -68,7 +68,7 @@ HOME と `MEM0_DIR` は常に tmp です。
 | 非 admin と未知ユーザー | `test_nonadmin_recall_is_own_namespace_and_restricted_limit`, `test_unknown_user_gets_no_memories_and_writes_none`, `test_nonadmin_dm_never_reaches_model_or_store` |
 | 複数ターン | `test_fact_told_in_turn_one_is_recalled_in_turn_n`, `test_batch_flushes_by_size_without_force_phrase`, `test_correction_replaces_the_old_fact_in_recall`（legacy は xfail #141）, `test_long_message_beyond_one_extraction_chunk_is_ingested`（legacy は xfail #142）, `test_emoji_codeblock_and_zero_width_survive_round_trip`, `test_attachment_turn_is_answered_and_attributed_to_sender`。削除は slash command の欄を参照 |
 | 障害（ターンには必ず応答する） | `test_hung_recall_times_out_and_the_turn_still_answers`, `test_store_exception_during_recall_does_not_break_the_turn`, `test_store_exception_during_ingest_keeps_the_batch`, `test_provider_exception_keeps_turn_answering` |
-| 429 / dead-letter（alpha の batch 契約） | `test_one_429_is_absorbed_by_the_extraction_retry`, `test_429_for_a_whole_drain_is_retried_not_lost`, `test_sustained_429_never_deadletters_a_healthy_batch`（xfail #115）, `test_poison_batch_is_deadlettered_and_does_not_block_the_channel` |
+| 429 / dead-letter（alpha の batch 契約） | `test_one_429_defers_the_batch_until_retry_after`, `test_429_for_a_whole_drain_is_retried_not_lost`, `test_sustained_429_never_deadletters_a_healthy_batch`（#115 の回帰テスト）。429 のあとは Retry-After まで batch を出し直さない（ADR-0064）ので、回収の前に fake の `retry-after: 1` を待つ, `test_poison_batch_is_deadlettered_and_does_not_block_the_channel` |
 
 ### C. プロンプトインジェクションと記憶の汚染（`test_mem0e2e_injection.py`）
 
@@ -95,11 +95,10 @@ HOME と `MEM0_DIR` は常に tmp です。
 
 ## この PR の時点で既知の不具合（strict xfail）
 
-#136（legacy の `get_all_memories()` が 100 件で切れる）は `fix/mem0-getall-limit-136` を merge したので、xfail ではなく回帰テストになっている。
+#136（legacy の `get_all_memories()` が 100 件で切れる）は `fix/mem0-getall-limit-136` を merge したので、xfail ではなく回帰テストになっている。#115（429 が dead-letter に回る）も #132 で直ったので、同じく回帰テストになっている。
 
 | issue | 経路 | 内容 |
 |---|---|---|
-| #115 | alpha | 429 が `""` → `truncated_extraction`（決定的な失敗扱い）になり、5 回で dead-letter される |
 | #140 | alpha | 記憶の scrub が legacy より弱い |
 | #141 | legacy | archive / delete した事実が BM25 経由で recall に戻ってくる |
 | #142 | legacy | grounding が無い、長文の末尾を切り捨てる、chroma 停止中の add が `stored 0` を返す |
