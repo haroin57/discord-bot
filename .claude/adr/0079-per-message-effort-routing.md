@@ -29,3 +29,4 @@
 - ターン中の compaction（in-loop fold）が起きたターンは、fold 前の状態で marker を決めている。そのため次のリクエストで、その位置だけ作り直しが 1 回余分に起きることがある。
 - 未確認（実 API で要確認）: bot の認証経路がこの beta を受け付けるか。`MODEL_BETAS` に既にある `per-turn-control-2026-07-01` が同じ機能の別名かどうか。beta を足したときに cache に影響するか。server-side `fallbacks`（Opus 4.8 宛て）と marker の併用。thinking 無効時のエラー文言（推測）。対応モデル表（文書による）。
 - low effort での回答品質は評価していない。flag は opt-in のまま。
+- `message_codec.py` / `request_shape.py` / `tool_loop.py` は release gate の tool-loop protected subset に入っている。この PR では protected evidence manifest を再固定していないので、`test_tool_loop_protected_subset_matches_immutable_evidence` はレビュー後に owner が再固定するまで落ちる。
