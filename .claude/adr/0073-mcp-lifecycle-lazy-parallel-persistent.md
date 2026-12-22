@@ -44,3 +44,19 @@
 - 同じターンの複数検索・相場取得は最長の1本分の時間で返る。x-scraper の同時実行は 2 本までなので、サーバー側の共有状態（ブラウザ・レート制限）への負荷は限定される。
 - mem0 `search` は背景でヒットした記憶の再強化（metadata 書き込み）を起こす。1回の search 内でも既に並行で走る処理なので、並列化で新しい種類の競合は増えない。同じ記憶が同時に2回ヒットした場合、強化が1回分になることはありうる。
 - 並列中にサーバー上限で待つ時間はタイムアウトに含まれない（待ちは `_run_one_tool` の外）。
+
+## Decision (追補 2): ターンをまたいだサーバーの持ち越し（`MCP_POOL_PERSIST`、既定 "1"）
+- `McpPool(persist=True)`（entry だけが指定）は、ターン終了時に「今ターン呼んだ・失敗していない・対象の」サーバーの owner を `_kept_servers` に引き渡す。次のターンは spawn の前にそこから借りる。サーバーは引き続き自分の owner タスクにいて、閉じるのは常に `request_stop()` 経由（その owner タスク内で巻き戻る）。
+- 対象: HTTP/SSE のサーバーと、`MCP_POOL_PERSIST_KEYS`（既定 x-scraper, yfj-quote, nikkei-indexes, polymarket, minkabu-fx）の stdio。対象外（設定より優先）: mem0（リクエストごとの観測スコープ）、playwright、利用者ゲート付きの realestate / nature-remo / kanae-alarm / agentic-inbox、`OBS*` の env か `*obs-*` ヘッダーを持つ設定。
+- 貸し出しは1つの key に1つ、同時に1ターンだけ。使用中なら借りずに新しく spawn し、終了時に重複分を閉じる（ターン間で1プロセスを共有しない。以前の分離を保つ）。設定（command・args・env・cwd・URL・ヘッダー全体）の sha256 が違えば借りずに spawn し、古い方を閉じる。貸す前に stdio の子の終了を確認し、`ping`（2 秒）に答えなければ閉じて spawn し直す。
+- 借りるのは `_config_for` を通した後だけ。つまり `available_configs`、`mcp_control` のスナップショット、restricted の空設定がそのまま効き、無効化・対象外のサーバーは貸さない。
+- 呼び出しが例外・キャンセル・タイムアウトで終わったサーバーは、そのターンが終わったら閉じる（ターン内では従来どおり同じ session を使う）。呼び出しの自動リトライはしない。
+- 上限: `MCP_POOL_IDLE_TTL_S`（既定 300）使われなければ閉じる。`MCP_POOL_MAX_STDIO`（既定 2）を超えたら最後に使った時刻が古い stdio から閉じる（HTTP は数えない）。cgroup v2 の `memory.current` が `memory.high` の 75% を超えていればそのターンは何も持ち越さない。読めない（macOS、cgroup v1、`memory.high=max`）ときは情報なしとして持ち越す（上限 2 が効く）。
+- 停止: bot は `set_kept_task_registrar(_runtime_resources.register_task)` を呼ぶ。持ち越した owner タスクは bot の background task になり、`RuntimeResources._close` がキャンセルすると、それぞれ自分のタスクで巻き戻る。登録が拒否されたら（停止開始後）持ち越さない。
+- "0" または `MCP_OWNER_TASKS=0` でターンごとの寿命に戻る。
+
+## Consequences (追補 2)
+- 続けて同じ検索・相場サーバーを呼ぶターンでは spawn（Context の計測では 1 個あたり約 1.8 s）が消え、代わりに ping 1 往復が入る。本番での効果は未計測。
+- 常駐分のメモリ（stdio 最大 2 個 + HTTP 接続）が bot の cgroup に残る。MemoryHigh までの余裕が小さいので、75% 判定と上限 2 で抑える。判定は 75% を超えた後のターンにだけ効き、既に持ち越した分は TTL か LRU で閉じるまで残る。
+- 長く生きるプロセスは、bot が SIGKILL されたときに取り残される可能性がターン単位より高い（後始末は従来の stdio transport と同じ）。
+- ping に答えるが内部状態が壊れたサーバーは検出できない。呼び出しが失敗したターンの後で閉じる。

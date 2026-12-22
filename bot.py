@@ -355,6 +355,11 @@ _runtime_resources = RuntimeResources(
     drain_timeout_s=SHUTDOWN_DRAIN_TIMEOUT_S,
     force_cancel_timeout_s=SHUTDOWN_FORCE_CLEANUP_TIMEOUT_S,
 )
+# Kept MCP servers outlive their turn (issue #151 B4). Their owner tasks are
+# registered here, so shutdown cancels them and each unwinds in its own task.
+from services.claude_api.mcp_client import set_kept_task_registrar
+
+set_kept_task_registrar(_runtime_resources.register_task)
 _turn_outbox = TurnOutbox(os.path.join(STATE_DIR, "bot_turn_outbox.json"))
 # Conversation-privacy registry was populated by the removed Work runtime; it
 # now stays None so the remaining `is not None` guards cleanly no-op.
