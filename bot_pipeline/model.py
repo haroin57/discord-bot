@@ -104,7 +104,11 @@ def _route_effort(data: ModelInput, tier: str | None) -> Any:
     if data.provider != PROVIDER_CLAUDE or data.forced_effort or not router_enabled():
         return None
     try:
-        from config import EFFORT_ROUTER_LOW_EFFORT, EFFORT_ROUTER_MAX_CHARS
+        from config import (
+            EFFORT_ROUTER_LOW_EFFORT,
+            EFFORT_ROUTER_MAX_CHARS,
+            EFFORT_ROUTER_STRICT,
+        )
         from services.claude_api.router import effort_route_checks
 
         low = effort_level(EFFORT_ROUTER_LOW_EFFORT)
@@ -125,6 +129,7 @@ def _route_effort(data: ModelInput, tier: str | None) -> Any:
             content_chars=chars,
             is_reply=is_reply,
             is_forward=is_forward,
+            strict=EFFORT_ROUTER_STRICT,
         )
     except Exception as exc:
         log.warning("effort_router failed (configured effort): %s", type(exc).__name__)

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from collections.abc import Mapping
 
@@ -164,32 +165,134 @@ _JA_TASK_RE = re.compile(
     r"て欲しい|しろ|せよ|しよう|しましょう|どうなった|どうなってる|進捗|状況|"
     r"続き|あれ|例の|さっきの|前の)"
 )
-# Confirmations and picks that start work, also inside a longer sentence.
+# Negative cues, matched on the NFKC form of the text. They are what keeps
+# work-starting turns off low with EFFORT_ROUTER_STRICT=false; in strict mode
+# the lexicon gate below comes on top. Three review rounds showed these lists
+# cannot be complete (bare nouns such as 明日の天気 are an open class).
+# Work control: confirmations and picks, retry / undo, stop / cancel.
 _GO_RE = re.compile(
-    r"(それで|それやって|やっといて|やっとい|進めて|お願い|もう一回|もう一度|"
-    r"前者|後者|\d+\s*(番|つ目)|[一二三四五]つ目|[A-Ca-c1-9１-９]\s*案|案\s*[A-Ca-c1-9１-９])"
+    r"(それで|それやって|やっといて|やっとい|進めて|お願い|おねがい|もう一回|もう一度|"
+    r"もう1回|もっかい|再度|やり直|ロールバック|キャンセル|やめて|中止|止めて|"
+    r"終わらせて|前者|後者|\d+\s*(番|つ目)|[一二三四五]つ目|[A-Ca-c1-9]\s*案|案\s*[A-Ca-c1-9])"
     r"|\b(go ahead|do that|do it|(first|second|third|fourth|last|other) "
-    r"(one|option|choice|approach|plan)|option [a-c1-9]|plan [a-c1-9])\b",
+    r"(one|option|choice|approach|plan)|option [a-c1-9]|plan [a-c1-9]|"
+    r"revert|rollback|undo|retry|redo|again|cancel|abort)\b",
     re.IGNORECASE,
 )
-# Operational / diagnostic questions: answering them means looking at logs,
-# code or the running bot.
+# Operational / diagnostic / liveness questions: answering them means looking
+# at logs, code or the running bot.
 _OPS_RE = re.compile(
     r"(ログ|本番|反映|デプロイ|エラー|バグ|原因|遅い|遅く|遅すぎ|落ち|(?<![正素])直|"
-    r"動かな|動かん|デッドロック|なんで(?!も)|なぜ|どうして)"
+    r"動かな|動かん|動い|止ま|死ん|壊れ|おかしい|変だ|変な|つながら|繋がら|治っ|"
+    r"何が起き|何があっ|リスタート|再起動|デッドロック|なんで(?!も)|なぜ|どうして)"
     r"|\b(errors?|bugs?|logs?|slow(er)?|deadlock(s|ed)?|crash(es|ed)?|"
-    r"fail(s|ed|ing)?|broken|why)\b",
+    r"fail(s|ed|ing)?|broken|why|stuck|hung|hang(s|ing)?|time ?outs?|timed out|"
+    r"how come|went wrong|not working|(does|is)n['’]?t work(ing)?|does not work)\b",
+    re.IGNORECASE,
+)
+# Requests and lookups (each answer needs a tool or a fresh fact).
+_LOOKUP_RE = re.compile(
+    r"(まとめ|天気|何時|メモ|予定|ビットコイン|仮想通貨|株価|為替|ドル円|相場|値段|いくら)"
+    r"|\b(pls|plz|tl;?dr|bitcoin|btc|weather)\b",
     re.IGNORECASE,
 )
 # Memory verbs: the turn would write or delete memories.
 _MEMORY_RE = re.compile(
     r"(忘れて|忘れとい|消して|覚えて|覚えとい)|\b(forget|remember)\b", re.IGNORECASE,
 )
+# Generic guards: any question, any request form.
+_QUESTION_RE = re.compile(
+    r"([?？]|何|なに|いつ|どこ|誰|どれ|どう)"
+    r"|\b(what|when|where|who|which|how|why)\b",
+    re.IGNORECASE,
+)
+_REQUEST_FORM_RE = re.compile(
+    r"(て$|てくれ|ください|下さい|といて|とって|して|おねがい|お願い)|\bplease\b",
+    re.IGNORECASE,
+)
+# Bare demonstratives / fillers ("それ", "ん", "うーん、それ"): a pointer at
+# something earlier, so a reply to it.
+_FRAGMENT_RE = re.compile(
+    r"(う*ん|それ|これ|あれ|そこ|ここ|あそこ|その|この|あの|"
+    r"そっち|こっち|あっち|どれ|どっち)+"
+)
+
+# EFFORT_ROUTER_STRICT (default): a turn routes low only when it consists of
+# nothing but these chit-chat words (greetings, thanks / apologies,
+# acknowledgements, reactions and feelings) after dropping whitespace,
+# punctuation, emoji, long-vowel / tilde marks and sentence-final particles.
+# Any word not listed fails safe to the configured effort. Go-ahead words
+# (やって, 進めて, いいよ, sure, go ...) are deliberately absent; bare acks
+# ("はい", "ok") stay blocked by the continuation check, and an ack after a
+# proposal by the previous-turn check.
+_CHAT_LEXICON = (
+    # greetings
+    "おはよう", "おはようございます", "おは", "こんにちは", "こんちは", "こんばんは",
+    "おやすみ", "おやすみなさい", "ただいま", "おかえり", "おかえりなさい",
+    "いってきます", "いってらっしゃい", "はじめまして",
+    "hello", "hi", "hey", "yo", "morning", "good", "night", "evening", "gm", "gn",
+    # thanks / apologies
+    "ありがとう", "ありがと", "ありがとうございます", "サンキュー", "さんきゅ", "感謝",
+    "ごめん", "ごめんなさい", "すまん", "すみません",
+    "thanks", "thank", "you", "thx", "ty", "sorry",
+    # acknowledgements (not go-ahead words)
+    "なるほど", "了解", "りょ", "りょうかい", "おけ", "おっけー", "わかった", "分かった",
+    "わかりました", "そっか", "そうか", "そうなんだ", "そうなんですね", "うん", "はい",
+    "ほんと", "ほんとに", "まじ", "マジ", "へえ", "へー", "ふーん", "たしかに", "確かに",
+    "ok", "okay", "yes", "yep", "yeah", "yup", "cool", "got", "it",
+    # reactions / feelings
+    "草", "笑", "w", "すごい", "すご", "すげー", "えらい", "かわいい", "可愛い", "やった",
+    "やったー", "よかった", "良かった", "嬉しい", "うれしい", "楽しい", "たのしい",
+    "眠い", "ねむい", "ねむ", "疲れた", "つかれた", "おつかれ", "お疲れ", "おつかれさま",
+    "お疲れ様", "お疲れさま", "おつ", "乙", "最高", "天才", "はは", "あはは", "ふふ", "えへへ",
+    "nice", "lol", "lmao", "haha", "hehe", "wow", "great", "awesome", "cute", "yay",
+)
+_CHAT_FILLERS = (
+    "ね", "よ", "な", "わ", "ぞ", "ぜ", "さ", "っ", "ぁ", "ぃ", "ぅ", "ぇ", "ぉ",
+    "です", "でした", "っす", "ございます", "w", "笑",
+)
+_ELONGATION_RE = re.compile(r"[ー〜~～]+")
+
+
+def _chat_core(text: str) -> list[str]:
+    """Words of ``text`` without punctuation, symbols, emoji and elongation."""
+    text = _ELONGATION_RE.sub("", unicodedata.normalize("NFKC", text).lower())
+    kept = "".join(
+        " " if unicodedata.category(ch)[0] in "PSZC" or unicodedata.category(ch) == "Mn"
+        else ch
+        for ch in text
+    )
+    return kept.split()
+
+
+def _alternation(words: tuple[str, ...]) -> str:
+    unique = {_ELONGATION_RE.sub("", w) for w in words}
+    return "|".join(re.escape(w) for w in sorted(unique, key=len, reverse=True))
+
+
+_CHAT_WORD_RE = re.compile(
+    rf"(?:{_alternation(_CHAT_FILLERS)})*(?:{_alternation(_CHAT_LEXICON)})"
+    rf"(?:{_alternation(_CHAT_LEXICON + _CHAT_FILLERS)})*"
+)
+
+
+def _lexicon_only(text: str) -> bool:
+    words = _chat_core(text)
+    return bool(words) and all(_CHAT_WORD_RE.fullmatch(word) for word in words)
+
+
+def _is_fragment(text: str) -> bool:
+    core = "".join(_chat_core(text))
+    return bool(core) and bool(_FRAGMENT_RE.fullmatch(core))
+
+
 # The previous answer asked something or laid out a plan: a short reply now
-# likely answers it and starts the work.
+# likely answers it and starts the work. Proposal words count anywhere in the
+# last line; a question mark only at its end.
 _PROPOSAL_RE = re.compile(
-    r"(よろしいですか|しますか|しましょうか|どうしますか|"
-    r"shall i|should i|want me to|would you like)",
+    r"(よろしいですか|ますか|ましょうか|でしょうか|どうしますか|どちら|どれ|いかが|"
+    r"教えてください|[A-C]案|shall i|should i|want me to|would you like|"
+    r"let me know|what do you think)",
     re.IGNORECASE,
 )
 _LIST_LINE_RE = re.compile(
@@ -210,23 +313,25 @@ def _is_bare_continuation(text: str) -> bool:
 def effort_route_checks(
     raw_user_text: str, *, has_attachments: bool, user_id: int | None = None,
     tier: str | None = None, max_chars: int, content_chars: int | None = None,
-    is_reply: bool = False, is_forward: bool = False,
+    is_reply: bool = False, is_forward: bool = False, strict: bool = True,
 ) -> dict[str, bool]:
     """ADR-0079: the conditions a turn must meet for the low effort level.
 
     ``content_chars`` is the length of everything the users wrote that goes
     into the turn (the text plus channel-delta lines); the raw text length
-    when not given. Replies and forwards never qualify.
+    when not given. Replies and forwards never qualify. ``strict`` adds the
+    ``lexicon_only`` gate: only known chit-chat words may route low.
     """
     from services.invest_kb import is_investment_query
     from services.mcp_selector import pick_mcp_servers
     from services.mem0.search import should_use_memory_llm_mode
 
     text = (raw_user_text or "").strip()
+    norm = unicodedata.normalize("NFKC", text)
     chars = len(text) if content_chars is None else content_chars
     decision = route_request(text, has_attachments=has_attachments, auto_enabled=True)
     base_servers = set(pick_mcp_servers("", user_id=user_id))
-    return {
+    checks = {
         "no_attachments": not has_attachments,
         "not_reply": not is_reply,
         "not_forward": not is_forward,
@@ -235,15 +340,22 @@ def effort_route_checks(
         "no_code": not _CODE_RE.search(text),
         "not_continuation": not _is_bare_continuation(text),
         "no_task_cue": not (_EN_TASK_RE.search(text) or _JA_TASK_RE.search(text)),
-        "no_go_cue": not _GO_RE.search(text),
-        "no_ops_cue": not _OPS_RE.search(text),
-        "no_memory_verb": not _MEMORY_RE.search(text),
-        "plain":decision.score == 0 and not decision.judgment,
+        "no_go_cue": not _GO_RE.search(norm),
+        "no_ops_cue": not _OPS_RE.search(norm),
+        "no_lookup_cue": not _LOOKUP_RE.search(norm),
+        "no_memory_verb": not _MEMORY_RE.search(norm),
+        "no_question": not _QUESTION_RE.search(norm),
+        "no_request_form": not _REQUEST_FORM_RE.search(norm.rstrip(" 。.!！~〜ー")),
+        "not_fragment": not _is_fragment(norm),
+        "plain": decision.score == 0 and not decision.judgment,
         "no_mcp": set(pick_mcp_servers(text, user_id=user_id)) <= base_servers,
         "no_recall": not should_use_memory_llm_mode(text),
         "no_invest": not is_investment_query(text),
         "not_deliberate": tier != TIER_DELIBERATE,
     }
+    if strict:
+        checks["lexicon_only"] = _lexicon_only(text)
+    return checks
 
 
 def _asked_or_planned(text: str) -> bool:
@@ -253,8 +365,8 @@ def _asked_or_planned(text: str) -> bool:
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
         return False
-    tail = _TAIL_STRIP_RE.sub("", lines[-1])
-    return tail.endswith(("?", "？")) or bool(_PROPOSAL_RE.search(tail))
+    last = unicodedata.normalize("NFKC", lines[-1])
+    return _TAIL_STRIP_RE.sub("", last).endswith("?") or bool(_PROPOSAL_RE.search(last))
 
 
 def previous_turn_plain(history: list[dict]) -> bool:

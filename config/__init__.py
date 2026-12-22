@@ -481,6 +481,12 @@ CLAUDE_EFFORT = os.environ.get(
 EFFORT_ROUTER_ENABLED = os.environ.get("EFFORT_ROUTER_ENABLED", "false").lower() == "true"
 EFFORT_ROUTER_LOW_EFFORT = os.environ.get("EFFORT_ROUTER_LOW_EFFORT", "low")
 EFFORT_ROUTER_MAX_CHARS = int(os.environ.get("EFFORT_ROUTER_MAX_CHARS", "200"))
+# Strict (default): a turn must also consist only of known chit-chat words
+# (router._CHAT_LEXICON); anything else stays at the configured effort.
+# "false" (or "0") keeps only the negative cue checks.
+EFFORT_ROUTER_STRICT = (
+    os.environ.get("EFFORT_ROUTER_STRICT", "true").strip().lower() not in ("false", "0")
+)
 EFFORT_MARKERS_REPLAY = os.environ.get("EFFORT_MARKERS_REPLAY", "1") != "0"
 # Honor server-supplied retry-after on transient errors (audit #5). When the
 # server asks for a wait longer than this, give up immediately with the

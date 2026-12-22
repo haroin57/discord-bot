@@ -141,15 +141,42 @@ def checks(text: str, **kw) -> dict[str, bool]:
 
 def test_plain_short_turn_passes_every_check():
     assert all(checks("おはよう").values())
-    assert all(checks("今日は寒いね").values())
+    assert checks("おはよう")["lexicon_only"] is True
+    # Non-strict: the cue checks only, no lexicon gate.
+    assert "lexicon_only" not in checks("おはよう", strict=False)
+    assert all(checks("今日は寒いね", strict=False).values())
 
 
-@pytest.mark.parametrize("text", [
-    "おはよう", "ありがとう", "おやすみなさい", "今日は寒いね", "正直眠い",
-    "なんでもない", "thanks!", "good morning", "lol nice",
-])
-def test_greetings_thanks_and_chit_chat_still_route_low(text):
-    assert all(checks(text).values()), checks(text)
+# Strict mode (the default): only known chit-chat words route low.
+STRICT_CHIT_CHAT = [
+    "おはよう", "おはようございます！", "おやすみー", "ただいま", "おかえり〜",
+    "ありがとう", "ありがと！", "thanks!", "thank you", "ごめんね", "なるほどね",
+    "そっか", "そうなんだ", "わかった、ありがとう", "草", "すごい！", "えらい",
+    "かわいい", "やったー！", "よかったー", "眠い…", "疲れたー", "おつかれさまです",
+    "good morning", "good night", "lol nice", "wow", "了解です、ありがとうございます",
+    "お疲れ様でした🙏", "そっかぁ、よかった",
+]
+# Harmless, but not in the lexicon: they fail safe to the configured effort.
+# This is the price of the strict gate.
+STRICT_UNKNOWN = [
+    "今日寒いね", "お腹すいた", "雨すごいね", "猫飼いたい", "週末楽しみ",
+    "ラーメン食べた", "眠すぎる", "肩こった", "コーヒー飲んでる", "散歩した",
+    "映画よかった", "so sleepy", "i'm tired", "明日休みだ",
+]
+
+
+@pytest.mark.parametrize("text", STRICT_CHIT_CHAT)
+def test_strict_chit_chat_still_routes_low(text):
+    result = checks(text)
+    assert all(result.values()), result
+
+
+@pytest.mark.parametrize("text", STRICT_UNKNOWN)
+def test_strict_unknown_text_fails_safe_on_the_lexicon_only(text):
+    result = checks(text)
+    assert [key for key, ok in result.items() if not ok] == ["lexicon_only"]
+    # The same text passes every cue check without the gate.
+    assert all(checks(text, strict=False).values())
 
 
 @pytest.mark.parametrize(
@@ -216,10 +243,42 @@ def test_turns_that_must_not_route_low(text, kw, failed):
         ("forget that", "no_memory_verb"),
     ],
 )
-def test_work_starting_turns_never_route_low(text, failed):
-    result = checks(text)
+@pytest.mark.parametrize("strict", [True, False])
+def test_work_starting_turns_never_route_low(text, failed, strict):
+    result = checks(text, strict=strict)
     assert result[failed] is False
     assert not all(result.values())
+
+
+# Inputs the third review found routed low (max_chars=80). Each must fail a
+# cue check in BOTH modes: with EFFORT_ROUTER_STRICT=false the cue lists are
+# all there is.
+REVIEW_3_MUST_NOT_ROUTE_LOW = [
+    # ops / liveness
+    "動いてる？", "動いてない？", "止まってる？", "死んでる？", "つながらない",
+    "繋がらない", "壊れた", "おかしい", "変だ", "治った？", "何が起きた？",
+    "何があった？", "リスタート", "how come", "what went wrong", "not working",
+    "doesn't work", "timeout", "stuck", "hung",
+    # undo / retry
+    "revert", "rollback", "ロールバック", "undo", "retry", "again", "redo",
+    "もう1回", "もう１回", "もっかい", "再度",
+    # work / lookups
+    "メモっといて", "予定入れて", "明日の天気", "今日の天気は？", "ビットコイン",
+    "今何時", "何時？", "まとめ", "tldr", "TL;DR",
+    # stop / cancel
+    "キャンセル", "やめて", "中止", "止めて", "終わらせて",
+    # bare fragments
+    "pls", "おねがいっ", "ん", "それ", "それそれ", "うーん、それ",
+]
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("text", REVIEW_3_MUST_NOT_ROUTE_LOW)
+def test_review_inputs_never_route_low_in_either_mode(text, strict):
+    result = checks(text, max_chars=80, strict=strict)
+    cue_failures = [key for key, ok in result.items() if not ok and key != "lexicon_only"]
+    assert cue_failures, result
+    assert result.get("lexicon_only") is (False if strict else None)
 
 
 def test_max_chars_is_inclusive_and_counts_full_content():
@@ -305,6 +364,17 @@ def test_pipeline_rejects_unknown_low_level(monkeypatch):
     assert bot_model._route_effort(model_input(), None) is None
 
 
+def test_pipeline_is_strict_unless_turned_off(monkeypatch):
+    assert config.EFFORT_ROUTER_STRICT is True
+    enable(monkeypatch)
+    unknown = model_input(raw_user_text="今日は寒いね")
+    route = bot_model._route_effort(unknown, None)
+    assert route.level is None and route.checks["lexicon_only"] is False
+    monkeypatch.setattr(config, "EFFORT_ROUTER_STRICT", False)
+    route = bot_model._route_effort(unknown, None)
+    assert route.level == "low" and "lexicon_only" not in route.checks
+
+
 # --- previous turn -------------------------------------------------------------
 
 
@@ -350,6 +420,13 @@ def test_previous_turn_plain():
     ("- 設定を変える\n- 再起動する", False),
     ("・ログ\n・設定", False),
     ("1) 調べる 2) 直す", False),
+    ("やりましょうか。", False),
+    ("どちらがいいですか", False),
+    ("いかがでしょうか", False),
+    ("A案とB案があります", False),
+    ("what do you think", False),
+    ("Let me know", False),
+    ("よければ教えてください", False),
     ("おはようございます。", True),
     ("1.5倍くらいですね", True),
     ("Is it? I think so.", True),
