@@ -25,9 +25,11 @@ class Prepare:
         self.block = block
         self.calls: list[tuple] = []
         self.cancelled = False
+        self.started = asyncio.Event()
 
     async def __call__(self, raw_user_text, channel_id, user_id):
         self.calls.append((raw_user_text, channel_id, user_id))
+        self.started.set()
         try:
             if self.block is not None:
                 await self.block.wait()
@@ -55,6 +57,16 @@ def _flag_default(monkeypatch):
     monkeypatch.delenv("TURN_PREWARM_ENABLED", raising=False)
 
 
+async def _until(predicate, *, timeout: float = 10.0) -> None:
+    """Poll ``predicate`` until it holds; the bound only catches a hang."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError("condition not reached")
+        await asyncio.sleep(0.001)
+
+
 def _start(prepare, *, raw="hello", track=None):
     track = track or _tracker()[0]
     return turn_prewarm.start(
@@ -80,17 +92,22 @@ async def test_prewarmed_result_is_consumed_exactly_once():
 
 
 @pytest.mark.asyncio
-async def test_key_mismatch_cancels_the_prewarm_and_runs_inline():
+@pytest.mark.parametrize(
+    "call",
+    [("edited text", CHANNEL, USER), ("hello", 333, USER), ("hello", CHANNEL, 444)],
+    ids=["text", "channel", "user"],
+)
+async def test_key_mismatch_cancels_the_prewarm_and_runs_inline(call):
     block = asyncio.Event()
     prewarmed = Prepare(block=block)
     inline = Prepare(({"inline": {}}, None))
     token = _start(prewarmed, raw="hello")
     state = turn_prewarm.current_turn_prewarm.get()
-    await asyncio.sleep(0)
+    await asyncio.wait_for(prewarmed.started.wait(), 10)
     try:
-        result = await turn_prewarm.take_or_run(inline, "edited text", CHANNEL, USER)
+        result = await turn_prewarm.take_or_run(inline, *call)
         assert result == ({"inline": {}}, None)
-        assert inline.calls == [("edited text", CHANNEL, USER)]
+        assert inline.calls == [call]
         await asyncio.gather(state.task, return_exceptions=True)
         assert state.task.cancelled() and prewarmed.cancelled
     finally:
@@ -117,7 +134,7 @@ async def test_finish_cancels_and_drains_and_deactivates():
     prewarmed = Prepare(block=asyncio.Event())
     track, tasks = _tracker()
     token = _start(prewarmed, track=track)
-    await asyncio.sleep(0)
+    await asyncio.wait_for(prewarmed.started.wait(), 10)
     await turn_prewarm.finish(token)
     assert turn_prewarm.current_turn_prewarm.get() is None
     assert all(task.done() for task in tasks)
@@ -183,7 +200,8 @@ async def test_caller_cancellation_while_waiting_cancels_the_prewarm():
     waiter = asyncio.create_task(
         turn_prewarm.take_or_run(Prepare(), "hello", CHANNEL, USER)
     )
-    await asyncio.sleep(0)
+    await asyncio.wait_for(prewarmed.started.wait(), 10)
+    await _until(lambda: state.consumed)  # the waiter holds the prewarm
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiter
@@ -318,3 +336,52 @@ async def test_replaced_model_boundary_starts_no_prewarm(model_boundary, monkeyp
     message.remove_reaction = AsyncMock()
     await model_boundary.bot.bot.on_message(message)
     assert model_boundary.prewarmed.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop", ["cancel", "error"])
+async def test_turn_dropped_before_the_model_call_drains_its_prewarm(model_boundary, monkeypatch, drop):
+    from tests._e2e_harness import ADMIN_ID, WAKE_KEYWORD, make_message
+
+    bot = model_boundary.bot
+    block = asyncio.Event()
+    prewarmed = Prepare(block=block)  # still selecting when the turn drops
+    monkeypatch.setattr("services.claude_api.entry._prepare_mcp_and_replay", prewarmed)
+    recall = asyncio.Event()
+    states: list = []
+
+    async def dropped_context(**_kwargs):
+        states.append(turn_prewarm.current_turn_prewarm.get())
+        # Drop only once the prewarm is selecting, whatever ran in between.
+        await asyncio.wait_for(prewarmed.started.wait(), 10)
+        recall.set()
+        if drop == "error":
+            raise RuntimeError("recall failed")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(bot.bot_context, "prepare_context", dropped_context)
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        message = make_message(author_id=ADMIN_ID, content=f"{WAKE_KEYWORD} dropped turn")
+        message.remove_reaction = AsyncMock()
+        turn = asyncio.create_task(bot.bot.on_message(message))
+        await asyncio.wait_for(recall.wait(), 10)
+        if drop == "cancel":
+            turn.cancel()
+        await asyncio.wait_for(asyncio.gather(turn, return_exceptions=True), 10)
+        state = states[0]
+        assert state is not None and state.task.done() and state.task.cancelled()
+        assert prewarmed.cancelled
+        assert "result" not in model_boundary.seen  # the model was never called
+        assert not [
+            task for task in asyncio.all_tasks()
+            if task.get_name() == "turn_prewarm" and not task.done()
+        ]
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous_handler)
+    assert unhandled == []

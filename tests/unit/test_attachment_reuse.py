@@ -250,23 +250,37 @@ async def test_cancelled_scope_does_not_leave_receipts(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_context_seams_keep_provenance_scopes_separate():
+@pytest.mark.parametrize('overlap, slow_direct', [('1', False), ('1', True), ('0', False)])
+async def test_context_seams_keep_provenance_scopes_separate(monkeypatch, overlap, slow_direct):
     from bot_pipeline import context
     from bot_pipeline.admission import AttachmentLimits
-    scopes, permissions = [], []
-    item = attachment()
+    monkeypatch.setenv('TURN_ATTACH_OVERLAP_ENABLED', overlap)
+    direct_item = attachment()
+    reply_item = NS(**{**vars(attachment()), 'id': 456})
+    image_scopes, binary_scopes, permissions, finished = {}, {}, {}, []
+    reply_done = asyncio.Event()
+    def group(attachments):
+        return 'direct' if attachments[0] is direct_item else 'reply'
     async def images(http, attachments):
-        scopes.append(downloader._validated_attachments.get())
+        name = group(attachments)
+        if slow_direct and name == 'direct':
+            # Group 0 is slow: group 1 runs to completion first.
+            await asyncio.wait_for(reply_done.wait(), 10)
+        image_scopes[name] = downloader._validated_attachments.get()
         return []
     async def binaries(http, attachments, *, caller_is_admin):
-        permissions.append(caller_is_admin)
-        # Groups overlap (#151 C9): the n-th group's arbitraries run in the
-        # scope its own images ran in, not in the most recent one.
-        assert downloader._validated_attachments.get() is scopes[len(permissions) - 1]
+        # Keyed by group identity, not call order: with overlapping groups
+        # each group's arbitraries must run in the scope its own images ran in.
+        name = group(attachments)
+        permissions[name] = caller_is_admin
+        binary_scopes[name] = downloader._validated_attachments.get()
+        finished.append(name)
+        if name == 'reply':
+            reply_done.set()
         return []
     async def value(result):
         return result
-    owner = NS(reply=value(('', [item], False)), links=value('question'), thread=value(''),
+    owner = NS(reply=value(('', [reply_item], False)), links=value('question'), thread=value(''),
                cross_thread=value(''), mem0=None, invest_kb=None, history_search=None,
                history_embed=None, will_resume=False, close=AsyncMock())
     deps = context.ContextDeps(
@@ -281,14 +295,23 @@ async def test_context_seams_keep_provenance_scopes_separate():
     )
     config = context.ContextConfig(set(), 1000, 5, False, 3, 1, False, 1, False, 1,
                                    AttachmentLimits({'image/png'}, {'text/plain'}, 10, 10, 10))
-    result = await context.prepare_context(
-        bot=NS(), message=NS(attachments=[item], author=NS(id=1), channel=NS(id=2), id=3),
+    result = await asyncio.wait_for(context.prepare_context(
+        bot=NS(), message=NS(attachments=[direct_item], author=NS(id=1), channel=NS(id=2), id=3),
         status=NS(update=AsyncMock()), prompt='question', raw_user_text='question', caller_is_admin=True,
         mem0_user_id='1', will_resume_override=False, image_paths=[], config=config, deps=deps,
-    )
-    assert len(scopes) == 2 and all(scope is not None for scope in scopes)
-    assert scopes[0] is not scopes[1]
-    assert permissions == [True, False]
+    ), 10)
+    assert set(image_scopes) == {'direct', 'reply'}
+    assert all(scope is not None for scope in image_scopes.values())
+    assert image_scopes['direct'] is not image_scopes['reply']
+    assert binary_scopes['direct'] is image_scopes['direct']
+    assert binary_scopes['reply'] is image_scopes['reply']
+    assert permissions == {'direct': True, 'reply': False}
+    if slow_direct:
+        assert finished == ['reply', 'direct']
+    elif overlap == '0':
+        assert finished == ['direct', 'reply']
+    else:
+        assert sorted(finished) == ['direct', 'reply']
     assert downloader._validated_attachments.get() is None
     await result.close()
 
