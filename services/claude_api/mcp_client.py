@@ -573,8 +573,11 @@ class _ServerOwner:
 
     @property
     def failed(self) -> bool:
-        return self.ready.done() and (
-            self.ready.cancelled() or self.ready.exception() is not None
+        """The server never started, or its owner already ended (a transport
+        crash or child exit after ``ready``): its handle must not be used."""
+        return self.task.done() or (
+            self.ready.done()
+            and (self.ready.cancelled() or self.ready.exception() is not None)
         )
 
     async def _run(self) -> None:
@@ -594,6 +597,10 @@ class _ServerOwner:
                 self.ready.cancel()
                 raise
             except Exception as exc:
+                log.warning(
+                    "MCP spawn (%s) failed for %s: %s: %s",
+                    self._reason, self.key, type(exc).__name__, exc,
+                )
                 if not self.ready.done():
                     self.ready.set_exception(exc)
                 return
@@ -679,10 +686,19 @@ class McpPool:
     ) -> McpServerHandle:
         """Return an existing handle or spawn the configured server.
 
-        ``reason`` ("eager" / "lazy") only labels the spawn log line.
+        ``reason`` ("eager" / "lazy") only labels the spawn log line. A
+        startup failure (including the startup timeout) is raised as a
+        ``RuntimeError`` that names the server, so the tool loop reports a
+        server that did not start rather than a slow tool.
         """
         if name in self.handles:
-            return self.handles[name]
+            owner = self._owners.get(name)
+            if owner is None or not owner.failed:
+                return self.handles[name]
+            # Its owner ended after the server was ready: never hand out the
+            # dead session again; the next call spawns a fresh one.
+            log.warning("MCP server %s stopped during the turn; spawning it again", name)
+            del self.handles[name]
         if not owner_tasks_enabled():
             return await self._ensure_spawned_inline(name, reason)
         owner = self._owners.get(name)
@@ -698,6 +714,12 @@ class McpPool:
                 # The spawn was stopped (pool closing), not this waiter.
                 raise RuntimeError(f"MCP server '{name}' spawn was stopped") from None
             raise
+        except Exception as exc:
+            # Server name and error type only: the original message can carry
+            # the child's command line. The detail is in the owner's log line.
+            raise RuntimeError(
+                f"MCP server '{name}' failed to start ({type(exc).__name__})"
+            ) from exc
         return self.handles.setdefault(name, handle)
 
     def _start_owner(self, name: str, reason: str) -> _ServerOwner:
