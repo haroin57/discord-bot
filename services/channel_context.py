@@ -50,6 +50,9 @@ current_turn_channel_delta: ContextVar["TurnDeltaRecord | None"] = ContextVar(
 # Coverage: is the JSONL complete between a watermark and now?
 # ---------------------------------------------------------------------------
 _live_since_ms: int = int(time.time() * 1000)
+# Bumped by every mark_live: a backfill that started in an earlier live period
+# must not mark a channel covered for the current one.
+_live_epoch = 0
 _backfilled_channels: set[int] = set()
 _indexed_ids: "OrderedDict[tuple[int, int], None]" = OrderedDict()
 _INDEXED_IDS_MAX = 20_000
@@ -65,8 +68,9 @@ def mark_live(now_ms: int | None = None) -> int:
     Anything older than this moment and newer than a channel's watermark may
     be missing from the JSONL until that channel is backfilled again.
     """
-    global _live_since_ms
+    global _live_since_ms, _live_epoch
     _live_since_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    _live_epoch += 1
     _backfilled_channels.clear()
     return _live_since_ms
 
@@ -75,7 +79,13 @@ def live_since_ms() -> int:
     return _live_since_ms
 
 
-def mark_backfilled(channel_id: int) -> None:
+def live_epoch() -> int:
+    return _live_epoch
+
+
+def mark_backfilled(channel_id: int, epoch: int | None = None) -> None:
+    if epoch is not None and epoch != _live_epoch:
+        return
     _backfilled_channels.add(channel_id)
 
 
@@ -711,6 +721,7 @@ async def collect_channel_delta(
         return ChannelDelta(has_transcript=False)
     fill_failed = False
     if has_gap(channel_id, tail.anchor_id):
+        epoch = _live_epoch
         try:
             async with asyncio.timeout(CHANNEL_DELTA_GAP_FILL_TIMEOUT_S):
                 async with _backfill_lock(channel_id):
@@ -726,7 +737,7 @@ async def collect_channel_delta(
                             cap_text=cap_text or (lambda text, _limit: text),
                             max_chars=max_chars,
                         )
-                        mark_backfilled(channel_id)
+                        mark_backfilled(channel_id, epoch)
                         log.info(
                             "channel delta gap fill ch=%s after=%s written=%d "
                             "pending=%d truncated=%s",
@@ -748,3 +759,146 @@ async def collect_channel_delta(
         max_message_chars=CHANNEL_DELTA_MAX_MESSAGE_CHARS,
         fill_failed=fill_failed,
     )
+
+
+# ---------------------------------------------------------------------------
+# Startup backfill (on_ready)
+# ---------------------------------------------------------------------------
+_startup_lock = asyncio.Lock()
+_PENDING_NOTICE = (
+    "（自動通知）bot が止まっている間に、このチャンネルで {count} 件のメンションを"
+    "いただいていました。内容は記録してあるので、次に話しかけてもらえれば、"
+    "そこから拾って返します。"
+)
+
+
+def active_channel_ids(
+    history_dir: str,
+    *,
+    days: int,
+    limit: int,
+    now: float | None = None,
+) -> list[int]:
+    """Channels whose JSONL changed within ``days``, most recent first."""
+    import os
+
+    cutoff = (now if now is not None else time.time()) - days * 86400
+    found: list[tuple[float, int]] = []
+    try:
+        entries = list(os.scandir(history_dir))
+    except OSError:
+        return []
+    for entry in entries:
+        name = entry.name
+        if not name.endswith(".jsonl") or not name[:-6].isdigit():
+            continue
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        if mtime >= cutoff:
+            found.append((mtime, int(name[:-6])))
+    found.sort(reverse=True)
+    return [channel_id for _mtime, channel_id in found[:limit]]
+
+
+async def _resolve_channel(client: Any, channel_id: int) -> Any:
+    channel = client.get_channel(channel_id)
+    if channel is None:
+        channel = await client.fetch_channel(channel_id)
+    return channel
+
+
+async def backfill_active_channels(
+    client: Any,
+    *,
+    addresses_bot: Callable[[Any], bool] | None,
+    cap_text: Callable[[str, int], str],
+    max_chars: int,
+    now_ms: int | None = None,
+) -> dict[int, BackfillResult]:
+    """Backfill the downtime of recently active channels, one at a time.
+
+    Never raises: a failing channel is logged and skipped, so startup is
+    never blocked or failed by Discord errors / rate limits. Replies are
+    never sent unless CHANNEL_BACKFILL_NOTIFY_PENDING is on (default off).
+    """
+    from config import (
+        CHANNEL_BACKFILL_DAYS,
+        CHANNEL_BACKFILL_ENABLED,
+        CHANNEL_BACKFILL_MAX_CHANNELS,
+        CHANNEL_BACKFILL_MAX_MESSAGES,
+        CHANNEL_BACKFILL_NOTIFY_PENDING,
+        HISTORY_DIR,
+    )
+    from services.session import _timestamp_ms, ms_to_snowflake, scan_channel_tail
+
+    results: dict[int, BackfillResult] = {}
+    if not CHANNEL_BACKFILL_ENABLED:
+        return results
+    async with _startup_lock:
+        epoch = _live_epoch
+        before_id = ms_to_snowflake(_live_since_ms)
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        bot_user_id = getattr(getattr(client, "user", None), "id", None)
+        channel_ids = await asyncio.to_thread(
+            active_channel_ids,
+            HISTORY_DIR,
+            days=CHANNEL_BACKFILL_DAYS,
+            limit=CHANNEL_BACKFILL_MAX_CHANNELS,
+            now=now / 1000,
+        )
+        for channel_id in channel_ids:
+            if epoch != _live_epoch:
+                log.info("channel backfill superseded by a newer ready; stopping")
+                break
+            try:
+                tail = await asyncio.to_thread(scan_channel_tail, channel_id)
+                last_ms = _timestamp_ms(tail.last_turn_ts)
+                if not tail.has_turn or last_ms is None:
+                    continue
+                if now - last_ms > CHANNEL_BACKFILL_DAYS * 86_400_000:
+                    continue
+                if not has_gap(channel_id, tail.anchor_id):
+                    continue
+                channel = await _resolve_channel(client, channel_id)
+                async with _backfill_lock(channel_id):
+                    if not has_gap(channel_id, tail.anchor_id):
+                        continue
+                    after_id = backfill_after_id(tail)
+                    result = await backfill_channel(
+                        channel,
+                        after_id=after_id,
+                        before_id=before_id,
+                        cap=CHANNEL_BACKFILL_MAX_MESSAGES,
+                        bot_user_id=bot_user_id,
+                        addresses_bot=addresses_bot,
+                        cap_text=cap_text,
+                        max_chars=max_chars,
+                    )
+                    mark_backfilled(channel_id, epoch)
+                results[channel_id] = result
+                log.info(
+                    "channel backfill ch=%s after=%s fetched=%d written=%d "
+                    "pending=%d truncated=%s",
+                    channel_id, after_id, result.fetched, result.written,
+                    result.pending, result.truncated,
+                )
+                if CHANNEL_BACKFILL_NOTIFY_PENDING and result.newest_pending is not None:
+                    await _notify_pending(result)
+            except Exception as exc:  # noqa: BLE001 — never fail startup
+                log.warning("channel backfill failed ch=%s: %s", channel_id, exc)
+    return results
+
+
+async def _notify_pending(result: BackfillResult) -> None:
+    import discord
+
+    try:
+        await result.newest_pending.reply(
+            _PENDING_NOTICE.format(count=result.pending),
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("pending-mention notice failed: %s", exc)

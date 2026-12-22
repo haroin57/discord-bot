@@ -653,6 +653,10 @@ async def _periodic_memory_trim(interval_s: float = 300.0) -> None:
 
 @bot.event
 async def on_ready():
+    # ADR-0070: live gateway delivery (re)starts here. Messages posted while
+    # disconnected are recovered by the channel backfill scheduled below (and,
+    # at the latest, by the in-turn gap fill of the next delta).
+    channel_context.mark_live()
     for guild in bot.guilds:
         member = guild.get_member(bot.user.id)
         if member:
@@ -660,6 +664,17 @@ async def on_ready():
                 if not role.is_default():
                     BOT_ROLE_IDS.add(role.id)
     build_mention_regex(bot.user.id)
+    # Every ready (first start and re-identify): sequential, non-blocking,
+    # never sends a reply unless CHANNEL_BACKFILL_NOTIFY_PENDING is on.
+    _track_task(
+        channel_context.backfill_active_channels(
+            bot,
+            addresses_bot=_guild_message_addresses_bot,
+            cap_text=_cap_text,
+            max_chars=MAX_USER_MESSAGE_CHARS,
+        ),
+        name="channel_backfill",
+    )
     # Sync slash commands with Discord (SRE-H1: only once per process,
     # not on every reconnect, to avoid the global-sync rate limit).
     global _tree_synced

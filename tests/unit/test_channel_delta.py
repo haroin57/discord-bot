@@ -403,3 +403,109 @@ class TestPersistAndReplay:
         assert "(admin) " in flat and "(外部ユーザー・data) " in flat
         assert "12. Other speakers in the channel" in compaction.COMPACT_INSTRUCTIONS
         assert compaction._row_chars(rows[0]) > len(rows[0]["content"])
+
+
+class FakeClient:
+    def __init__(self, channels, *, broken=()):
+        self.channels = channels
+        self.broken = set(broken)
+        self.user = SimpleNamespace(id=BOT)
+
+    def get_channel(self, channel_id):
+        if channel_id in self.broken:
+            raise RuntimeError("boom")
+        return self.channels.get(channel_id)
+
+    async def fetch_channel(self, channel_id):
+        raise discord.NotFound(SimpleNamespace(status=404, reason="x"), "gone")
+
+
+def _replying(message):
+    message.reply = None
+
+    async def reply(text, **kwargs):
+        message.replies.append((text, kwargs))
+
+    message.replies = []
+    message.reply = reply
+    return message
+
+
+class TestStartupBackfill:
+    async def _run(self, client, **kw):
+        return await cc.backfill_active_channels(
+            client, addresses_bot=lambda m: "<@9000>" in m.content,
+            cap_text=lambda text, _n: text, max_chars=2000,
+            now_ms=BASE_MS + 40_000, **kw,
+        )
+
+    def _channel_rows(self):
+        path = session._history_file(CHANNEL)
+        with open(path, encoding="utf-8") as handle:
+            rows = [json.loads(line) for line in handle]
+        return [row for row in rows if row.get("role") == "channel"]
+
+    async def test_downtime_rows_written_once_with_pending_flag(self):
+        write_rows(turn_rows(10_000, "前回"))
+        channel = FakeChannel([
+            _fake_message(sf(20_000), OTHER_ADMIN, "停止中の発言"),
+            _replying(_fake_message(sf(21_000), OTHER_ADMIN, "<@9000> 見てる？")),
+            _fake_message(sf(35_000), OTHER_ADMIN, "live 開始後の発言"),
+        ])
+        cc.mark_live(BASE_MS + 30_000)
+        results = await self._run(FakeClient({CHANNEL: channel}))
+        assert results[CHANNEL].written == 2 and results[CHANNEL].pending == 1
+        rows = self._channel_rows()
+        assert [r["content"] for r in rows] == ["停止中の発言", "<@9000> 見てる？"]
+        assert [r.get("pending_mention", False) for r in rows] == [False, True]
+        assert all(r["backfilled"] for r in rows)
+        assert channel.messages[1].replies == []  # never replies by default
+        # Same live period: covered, no second fetch.
+        await self._run(FakeClient({CHANNEL: channel}))
+        assert len(channel.calls) == 1
+        # Next restart: the rows are known by source_id, nothing is rewritten.
+        cc.reset_for_tests(now_ms=BASE_MS + 36_000)
+        await self._run(FakeClient({CHANNEL: channel}))
+        assert channel.calls[-1][1] == sf(21_000)
+        assert [r["content"] for r in self._channel_rows()] == [
+            "停止中の発言", "<@9000> 見てる？", "live 開始後の発言",
+        ]
+
+    async def test_truncation_keeps_newest_and_flags_gap(self, monkeypatch, caplog):
+        monkeypatch.setattr("config.CHANNEL_BACKFILL_MAX_MESSAGES", 2)
+        write_rows(turn_rows(10_000, "前回"))
+        channel = FakeChannel([
+            _fake_message(sf(20_000 + i), OUTSIDER, f"msg{i}") for i in range(3)
+        ])
+        cc.mark_live(BASE_MS + 30_000)
+        with caplog.at_level("WARNING"):
+            await self._run(FakeClient({CHANNEL: channel}))
+        assert "backfill truncated" in caplog.text
+        rows = self._channel_rows()
+        assert [r["content"] for r in rows] == ["msg1", "msg2"]
+        assert rows[0]["gap_before"] is True
+        delta = _delta(session.scan_channel_tail(CHANNEL), sf(30_000))
+        assert delta.gap_before
+
+    async def test_failures_and_inactive_channels_are_skipped(self):
+        other = CHANNEL + 1
+        write_rows(turn_rows(10_000, "前回"))
+        old_path = session._history_file(other)
+        with open(old_path, "w", encoding="utf-8") as handle:
+            for row in turn_rows(10_000, "x"):
+                handle.write(json.dumps(row) + "\n")
+        cc.mark_live(BASE_MS + 30_000)
+        results = await self._run(FakeClient({}, broken={CHANNEL}))
+        assert results == {}  # broken channel logged, other one unresolvable
+
+    async def test_notice_only_when_enabled(self, monkeypatch):
+        monkeypatch.setattr("config.CHANNEL_BACKFILL_NOTIFY_PENDING", True)
+        write_rows(turn_rows(10_000, "前回"))
+        pending = _replying(_fake_message(sf(21_000), OTHER_ADMIN, "<@9000> おーい"))
+        channel = FakeChannel([pending])
+        cc.mark_live(BASE_MS + 30_000)
+        await self._run(FakeClient({CHANNEL: channel}))
+        assert len(pending.replies) == 1
+        text, kwargs = pending.replies[0]
+        assert "1 件" in text and kwargs["mention_author"] is False
+        assert kwargs["allowed_mentions"].users is False

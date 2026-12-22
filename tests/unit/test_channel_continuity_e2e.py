@@ -9,6 +9,7 @@ JSONL written here is what production would write.
 from __future__ import annotations
 
 import time
+import unicodedata
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
@@ -235,3 +236,94 @@ async def test_delta_survives_transcript_rebuild(capture, monkeypatch):
     assert "REPLAYED-FACT" in users[1]
     assert users[1].index("REPLAYED-FACT") < users[1].index("ping")
     assert [m["role"] for m in messages] == ["user", "assistant"] * 3
+
+
+def discord_history(messages):
+    """channel.history fake honouring after/before/limit like discord.py."""
+
+    def history(limit=50, before=None, after=None, oldest_first=None):
+        before_id = getattr(before, "id", None)
+        after_id = getattr(after, "id", None)
+        selected = [
+            m for m in messages
+            if (before_id is None or m.id < before_id)
+            and (after_id is None or m.id > after_id)
+        ]
+        newest_first = not (oldest_first if oldest_first is not None else after is not None)
+        selected.sort(key=lambda m: m.id, reverse=newest_first)
+
+        async def _gen():
+            for item in selected[:limit]:
+                yield item
+
+        return _gen()
+
+    return history
+
+
+@pytest.mark.parametrize("startup_backfill", [True, False])
+async def test_1222_downtime_messages_visible_on_second_ping(
+    capture, monkeypatch, startup_backfill,
+):
+    """#150 regression: 3 messages during downtime -> restart -> ping (full)
+    -> ping (lean). The 2nd ping and a transcript rebuild still see all 3."""
+    from tests._e2e_harness import make_attachment, make_message
+
+    bot = ensure_bot_module()
+    channel = make_channel(channel_id=CHANNEL)
+    await first_turn(capture, channel, "前日の話")
+
+    downtime = [
+        make_message(author_id=SECOND_ADMIN_ID, display_name="b0nchichi",
+                     channel=channel, content="なかなか減らねーな",
+                     attachments=[make_attachment(filename="chart1.png")],
+                     message_id=now_id(-20_000)),
+        make_message(author_id=SECOND_ADMIN_ID, display_name="b0nchichi",
+                     channel=channel, content=f"<@{BOT_USER_ID}> なかなか減らねえ",
+                     attachments=[make_attachment(filename="chart1.png")],
+                     message_id=now_id(-19_000)),
+        make_message(author_id=SECOND_ADMIN_ID, display_name="b0nchichi",
+                     channel=channel, content=f"<@{BOT_USER_ID}> (･д･)ﾁｯ",
+                     message_id=now_id(-18_000)),
+    ]
+    for item in downtime:
+        item.author.bot = False
+    channel.history = discord_history(downtime)
+    # Restart: nothing above reached the JSONL; live delivery starts now.
+    cc.mark_live(int(time.time() * 1000) - 15_000)
+    if startup_backfill:
+        monkeypatch.setattr(bot.bot, "get_channel", lambda cid: channel)
+        results = await cc.backfill_active_channels(
+            bot.bot, addresses_bot=bot._guild_message_addresses_bot,
+            cap_text=bot._cap_text, max_chars=2000,
+        )
+        assert results[CHANNEL].written == 3 and results[CHANNEL].pending == 2
+
+    # Prompt text is NFKC-folded by the sanitizer ("(･д･)ﾁｯ" -> "(・д・)チッ").
+    texts = [unicodedata.normalize("NFKC", t)
+             for t in ("なかなか減らねーな", "なかなか減らねえ", "(･д･)ﾁｯ")]
+    first = await drive(capture, author_id=ADMIN_ID, channel=channel,
+                        content=f"{WAKE_KEYWORD} ping", message_id=now_id(-5_000))
+    assert first.prompt.startswith("[Trusted context")  # full path
+    for text in texts:
+        assert text in first.prompt
+    assert "[添付: chart1.png]" in first.prompt
+    assert "[未応答のメンション: 2 件" in first.prompt
+
+    lean(monkeypatch)
+    second = await drive(capture, author_id=ADMIN_ID, channel=channel,
+                         content=f"{WAKE_KEYWORD} ping", message_id=now_id())
+    assert second.prompt.startswith("[現在の発言者:")  # lean path
+    # What the 2nd ping's model receives: the replayed transcript + its prompt.
+    messages, _snapshot, _ts = session.load_api_replay_channel(CHANNEL)
+    replay = "\n".join(m["content"] for m in messages if isinstance(m["content"], str))
+    for text in texts:
+        assert text in replay
+        assert replay.count(text) == 1  # no duplication in the transcript
+        assert text not in second.prompt  # nor re-shown by the 2nd delta
+
+    # Transcript rebuild (fresh process view of the JSONL): still there.
+    cc.reset_for_tests()
+    session._stable_api_replay_window.__init__(max_channels=10)
+    rebuilt, _s, _t = session.load_api_replay_channel(CHANNEL)
+    assert rebuilt == messages
