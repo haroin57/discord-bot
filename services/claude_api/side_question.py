@@ -47,6 +47,12 @@ import time
 from dataclasses import dataclass
 
 from config import CLAUDE_EFFORT, CLAUDE_MODEL, CWD, SYSTEM_PROMPT
+from services.effort_markers import (
+    effort_level,
+    effort_markers_enabled,
+    live_marker,
+    with_live_marker,
+)
 from services.session import load_api_replay_channel
 
 from services.claude_api.client import MODEL_BETAS
@@ -137,10 +143,16 @@ async def answer_side_question(
     #    getMessagesAfterCompactBoundary). run_agent_loop mutates ``history`` in
     #    place and appends the prompt itself, so hand it a copy and keep
     #    ``prior`` for the metric.
-    prior, _snapshot, _ts = await asyncio.to_thread(
-        load_api_replay_channel, channel_id
-    )
+    loaded = await asyncio.to_thread(load_api_replay_channel, channel_id)
+    prior, _snapshot, _ts = loaded
     history = list(prior)
+    # ADR-0079: replayed effort markers leave their last level in force; put
+    # the side question back on its own effort (nothing is stored for it).
+    marker = (
+        live_marker(getattr(loaded, "effort_current", None), effort_level(effort))
+        if effort_markers_enabled()
+        else None
+    )
 
     # 2. Wrap the question in the upstream side-question system-reminder. Like
     #    upstream, the reminder is injected into the user message (not the system
@@ -153,7 +165,7 @@ async def answer_side_question(
     #    (the request carries no ``tools`` field, so the model cannot emit a
     #    tool_use block); the deny-all gate is belt-and-suspenders.
     async with StallWatchdog(channel_id) as watchdog:
-        result = await run_agent_loop(
+        result = await with_live_marker(marker, run_agent_loop(
             prompt,
             channel_id,
             history=history,
@@ -169,7 +181,7 @@ async def answer_side_question(
             budget_role="admin",
             output_config_override={"effort": effort or CLAUDE_EFFORT},
             active_mcp_keys=[],
-        )
+        ))
 
     usage = result.usage_total or {}
     input_tokens = (

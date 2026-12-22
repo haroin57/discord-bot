@@ -66,6 +66,53 @@ class ModelResult:
     route_judgment: bool
 
 
+def _route_effort(data: ModelInput, tier: str | None) -> str | None:
+    """ADR-0079: per-message effort level for this turn (None: configured).
+
+    EFFORT_ROUTER_ENABLED (default off) switches it on; off returns None, so
+    the provider adds no marker. Claude only, and a /effort override wins: the
+    router is not consulted then.
+    """
+    from services.effort_markers import effort_level, effort_markers_enabled
+    from services.providers.policy import PROVIDER_CLAUDE
+
+    if (
+        data.provider != PROVIDER_CLAUDE
+        or data.forced_effort
+        or not effort_markers_enabled()
+    ):
+        return None
+    try:
+        from config import EFFORT_ROUTER_LOW_EFFORT, EFFORT_ROUTER_MAX_CHARS
+        from services.claude_api.router import effort_route_checks
+
+        low = effort_level(EFFORT_ROUTER_LOW_EFFORT)
+        if low is None:
+            log.warning("effort_router: EFFORT_ROUTER_LOW_EFFORT is not an effort level")
+            return None
+        text = data.raw_user_text or ""
+        checks = effort_route_checks(
+            text,
+            has_attachments=bool(
+                data.image_paths or data.text_attachments or data.arbitrary_attachments
+            ),
+            user_id=getattr(data.message.author, "id", None),
+            tier=tier,
+            max_chars=EFFORT_ROUTER_MAX_CHARS,
+        )
+    except Exception as exc:
+        log.warning("effort_router failed (configured effort): %s", type(exc).__name__)
+        return None
+    level = low if all(checks.values()) else None
+    log.info(
+        "effort_router level=%s chars=%d %s",
+        level or "configured",
+        len(text.strip()),
+        " ".join(f"{name}={passed}" for name, passed in checks.items()),
+    )
+    return level
+
+
 async def _install_permission_handler(data: ModelInput, config: ModelConfig) -> None:
     from services.claude_api.ask_bridge import judge_approval, set_ask_handler
 
@@ -266,6 +313,9 @@ async def invoke_model(
     from services.channel_context import current_turn_channel_delta
 
     delta_token = current_turn_channel_delta.set(data.channel_delta_record)
+    from services.effort_markers import current_turn_effort_route
+
+    effort_token = current_turn_effort_route.set(_route_effort(data, tier))
     data.status.spin_start(mode=config.spinner_mode)
     try:
         response_text, session_info, actually_resumed = await deps.call_with_tools(
@@ -298,6 +348,7 @@ async def invoke_model(
         )
     finally:
         data.status.spin_stop()
+        current_turn_effort_route.reset(effort_token)
         current_turn_channel_delta.reset(delta_token)
         current_source_message_id.reset(source_token)
 

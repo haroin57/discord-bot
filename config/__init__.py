@@ -469,6 +469,14 @@ HISTORY_COMPACT_PCT_OVERRIDE = float(
 CLAUDE_EFFORT = os.environ.get(
     "CLAUDE_EFFORT", os.environ.get("CLAUDE_CODE_EFFORT_LEVEL", "medium")
 )
+# Per-message effort routing (ADR-0079). On: a plain short turn (no
+# attachments, tools, recall or deliberation cues) gets a per-message effort
+# marker at EFFORT_ROUTER_LOW_EFFORT; the top-level effort above never varies.
+# Off (default): no marker, no beta header, no `effort` field on new rows, and
+# stored fields are ignored, so requests are those of the flag-less code.
+EFFORT_ROUTER_ENABLED = os.environ.get("EFFORT_ROUTER_ENABLED", "false").lower() == "true"
+EFFORT_ROUTER_LOW_EFFORT = os.environ.get("EFFORT_ROUTER_LOW_EFFORT", "low")
+EFFORT_ROUTER_MAX_CHARS = int(os.environ.get("EFFORT_ROUTER_MAX_CHARS", "200"))
 # Honor server-supplied retry-after on transient errors (audit #5). When the
 # server asks for a wait longer than this, give up immediately with the
 # rate-limit message instead of blocking a Discord reply for minutes.

@@ -125,6 +125,41 @@ def route_request(
     return RouteDecision(tier, score, ",".join(reasons) or "no_signal", judgment)
 
 
+def effort_route_checks(
+    raw_user_text: str, *, has_attachments: bool, user_id: int | None = None,
+    tier: str | None = None, max_chars: int,
+) -> dict[str, bool]:
+    """ADR-0079: the conditions a turn must meet for the low effort level."""
+    from services.invest_kb import is_investment_query
+    from services.mcp_selector import pick_mcp_servers
+    from services.mem0.search import should_use_memory_llm_mode
+
+    text = (raw_user_text or "").strip()
+    decision = route_request(text, has_attachments=has_attachments, auto_enabled=True)
+    base_servers = set(pick_mcp_servers("", user_id=user_id))
+    return {
+        "no_attachments": not has_attachments,
+        "short": len(text) <= max_chars,
+        "plain": decision.score == 0 and not decision.judgment,
+        "no_mcp": set(pick_mcp_servers(text, user_id=user_id)) <= base_servers,
+        "no_recall": not should_use_memory_llm_mode(text),
+        "no_invest": not is_investment_query(text),
+        "not_deliberate": tier != TIER_DELIBERATE,
+    }
+
+
+def route_effort(
+    raw_user_text: str, *, has_attachments: bool, user_id: int | None = None,
+    tier: str | None = None, max_chars: int, low_effort: str = "low",
+) -> str | None:
+    """``low_effort`` when every check passes, else None (configured effort)."""
+    checks = effort_route_checks(
+        raw_user_text, has_attachments=has_attachments, user_id=user_id,
+        tier=tier, max_chars=max_chars,
+    )
+    return low_effort if all(checks.values()) else None
+
+
 async def decide_tier(
     raw_user_text: str, *, has_attachments: bool = False,
     auto_enabled: bool = True,

@@ -551,6 +551,7 @@ def build_compact_history_entries(
     api_messages: list[dict] | None = None,
     channel_delta: dict | None = None,
     sent_user_content: object = None,
+    effort: str | None = None,
 ) -> tuple[dict, dict]:
     """Build the user+assistant JSONL pair without re-saving the full prompt.
 
@@ -586,6 +587,9 @@ def build_compact_history_entries(
     went to the API. With ``HISTORY_PERSIST_SENT_USER_TURN=1`` a text-only turn
     within ``COMPACT_HISTORY_SENT_USER_CHARS`` is stored as ``sent_content``
     and replayed verbatim; anything else keeps the compact form.
+
+    ``effort`` (optional, ADR-0079) is the per-message effort level the turn
+    asked for; replay rebuilds the effort marker after this turn from it.
     """
     snapshot = extract_context_snapshot(prompt_text) or previous_context_snapshot
     user_entry: dict = {
@@ -617,6 +621,8 @@ def build_compact_history_entries(
     sent = storable_sent_content(sent_user_content)
     if sent is not None:
         user_entry["sent_content"] = sent
+    if isinstance(effort, str) and effort:
+        user_entry["effort"] = effort
     # Strip any text-form tool-call XML from the display string too, so the
     # web view / BM25 index / flattened-replay fallback never carry poison.
     # If the reply was nothing but a text-form call, the display string ends
@@ -769,6 +775,13 @@ def _tail_jsonl(
                 and isinstance(entry.get("sent_content"), str)
             ):
                 msg["sent_content"] = entry["sent_content"]
+            # ADR-0079: per-message effort level (API replay only).
+            if (
+                include_context_snapshot
+                and entry["role"] == "user"
+                and isinstance(entry.get("effort"), str)
+            ):
+                msg["effort"] = entry["effort"]
             if include_context_snapshot and isinstance(
                 entry.get("context_snapshot"), str
             ):
@@ -1311,15 +1324,22 @@ class ReplayLoad(tuple):
     ``reanchored`` (ADR-0078) is True when the stable replay window moved its
     first row on this load (first sight included): the cached message prefix
     is rebuilt anyway. False when the window kept its anchor or is not in use.
+    ``effort_current`` (ADR-0079) is the per-message effort in force after the
+    last replayed turn, or None when effort markers are off.
     """
 
     coverage: "WindowCoverage | None"
     reanchored: bool
+    effort_current: str | None
 
-    def __new__(cls, messages, snapshot, snapshot_ts, coverage=None, reanchored=False):
+    def __new__(
+        cls, messages, snapshot, snapshot_ts, coverage=None, reanchored=False,
+        effort_current=None,
+    ):
         instance = super().__new__(cls, (messages, snapshot, snapshot_ts))
         instance.coverage = coverage
         instance.reanchored = reanchored
+        instance.effort_current = effort_current
         return instance
 
 
@@ -1400,6 +1420,21 @@ def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
         start += 1
     rows = rows[start:]
 
+    # ADR-0079: per-message effort markers are rebuilt here from each user
+    # row's stored level, by the same rule the live turn used. Off (flag off
+    # or fail-safe tripped): stored levels are ignored and no marker is added.
+    from services.effort_markers import (
+        configured_effort,
+        effort_level,
+        effort_marker,
+        effort_markers_enabled,
+        next_effort_marker,
+    )
+
+    effort_on = effort_markers_enabled()
+    effort_configured = configured_effort()
+    effort_current = effort_configured
+
     messages: list[dict] = []
     for row in rows:
         if row["role"] == "assistant":
@@ -1457,27 +1492,34 @@ def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
         # not rewrite rows already in the cached prefix.
         sent = row.get("sent_content")
         if isinstance(sent, str) and sent:
-            messages.append({"role": "user", "content": sent})
-            continue
-        content = row["content"]
-        author = row.get("author")
-        if isinstance(author, str) and author:
-            content = f"[発言者: {author}]\n{content}"
-        # ADR-0070: replay the channel delta this turn saw, ahead of the turn
-        # (like context_snapshot) so a later turn never loses it (#150).
-        if row.get("channel_delta"):
-            from services.channel_context import replay_prefix
+            content = sent
+        else:
+            content = row["content"]
+            author = row.get("author")
+            if isinstance(author, str) and author:
+                content = f"[発言者: {author}]\n{content}"
+            # ADR-0070: replay the channel delta this turn saw, ahead of the
+            # turn (like context_snapshot) so a later turn never loses it.
+            if row.get("channel_delta"):
+                from services.channel_context import replay_prefix
 
-            prefix = replay_prefix(row["channel_delta"])
-            if prefix:
-                content = f"{prefix}\n\n{content}"
+                prefix = replay_prefix(row["channel_delta"])
+                if prefix:
+                    content = f"{prefix}\n\n{content}"
         messages.append({"role": "user", "content": content})
+        if effort_on:
+            marker, effort_current = next_effort_marker(
+                effort_current, effort_level(row.get("effort")), effort_configured,
+            )
+            if marker is not None:
+                messages.append(effort_marker(marker))
     # Final Yy8-style pairing sweep over the assembled window (audit #2):
     # whatever the per-row sanitization dropped, no tool_use may reach the
     # API without its tool_result and vice versa.
     messages = _prune_orphan_tool_blocks(messages)
     return ReplayLoad(
         messages, latest_snapshot, latest_snapshot_ts, coverage, reanchored,
+        effort_current if effort_on else None,
     )
 
 
@@ -1526,9 +1568,15 @@ def trim_history(
 
 def fix_history_integrity(history: list[dict]) -> None:
     """Ensure history starts with user and ends with assistant."""
-    # Remove trailing user message (incomplete exchange)
-    if history and history[-1]["role"] == "user":
-        history.pop()
+    from services.effort_markers import is_effort_marker
+
+    # Remove trailing user message (incomplete exchange), together with the
+    # effort marker that belongs to it (ADR-0079).
+    end = len(history)
+    while end and is_effort_marker(history[end - 1]):
+        end -= 1
+    if end and history[end - 1]["role"] == "user":
+        del history[end - 1:]
     # Find first user message and remove everything before it
     first_user = 0
     while first_user < len(history) and history[first_user].get("role") != "user":

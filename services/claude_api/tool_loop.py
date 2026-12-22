@@ -125,6 +125,12 @@ from services.claude_api.request_shape import (
     get_metadata,
 )
 from services.claude_api.stall import StallWatchdog
+from services.effort_markers import (
+    disable_effort_markers,
+    has_effort_markers,
+    is_effort_marker_rejection,
+    live_effort_marker,
+)
 from services.claude_api.status import _safe_status, _tool_input_hint
 from services.claude_api.tool_display import (
     _TOOL_DETAIL_FIELD_CAP,
@@ -555,6 +561,15 @@ async def run_agent_loop(
     only the assistant's prose, not the scaffolding.
     """
     history.append({"role": "user", "content": prompt})
+    # ADR-0079: this turn's per-message effort marker sits right after the
+    # user turn, where replay rebuilds it. None unless the provider set one.
+    # Consumed here so a nested loop (an Agent subagent run from a tool) never
+    # picks it up; the provider's with_live_marker restores the outer value.
+    _live_effort_marker = live_effort_marker.get()
+    if _live_effort_marker is not None:
+        live_effort_marker.set(None)
+        history.append(dict(_live_effort_marker))
+    effort_marker_retry_used = False
     active_mcp_keys = list(active_mcp_keys or [])
     last_text = ""
     # request-id of the most recent API turn — surfaced in the refusal notice
@@ -1192,6 +1207,22 @@ async def run_agent_loop(
                 )
                 return await _emit_checkpoint("stream_stall")
         except anthropic.AnthropicError as exc:
+            # ADR-0079 fail-safe: the API refused the per-message effort
+            # markers. Turn them off for the process (request building then
+            # drops them) and re-send this request once without them.
+            if (
+                not effort_marker_retry_used
+                and has_effort_markers(stream_kwargs.get("messages"))
+                and is_effort_marker_rejection(exc)
+            ):
+                effort_marker_retry_used = True
+                disable_effort_markers("api_rejected")
+                log.warning(
+                    "[ch=%d] turn=%d per-message effort rejected (400) → "
+                    "retrying once without markers",
+                    channel_id, turn + 1,
+                )
+                continue
             category = classify_anthropic_error(exc)
             log.error("agent loop API error turn=%d category=%s: %s",
                       turn, category, exc)

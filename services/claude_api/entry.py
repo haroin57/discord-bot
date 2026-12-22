@@ -68,6 +68,14 @@ from services.claude_api.microcompact import (
     microcompact_tool_results,
     select_microcompact,
 )
+from services.effort_markers import (
+    current_turn_effort_route,
+    effort_markers_enabled,
+    is_effort_marker,
+    live_marker,
+    requested_effort,
+    with_live_marker,
+)
 from services.mcp_selector import (
     get_mcp_servers_by_keys,
     select_mcp_servers,
@@ -995,6 +1003,19 @@ async def call_with_tools(
             # Rapid-refill accounting for the in-loop proactive compaction
             # (audit #19): True when this request triggered one.
             proactive_fired = False
+            # ADR-0079: per-message effort (EFFORT_ROUTER_ENABLED, default
+            # off). The level this turn asks for — a /effort override wins
+            # over the router — is stored on the user row; the marker after
+            # the live user turn follows from it and the replayed rows.
+            _turn_effort: str | None = None
+            _effort_marker: dict | None = None
+            if effort_markers_enabled():
+                _turn_effort = requested_effort(
+                    forced_effort_override, current_turn_effort_route.get(),
+                )
+                _effort_marker = live_marker(
+                    getattr(loaded_replay, "effort_current", None), _turn_effort,
+                )
 
             # ADR-0040: checkpoint auto-resume policy. run_agent_loop に渡す
             # closure — checkpoint 発生時に True を返すと loop 側が「続けて」
@@ -1171,7 +1192,9 @@ async def call_with_tools(
                         effective_model = forced_model or sticky_model or MODEL
                         # Agent tool subagent はこの effective_model を継承する。
                         _agent_dispatch["model"] = effective_model
-                        result = await run_agent_loop(
+                        # ADR-0079: only this first loop call of the request
+                        # gets the live effort marker; resume/revision do not.
+                        result = await with_live_marker(_effort_marker, run_agent_loop(
                             user_content_for_loop,
                             channel_id,
                             history=history_for_loop,
@@ -1235,7 +1258,7 @@ async def call_with_tools(
                             ),
                             # ADR-0040: checkpoint 時の自動継続ポリシー。
                             should_auto_resume=_should_auto_resume,
-                        )
+                        ))
                         response_text = result.text
                         if getattr(result, "fallback_model", None):
                             log.warning(
@@ -1971,7 +1994,11 @@ async def call_with_tools(
                     else len(prior_history)
                 )
                 new_turns = history_for_loop[_prior_len:]
-                api_messages = new_turns[1:] if len(new_turns) > 1 else None
+                # ADR-0079: the effort marker is rebuilt from the user row's
+                # ``effort`` on replay, never stored in the expansion.
+                api_messages = [
+                    m for m in new_turns[1:] if not is_effort_marker(m)
+                ] or None
                 from services.channel_context import current_row_fields
 
                 # ADR-0078: the user turn exactly as sent (new_turns[0]). Only
@@ -2017,6 +2044,9 @@ async def call_with_tools(
                     # ADR-0070: watermark + what the turn saw of the channel.
                     channel_delta=current_row_fields(channel_id),
                     sent_user_content=_persist_sent,
+                    # Not stored once the fail-safe turned markers off: the
+                    # turn then went out without one.
+                    effort=_turn_effort if effort_markers_enabled() else None,
                 )
                 await asyncio.to_thread(append_jsonl, channel_id, user_entry)
                 await asyncio.to_thread(append_jsonl, channel_id, assistant_entry)

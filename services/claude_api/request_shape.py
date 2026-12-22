@@ -12,6 +12,12 @@ from services.claude_api.client import (
     get_metadata,
 )
 from services.claude_api.model_settings import model_betas, model_thinking
+from services.effort_markers import (
+    MID_CONVERSATION_OUTPUT_CONFIG_BETA,
+    has_effort_markers,
+    markers_sendable,
+    strip_effort_markers,
+)
 
 
 REFUSAL_FALLBACK_HEADER = "x-is-refusal-fallback"
@@ -95,12 +101,22 @@ def _build_stream_kwargs_impl(
         if "opus" in (current_model or "").lower()
         else CLAUDE_MAX_TOKENS
     )
+    betas = model_betas(current_model, extra_betas)
+    # ADR-0079: per-message effort markers go out (with their beta) only to a
+    # model documented to take them while markers are on; otherwise they are
+    # dropped here, so the request is the one without the router.
+    if has_effort_markers(messages):
+        if markers_sendable(current_model):
+            if MID_CONVERSATION_OUTPUT_CONFIG_BETA not in betas:
+                betas.append(MID_CONVERSATION_OUTPUT_CONFIG_BETA)
+        else:
+            messages = strip_effort_markers(messages)
     stream_kwargs = dict(
         model=current_model,
         max_tokens=max_tokens,
         system=cached_system,
         messages=messages,
-        betas=model_betas(current_model, extra_betas),
+        betas=betas,
         metadata=get_metadata(),
         thinking=model_thinking(current_model),
         output_config=output_config_override or OUTPUT_CONFIG,
