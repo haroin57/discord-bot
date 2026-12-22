@@ -33,3 +33,14 @@
 - Tool Search OFF / STABLE=0 の環境では、切替時に1回 cache が作り直される。広告文面が dump の文面になるので、サーバー更新時は `scripts/dump_mcp_tool_schemas.py` の再実行が前提。
 - 再起動後は「呼ばれた」記録が無いので、上限を超えたマージでは古い key が外れやすい。外れた key の tool_use が履歴に残っていても、30 分の TTL リセット後と同じ状態で、再生は従来どおり動く。
 - owner タスクはターンのタスクとは別に生きるが、寿命は pool（= ターンのスタック）に縛られる。ターンのキャンセルで spawn も止まり、子プロセスも owner も残らないことをテストで固定した。
+
+## Decision (追補 1): 読み取り専用 MCP ツールの並列実行（`TOOL_PARALLEL_MCP`、既定 "1"）
+- インストール済みの mcp SDK（1.30）は request id を同期的に採番し、応答をリクエストごとの stream に振り分ける。stdio transport の書き込みは writer タスク1本で直列化される。1つの session への同時呼び出しは安全。危険なのは gather の子タスクでの lazy spawn だけで、これは A の owner task で解消済み。`MCP_OWNER_TASKS=0` のときは MCP の並列を強制的に OFF にする。
+- `CONCURRENCY_SAFE_TOOLS` は変えない。`CONCURRENCY_SAFE_MCP_TOOLS` に完全修飾名で列挙し、`_is_concurrency_safe` を通常経路と text-form rescue 経路の両方で使う。static schema に `readOnlyHint` は無く、live の x-scraper は削除系ツールも出すので、サーバー単位では許可しない。対象は brave-search の全 6 ツール、x-scraper の検索・取得 4 ツール、yfj-quote / nikkei-indexes / polymarket / minkabu-fx の全ツール（説明を確認し、すべて取得系）、context7 の 2 ツール、google-maps の `maps_*`、mem0 の `search` / `list_all` / `query_observations` / `daily_summary`。`fact_history` はサーバーにあるが static schema に無く広告されないので含めない。全名が static schema に存在することをテストで固定した。playwright・realestate・nature-remo・scholarly・mem0 の `add` / `delete` / `log_observation` は直列のまま。
+- 分割の意味は従来どおり。連続する safe ブロックを1バッチにして並列（全体 `Semaphore(10)`）、非 safe は単独で直列。結果の順序は tool_use の順。加えて、サーバーごとの上限を設ける（`TOOL_PARALLEL_MCP_PER_SERVER`、既定 4。x-scraper はコード内の上書きで 2。小さい方を採用）。サーバー枠を先に取ってから全体枠を取る。evidence の seq はバッチ開始時に block 順で採番してから渡すので、上限で待たされても台帳の順序は崩れない。
+- `tool_execution` のタイムアウトは `min(TOOL_CALL_TIMEOUT_S, TOOL_TIMEOUT_OVERRIDES[name])`。初期値は `mcp__x-scraper__search_x: 120`（平均 34 s）。`TOOL_TIMEOUT_OVERRIDES_DISABLED=1` で無効。MCP クライアントはキャンセルをサーバーに送らないので、タイムアウト後も x-scraper はサーバー側でスクレイプを続ける。
+
+## Consequences (追補 1)
+- 同じターンの複数検索・相場取得は最長の1本分の時間で返る。x-scraper の同時実行は 2 本までなので、サーバー側の共有状態（ブラウザ・レート制限）への負荷は限定される。
+- mem0 `search` は背景でヒットした記憶の再強化（metadata 書き込み）を起こす。1回の search 内でも既に並行で走る処理なので、並列化で新しい種類の競合は増えない。同じ記憶が同時に2回ヒットした場合、強化が1回分になることはありうる。
+- 並列中にサーバー上限で待つ時間はタイムアウトに含まれない（待ちは `_run_one_tool` の外）。
