@@ -58,6 +58,7 @@ class ContextDeps:
     download_arbitrary_attachments: Callable[..., Any]
     classify_attachment_rejections: Callable[..., Any] | None = None
     create_task: Callable[..., asyncio.Task] | None = None
+    collect_channel_delta: Callable[..., Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ class ContextResult:
     history_search_task: Any
     history_embed_task: Any
     task_owner: Any
+    channel_delta: Any = None
 
     async def close(self) -> None:
         """Release preprocessing tasks that were not consumed downstream."""
@@ -167,6 +169,13 @@ async def prepare_context(
         mem0_history_embed_limit=config.mem0_history_embed_limit,
         will_resume_override=will_resume_override,
         create_task=deps.create_task,
+        # Only forwarded when wired, so launcher fakes with the historical
+        # signature keep working.
+        **(
+            {"collect_channel_delta": deps.collect_channel_delta}
+            if deps.collect_channel_delta is not None
+            else {}
+        ),
     )
 
     try:
@@ -328,6 +337,13 @@ async def prepare_context(
         resolved_prompt = await launched.links
         conv_context = await launched.thread
         cross_thread_context = await launched.cross_thread
+        channel_delta = None
+        delta_task = getattr(launched, "channel_delta", None)
+        if delta_task is not None:
+            try:
+                channel_delta = await delta_task
+            except Exception as exc:  # continuity never fails a turn
+                log.warning("channel delta collection failed: %s", exc)
         return ContextResult(
             will_resume=launched.will_resume,
             reply_context=reply_context,
@@ -346,6 +362,7 @@ async def prepare_context(
             history_search_task=launched.history_search,
             history_embed_task=launched.history_embed,
             task_owner=launched,
+            channel_delta=channel_delta,
         )
     except BaseException:
         close = getattr(launched, "close", None)

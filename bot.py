@@ -59,6 +59,7 @@ from config import (
     MEM0_HISTORY_EMBED_ENABLED,
     MEM0_HISTORY_EMBED_LIMIT,
     MEM0_HISTORY_SEARCH_ENABLED,
+    CHANNEL_DELTA_ENABLED,
     MEM0_HISTORY_SEARCH_LIMIT,
     MEM0_LEGACY_CONTEXT,
     MEM0_MIN_QUERY_LENGTH,
@@ -96,6 +97,7 @@ from services.provider_router import (
 from services.skills import SkillError, render_active_skill_prompt
 
 from services.oauth_manager import OAuthRefreshFailed
+from services import channel_context
 from services import claude_tag
 from services import r2_archive
 from services.mem0 import (
@@ -830,12 +832,12 @@ bot_commands.register_all(bot.tree, _command_deps)
 
 
 async def _index_channel_message(message: discord.Message) -> None:
-    """Persist + index a non-mention message for later literal keyword recall.
+    """Persist + index a non-mention message for recall and the channel delta.
 
-    Stored via append_jsonl with role="channel" so replay / conv_context
-    ignore it (they only read user/assistant rows), while the append_jsonl
-    hook mirrors it into the history BM25 store. Durable, so a reindex
-    rebuilds it. Fire-and-forget; never blocks message handling.
+    Stored via append_jsonl with role="channel": the replay never reads it as
+    a turn, the next turn's <channel_delta> shows it (ADR-0070), and the
+    append_jsonl hook mirrors it into the history BM25 store. Durable, so a
+    reindex rebuilds it. Fire-and-forget; never blocks message handling.
     """
     from services.session import append_jsonl
 
@@ -844,6 +846,16 @@ async def _index_channel_message(message: discord.Message) -> None:
         cap_text=_cap_text,
         max_user_message_chars=MAX_USER_MESSAGE_CHARS,
         append_jsonl=append_jsonl,
+    )
+
+
+async def _collect_channel_delta(**kwargs):
+    """Channel delta for this turn (ADR-0070), with bot-bound collaborators."""
+    return await channel_context.collect_channel_delta(
+        addresses_bot=_guild_message_addresses_bot,
+        cap_text=_cap_text,
+        max_chars=MAX_USER_MESSAGE_CHARS,
+        **kwargs,
     )
 
 
@@ -953,7 +965,10 @@ async def on_message(message: discord.Message):
             check_daily_quota=_rl_check_daily_quota,
             daily_quota_reset_seconds=_rl_daily_quota_reset_seconds,
             cap_text=_cap_text,
-            history_search_enabled=MEM0_HISTORY_SEARCH_ENABLED,
+            # Channel rows feed both history_search and the channel delta.
+            history_search_enabled=(
+                MEM0_HISTORY_SEARCH_ENABLED or CHANNEL_DELTA_ENABLED
+            ),
             max_user_message_chars=MAX_USER_MESSAGE_CHARS,
             fmt_clock=_fmt_clock,
         ),
@@ -1255,6 +1270,7 @@ async def on_message(message: discord.Message):
                 download_arbitrary_attachments=download_arbitrary_attachments,
                 classify_attachment_rejections=_classify_attachment_rejections,
                 create_task=_runtime_resources.create,
+                collect_channel_delta=_collect_channel_delta,
             ),
         )
         will_resume = context_result.will_resume
@@ -1287,6 +1303,7 @@ async def on_message(message: discord.Message):
                 history_embed_task=context_result.history_embed_task,
                 skill_overrides=_SKILL_OVERRIDES,
                 attachment_artifacts=context_result.attachment_artifacts,
+                channel_delta=context_result.channel_delta,
             ),
             config=bot_prompt.PromptConfig(
                 max_prompt_chars=MAX_PROMPT_CHARS,
@@ -1294,6 +1311,7 @@ async def on_message(message: discord.Message):
                 sleep_enforce_enabled=SLEEP_ENFORCE_ENABLED,
                 sleep_enforce_start_hour=SLEEP_ENFORCE_START_HOUR,
                 sleep_enforce_end_hour=SLEEP_ENFORCE_END_HOUR,
+                admin_user_ids=frozenset(ADMIN_USER_IDS),
             ),
             deps=bot_prompt.PromptDeps(
                 sanitize=_sanitize_untrusted_text,
@@ -1338,6 +1356,7 @@ async def on_message(message: discord.Message):
                 forced_effort=_forced_effort,
                 active_skill_prompt=_active_skill_prompt,
                 tier_overrides=_TIER_OVERRIDES,
+                channel_delta_record=prompt_result.channel_delta_record,
             ),
             config=bot_model.ModelConfig(
                 scratchpad_stream_enabled=SCRATCHPAD_STREAM_ENABLED,

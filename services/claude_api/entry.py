@@ -1924,6 +1924,8 @@ async def call_with_tools(
                 )
                 new_turns = history_for_loop[_prior_len:]
                 api_messages = new_turns[1:] if len(new_turns) > 1 else None
+                from services.channel_context import current_row_fields
+
                 user_entry, assistant_entry = build_compact_history_entries(
                     raw_user_text=raw_user_text or prompt_text,
                     prompt_text=prompt_text,
@@ -1932,6 +1934,8 @@ async def call_with_tools(
                     author=author,
                     author_id=str(user_id) if user_id is not None else "",
                     api_messages=api_messages,
+                    # ADR-0070: watermark + what the turn saw of the channel.
+                    channel_delta=current_row_fields(channel_id),
                 )
                 await asyncio.to_thread(append_jsonl, channel_id, user_entry)
                 await asyncio.to_thread(append_jsonl, channel_id, assistant_entry)

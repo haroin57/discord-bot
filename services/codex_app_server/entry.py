@@ -231,6 +231,8 @@ async def call_with_tools(
     prompt_for_history = (
         prompt if isinstance(prompt, str) else json.dumps(prompt, ensure_ascii=False)
     )
+    from services.channel_context import current_row_fields
+
     user_entry, assistant_entry = build_compact_history_entries(
         str(raw_for_history),
         str(prompt_for_history),
@@ -238,6 +240,7 @@ async def call_with_tools(
         author=author,
         author_id=str(user_id) if user_id is not None else "",
         source_id=f"codex:{result.thread_id}:{result.turn_id}",
+        channel_delta=current_row_fields(channel_id),
     )
     try:
         await asyncio.to_thread(append_jsonl, channel_id, user_entry)

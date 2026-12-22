@@ -25,6 +25,7 @@ _FACT_TEXT_BLOCKLIST = re.compile(
     r"[^\]\n]*\]"
     r"|</?retrieved_memories[^>]*>"
     r"|</?history_search[^>]*>"
+    r"|</?channel_delta[^>]*>"
     r"|</?untrusted_user_input[^>]*>",
     re.IGNORECASE,
 )

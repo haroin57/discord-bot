@@ -662,6 +662,61 @@ HISTORY_INJECTION_MAX_CHARS = int(
 )
 HISTORY_MAX_AGE_DAYS = int(os.environ.get("HISTORY_MAX_AGE_DAYS", "15"))
 
+# Channel context continuity (ADR-0070, #150). Every admin turn carries the
+# channel messages posted since the previous turn as <channel_delta>, persists
+# what it showed on the user row, and replays it. Caps bound one turn's delta;
+# oldest messages are dropped first with an explicit "(...N 件省略...)".
+CHANNEL_DELTA_ENABLED = os.environ.get(
+    "CHANNEL_DELTA_ENABLED", "true"
+).strip().lower() in ("1", "true", "yes", "on")
+CHANNEL_DELTA_MAX_MESSAGES = max(
+    1, int(os.environ.get("CHANNEL_DELTA_MAX_MESSAGES", "50"))
+)
+CHANNEL_DELTA_MAX_CHARS = max(
+    200, int(os.environ.get("CHANNEL_DELTA_MAX_CHARS", "8000"))
+)
+CHANNEL_DELTA_MAX_MESSAGE_CHARS = max(
+    50, int(os.environ.get("CHANNEL_DELTA_MAX_MESSAGE_CHARS", "1000"))
+)
+# A gap of at least this long since the previous turn is announced at the head
+# of the delta ("[前のターンから 14 時間空いています]"). Defaults to the lean
+# header TTL: past it the context is kept, only marked.
+CHANNEL_DELTA_GAP_NOTE_S = max(
+    60, int(os.environ.get("CHANNEL_DELTA_GAP_NOTE_S", str(SESSION_TTL_S)))
+)
+# In-turn Discord gap fill (JSONL hole across a restart) budget.
+CHANNEL_DELTA_GAP_FILL_TIMEOUT_S = float(
+    os.environ.get("CHANNEL_DELTA_GAP_FILL_TIMEOUT_S", "10")
+)
+# Startup backfill of messages posted while the bot was down.
+CHANNEL_BACKFILL_ENABLED = os.environ.get(
+    "CHANNEL_BACKFILL_ENABLED", "true"
+).strip().lower() in ("1", "true", "yes", "on")
+CHANNEL_BACKFILL_DAYS = max(1, int(os.environ.get("CHANNEL_BACKFILL_DAYS", "7")))
+CHANNEL_BACKFILL_MAX_MESSAGES = max(
+    1, int(os.environ.get("CHANNEL_BACKFILL_MAX_MESSAGES", "200"))
+)
+CHANNEL_BACKFILL_MAX_CHANNELS = max(
+    1, int(os.environ.get("CHANNEL_BACKFILL_MAX_CHANNELS", "50"))
+)
+# Off by default: never reply on startup (b0nchichi must not get a burst at
+# night). When on, one mention-free notice is posted per channel that has
+# unanswered mentions from the downtime.
+CHANNEL_BACKFILL_NOTIFY_PENDING = os.environ.get(
+    "CHANNEL_BACKFILL_NOTIFY_PENDING", "false"
+).strip().lower() in ("1", "true", "yes", "on")
+# Replay-window coverage: fold rows into a summary before they fall out of the
+# MAX_MESSAGES_PER_CHANNEL*2 / HISTORY_MAX_AGE_DAYS window.
+HISTORY_WINDOW_COMPACT_ENABLED = os.environ.get(
+    "HISTORY_WINDOW_COMPACT_ENABLED", "true"
+).strip().lower() in ("1", "true", "yes", "on")
+HISTORY_WINDOW_COMPACT_MARGIN_ROWS = max(
+    2, int(os.environ.get("HISTORY_WINDOW_COMPACT_MARGIN_ROWS", "20"))
+)
+HISTORY_WINDOW_COMPACT_MARGIN_DAYS = max(
+    0, int(os.environ.get("HISTORY_WINDOW_COMPACT_MARGIN_DAYS", "2"))
+)
+
 # Compact history caps for JSONL replay (token reduction plan, 2026-05-15).
 # The on-disk turn keeps the raw user text and assistant reply (not the
 # fully rendered prompt), so replay no longer re-sends Mem0/emotion/wrapper

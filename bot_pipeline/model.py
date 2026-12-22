@@ -52,6 +52,8 @@ class ModelInput:
     forced_effort: str | None
     active_skill_prompt: str
     tier_overrides: dict[tuple[int, int], str]
+    # ADR-0070: TurnDeltaRecord the provider stamps onto this turn's user row.
+    channel_delta_record: Any = None
 
 
 @dataclass(frozen=True)
@@ -261,6 +263,9 @@ async def invoke_model(
     source_token = current_source_message_id.set(
         str(message_id) if message_id is not None else None
     )
+    from services.channel_context import current_turn_channel_delta
+
+    delta_token = current_turn_channel_delta.set(data.channel_delta_record)
     data.status.spin_start(mode=config.spinner_mode)
     try:
         response_text, session_info, actually_resumed = await deps.call_with_tools(
@@ -293,6 +298,7 @@ async def invoke_model(
         )
     finally:
         data.status.spin_stop()
+        current_turn_channel_delta.reset(delta_token)
         current_source_message_id.reset(source_token)
 
     return ModelResult(
