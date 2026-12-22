@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from services import turn_timing
 from utils.attachment_downloader import attachment_reuse_scope
 
 from bot_pipeline.admission import AttachmentLimits, classify_attachment_rejections
@@ -138,6 +139,7 @@ async def prepare_context(
     deps: ContextDeps,
 ) -> ContextResult:
     """Launch recall tasks, acquire attachments, and resolve Discord context."""
+    turn_timing.mark("recall_start")
     launched = deps.launch_context_tasks(
         bot=bot,
         message=message,
@@ -168,6 +170,7 @@ async def prepare_context(
         will_resume_override=will_resume_override,
         create_task=deps.create_task,
     )
+    turn_timing.mark_when_done(getattr(launched, "mem0", None), "recall_end")
 
     try:
         reply_result = await launched.reply

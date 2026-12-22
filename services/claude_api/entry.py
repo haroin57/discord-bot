@@ -138,6 +138,7 @@ from services.claude_api.session_store import (
 )
 from services.claude_api.stall import StallWatchdog
 from services.claude_api.status import _safe_status
+from services import turn_timing
 from services.claude_api.tool_loop import (
     REFUSAL_FALLBACK_HEADER,
     AgentLoopResult,
@@ -517,6 +518,7 @@ async def call_with_tools(
         tier = None  # 二重ゲート: restricted に熟考パイプラインは適用しない
         route_judgment = False
     async with sema:
+        turn_timing.mark("prep_start")
         # 1. Parse images out of the prompt (only when caller signaled them
         #    + when admin / restricted-with-image-handling actually wants
         #    them inlined). Done before MCP spawn so a bad path fails fast.
