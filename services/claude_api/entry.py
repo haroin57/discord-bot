@@ -937,12 +937,17 @@ async def call_with_tools(
             # even when prior_history is empty (everything already aged out).
             if not restricted and loaded_replay is not None:
                 try:
-                    from config import HISTORY_WINDOW_COMPACT_ENABLED
+                    from config import (
+                        HISTORY_COMPACT_ENABLED,
+                        HISTORY_WINDOW_COMPACT_ENABLED,
+                    )
 
                     _coverage = getattr(loaded_replay, "coverage", None)
                     _plan = (
                         _coverage.compaction_plan()
-                        if HISTORY_WINDOW_COMPACT_ENABLED and _coverage is not None
+                        if HISTORY_COMPACT_ENABLED
+                        and HISTORY_WINDOW_COMPACT_ENABLED
+                        and _coverage is not None
                         else None
                     )
                     if _plan is not None:

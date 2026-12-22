@@ -356,3 +356,19 @@ async def test_return_after_ttl_keeps_context_and_marks_the_gap(capture):
     assert prompt.index("[前のターンから") < prompt.index("朝の発言")
     messages, _s, _t = session.load_api_replay_channel(CHANNEL)
     assert "昨夜の話" in messages[0]["content"]
+
+
+async def test_provider_thread_cold_start_keeps_legacy_context(capture, monkeypatch):
+    """Codex owns its thread and never replays the JSONL: a cold thread must
+    still get the recent channel messages, not only a delta since a turn
+    it never saw."""
+    channel = make_channel(channel_id=CHANNEL, history_msgs=legacy_history(3))
+    await first_turn(capture, channel)
+    channel_message(now_id(-5_000), SECOND_ADMIN_ID, "b0nchichi", "差分の発言")
+    monkeypatch.setattr("bot.provider_resume_hint", lambda *args: False)
+    result = await drive(capture, author_id=ADMIN_ID, channel=channel,
+                         content=f"{WAKE_KEYWORD} codex で", message_id=now_id())
+    assert "LEGACY-0" in result.prompt
+    assert "<channel_delta" not in result.prompt
+    tail = session.scan_channel_tail(CHANNEL)
+    assert tail.watermark_id == result.message.id  # still advances

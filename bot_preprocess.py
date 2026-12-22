@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 import discord
@@ -179,15 +179,28 @@ def launch_context_tasks(
         and collect_channel_delta is not None
         and current_conversation.get() is None
     )
+    # A provider-owned session store (Codex app-server: will_resume_override
+    # is set) never replays the JSONL transcript. Starting such a thread cold,
+    # the model has seen nothing yet, so it gets the legacy recent-messages
+    # view (persisted as kind=initial) instead of a delta since a turn it
+    # never saw.
+    provider_cold_start = will_resume_override is not None and not will_resume
+
+    async def _collect_channel_delta():
+        delta = await collect_channel_delta(
+            channel=message.channel,
+            message=message,
+            caller_is_admin=caller_is_admin,
+            bot_user_id=getattr(getattr(bot, "user", None), "id", None),
+        )
+        if delta is not None and delta.has_transcript and provider_cold_start:
+            return replace(delta, has_transcript=False)
+        return delta
+
     channel_delta_task: "asyncio.Task | None" = None
     if channel_continuity:
         channel_delta_task = spawn(
-            collect_channel_delta(
-                channel=message.channel,
-                message=message,
-                caller_is_admin=caller_is_admin,
-                bot_user_id=getattr(getattr(bot, "user", None), "id", None),
-            ),
+            _collect_channel_delta(),
             name="context-channel-delta",
         )
 
