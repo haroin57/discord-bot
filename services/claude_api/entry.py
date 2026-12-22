@@ -68,6 +68,20 @@ from services.claude_api.microcompact import (
     microcompact_tool_results,
     select_microcompact,
 )
+from services.claude_api.router import previous_turn_plain
+from services.effort_markers import (
+    current_turn_effort_route,
+    disable_effort_markers,
+    effort_level,
+    has_effort_markers,
+    is_effort_marker,
+    is_effort_marker_rejection,
+    live_marker,
+    request_markers_sendable,
+    requested_effort,
+    strip_effort_markers,
+    with_live_marker,
+)
 from services.mcp_selector import (
     get_mcp_servers_by_keys,
     select_mcp_servers,
@@ -93,6 +107,7 @@ from services.session import (
 from services.claude_api.client import (
     CC_VERSION,
     MODEL_BETAS,
+    OUTPUT_CONFIG,
 )
 from services.claude_api.errors import (
     _error_message,
@@ -998,6 +1013,25 @@ async def call_with_tools(
             # Rapid-refill accounting for the in-loop proactive compaction
             # (audit #19): True when this request triggered one.
             proactive_fired = False
+            # ADR-0079: per-message effort. The level this turn wants — a
+            # /effort override wins over the router — and, per attempt, the
+            # marker that gets it there given the markers already in the
+            # request. Restricted turns take no part.
+            _effort_route = None if restricted else current_turn_effort_route.get()
+            _turn_wanted = (
+                None if restricted
+                else requested_effort(forced_effort_override, _effort_route)
+            )
+            _effort_why = "forced" if effort_level(forced_effort_override) else "checks"
+            if _effort_route is not None and _turn_wanted is not None:
+                _effort_why = "forced" if forced_effort_override else "routed"
+                if not forced_effort_override and not previous_turn_plain(prior_history):
+                    _turn_wanted = None
+                    _effort_why = "previous_turn"
+            _effort_marker: dict | None = None
+            _effort_model: str | None = None
+            _effort_had_markers = False
+            _effort_retry_used = False
 
             # ADR-0040: checkpoint auto-resume policy. run_agent_loop に渡す
             # closure — checkpoint 発生時に True を返すと loop 側が「続けて」
@@ -1182,7 +1216,62 @@ async def call_with_tools(
                         effective_model = forced_model or sticky_model or MODEL
                         # Agent tool subagent はこの effective_model を継承する。
                         _agent_dispatch["model"] = effective_model
-                        result = await run_agent_loop(
+                        # ADR-0079: markers go only to a model (and server-side
+                        # fallback) that takes them. Otherwise the replayed
+                        # ones come out of this request and none is added. A
+                        # client-side refusal retry drops them in the loop.
+                        _effort_model = effective_model
+                        _effort_marker = None
+                        if not restricted:
+                            _sendable = request_markers_sendable(effective_model)
+                            if _sendable:
+                                _effort_marker = live_marker(
+                                    history_for_loop,
+                                    effort_level(forced_effort_override)
+                                    or OUTPUT_CONFIG.get("effort"),
+                                    _turn_wanted,
+                                )
+                            elif has_effort_markers(history_for_loop):
+                                prior_history[:] = strip_effort_markers(prior_history)
+                                history_for_loop[:] = strip_effort_markers(
+                                    history_for_loop,
+                                )
+                            if attempt == 0 and (
+                                _effort_route is not None or _effort_marker is not None
+                            ):
+                                if _effort_why in ("routed", "forced"):
+                                    if not _sendable:
+                                        _effort_why = "unsendable"
+                                    elif _effort_marker is None:
+                                        _effort_why = "in_force"
+                                elif _effort_marker is not None:
+                                    # Back to the top-level effort after a
+                                    # replayed marker left another in force.
+                                    _effort_why = "restore"
+                                log.info(
+                                    "[ch=%d] effort_router sent=%s marker=%s reason=%s "
+                                    "level=%s chars=%d %s",
+                                    channel_id,
+                                    "true" if _effort_marker is not None else "false",
+                                    (_effort_marker or {}).get(
+                                        "output_config", {},
+                                    ).get("effort", "none"),
+                                    _effort_why,
+                                    getattr(_effort_route, "level", None) or "configured",
+                                    getattr(_effort_route, "chars", 0),
+                                    " ".join(
+                                        f"{name}={passed}"
+                                        for name, passed in getattr(
+                                            _effort_route, "checks", {},
+                                        ).items()
+                                    ),
+                                )
+                        _effort_had_markers = _effort_marker is not None or (
+                            has_effort_markers(history_for_loop)
+                        )
+                        # ADR-0079: only the loop call for the user turn gets
+                        # the live effort marker; resume/revision do not.
+                        result = await with_live_marker(_effort_marker, run_agent_loop(
                             user_content_for_loop,
                             channel_id,
                             history=history_for_loop,
@@ -1246,7 +1335,7 @@ async def call_with_tools(
                             ),
                             # ADR-0040: checkpoint 時の自動継続ポリシー。
                             should_auto_resume=_should_auto_resume,
-                        )
+                        ))
                         response_text = result.text
                         if getattr(result, "fallback_model", None):
                             log.warning(
@@ -1282,6 +1371,23 @@ async def call_with_tools(
                         )
                         raise
                     except anthropic.AnthropicError as exc:
+                        # ADR-0079 fail-safe: the API refused a per-message
+                        # effort marker. Stop sending markers to this model for
+                        # the process and run the attempt again without them,
+                        # once. An unrelated 400 does not match.
+                        if _effort_had_markers and is_effort_marker_rejection(exc):
+                            disable_effort_markers(_effort_model, "api_rejected")
+                            if (
+                                not _effort_retry_used
+                                and attempt < TRANSIENT_MAX_ATTEMPTS - 1
+                            ):
+                                _effort_retry_used = True
+                                log.warning(
+                                    "[ch=%d] per-message effort rejected (400) → "
+                                    "retrying once without markers",
+                                    channel_id,
+                                )
+                                continue
                         category = classify_anthropic_error(exc)
                         log.error(
                             "[ch=%d] api error attempt %d/%d type=%s: %s",
@@ -1982,7 +2088,17 @@ async def call_with_tools(
                     else len(prior_history)
                 )
                 new_turns = history_for_loop[_prior_len:]
-                api_messages = new_turns[1:] if len(new_turns) > 1 else None
+                # ADR-0079: the marker this request carried after the user
+                # turn is stored on the user row as sent (replay puts it back
+                # verbatim), never in the expansion.
+                _sent_marker = (
+                    dict(new_turns[1]["output_config"])
+                    if len(new_turns) > 1 and is_effort_marker(new_turns[1])
+                    else None
+                )
+                api_messages = [
+                    m for m in new_turns[1:] if not is_effort_marker(m)
+                ] or None
                 from services.channel_context import current_row_fields
 
                 # ADR-0078: the user turn exactly as sent (new_turns[0]). Only
@@ -2032,6 +2148,7 @@ async def call_with_tools(
                     # ADR-0070: watermark + what the turn saw of the channel.
                     channel_delta=current_row_fields(channel_id),
                     sent_user_content=_persist_sent,
+                    effort_marker=_sent_marker,
                 )
                 await asyncio.to_thread(append_jsonl, channel_id, user_entry)
                 await asyncio.to_thread(append_jsonl, channel_id, assistant_entry)

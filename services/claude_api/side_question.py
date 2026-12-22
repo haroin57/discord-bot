@@ -47,6 +47,13 @@ import time
 from dataclasses import dataclass
 
 from config import CLAUDE_EFFORT, CLAUDE_MODEL, CWD, SYSTEM_PROMPT
+from services.effort_markers import (
+    has_effort_markers,
+    live_marker,
+    request_markers_sendable,
+    strip_effort_markers,
+    with_live_marker,
+)
 from services.session import load_api_replay_channel
 
 from services.claude_api.client import MODEL_BETAS
@@ -141,6 +148,15 @@ async def answer_side_question(
         load_api_replay_channel, channel_id, user_id
     )
     history = list(prior)
+    # ADR-0079: replayed effort markers leave their last level in force; put
+    # the side question back on its own effort (nothing is stored for it). A
+    # model that does not take markers gets the request without them.
+    side_effort = effort or CLAUDE_EFFORT
+    marker = None
+    if request_markers_sendable(model or CLAUDE_MODEL):
+        marker = live_marker(history, side_effort, side_effort)
+    elif has_effort_markers(history):
+        history = strip_effort_markers(history)
 
     # 2. Wrap the question in the upstream side-question system-reminder. Like
     #    upstream, the reminder is injected into the user message (not the system
@@ -153,7 +169,7 @@ async def answer_side_question(
     #    (the request carries no ``tools`` field, so the model cannot emit a
     #    tool_use block); the deny-all gate is belt-and-suspenders.
     async with StallWatchdog(channel_id) as watchdog:
-        result = await run_agent_loop(
+        result = await with_live_marker(marker, run_agent_loop(
             prompt,
             channel_id,
             history=history,
@@ -167,9 +183,9 @@ async def answer_side_question(
             model=model or CLAUDE_MODEL,
             extra_betas=MODEL_BETAS,
             budget_role="admin",
-            output_config_override={"effort": effort or CLAUDE_EFFORT},
+            output_config_override={"effort": side_effort},
             active_mcp_keys=[],
-        )
+        ))
 
     usage = result.usage_total or {}
     input_tokens = (

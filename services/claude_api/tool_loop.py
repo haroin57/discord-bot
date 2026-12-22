@@ -125,6 +125,7 @@ from services.claude_api.request_shape import (
     get_metadata,
 )
 from services.claude_api.stall import StallWatchdog
+from services.effort_markers import live_effort_marker, messages_for_model
 from services.claude_api.status import _safe_status, _tool_input_hint
 from services.claude_api.tool_display import (
     _TOOL_DETAIL_FIELD_CAP,
@@ -555,6 +556,14 @@ async def run_agent_loop(
     only the assistant's prose, not the scaffolding.
     """
     history.append({"role": "user", "content": prompt})
+    # ADR-0079: this turn's per-message effort marker sits right after the
+    # user turn, where replay puts the stored one back. None unless the
+    # provider set one. Consumed here so a nested loop (an Agent subagent run
+    # from a tool) never picks it up.
+    _live_effort_marker = live_effort_marker.get()
+    if _live_effort_marker is not None:
+        live_effort_marker.set(None)
+        history.append(dict(_live_effort_marker))
     active_mcp_keys = list(active_mcp_keys or [])
     last_text = ""
     # request-id of the most recent API turn — surfaced in the refusal notice
@@ -702,6 +711,9 @@ async def run_agent_loop(
         messages = _normalize_history_for_api(
             history, strip_tool_search=not tool_search_enabled,
         )
+        # ADR-0079: after a switch to a model without per-message effort (the
+        # refusal fallback), its requests go without effort markers.
+        messages = messages_for_model(messages, current_model)
         messages = _inject_cache_breakpoints(messages)
         cached_system = _build_cached_system(system_prompt, messages)
 

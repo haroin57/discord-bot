@@ -1,5 +1,7 @@
 """Serialization and replay normalization for Claude message history."""
 
+from services.effort_markers import is_effort_marker
+
 
 def _block_to_dict(block) -> dict | None:
     """Convert an Anthropic content block to a replayable dictionary."""
@@ -243,6 +245,14 @@ def _normalize_history_for_api(
     """Normalize history to the API's ``role`` and non-empty ``content`` shape."""
     out: list[dict] = []
     for item in history:
+        if is_effort_marker(item):
+            # ADR-0079: an effort-only system message goes out as is (its
+            # empty content is the documented shape, not a missing body).
+            out.append({
+                "role": "system", "content": [],
+                "output_config": dict(item["output_config"]),
+            })
+            continue
         content = _sanitize_content_blocks(item["content"])
         if strip_tool_search:
             content = strip_tool_search_blocks(content)

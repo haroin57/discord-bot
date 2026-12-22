@@ -561,6 +561,7 @@ def build_compact_history_entries(
     api_messages: list[dict] | None = None,
     channel_delta: dict | None = None,
     sent_user_content: object = None,
+    effort_marker: dict | None = None,
 ) -> tuple[dict, dict]:
     """Build the user+assistant JSONL pair without re-saving the full prompt.
 
@@ -596,6 +597,10 @@ def build_compact_history_entries(
     went to the API. With ``HISTORY_PERSIST_SENT_USER_TURN=1`` a text-only turn
     within ``COMPACT_HISTORY_SENT_USER_CHARS`` is stored as ``sent_content``
     and replayed verbatim; anything else keeps the compact form.
+
+    ``effort_marker`` (optional, ADR-0079) is the ``output_config`` of the
+    per-message effort marker this turn's request carried after the user
+    turn. Pass it only when the marker was sent; replay puts it back verbatim.
     """
     snapshot = extract_context_snapshot(prompt_text) or previous_context_snapshot
     user_entry: dict = {
@@ -627,6 +632,8 @@ def build_compact_history_entries(
     sent = storable_sent_content(sent_user_content)
     if sent is not None:
         user_entry["sent_content"] = sent
+    if isinstance(effort_marker, dict) and effort_marker:
+        user_entry["effort_marker"] = dict(effort_marker)
     # Strip any text-form tool-call XML from the display string too, so the
     # web view / BM25 index / flattened-replay fallback never carry poison.
     # If the reply was nothing but a text-form call, the display string ends
@@ -782,6 +789,14 @@ def _tail_jsonl(
                 # Whose turn it was: only that user replays it as sent.
                 if isinstance(entry.get("author_id"), str) and entry["author_id"]:
                     msg["author_id"] = entry["author_id"]
+            # ADR-0079: the effort marker the turn was sent with (API replay
+            # only).
+            if (
+                include_context_snapshot
+                and entry["role"] == "user"
+                and isinstance(entry.get("effort_marker"), dict)
+            ):
+                msg["effort_marker"] = entry["effort_marker"]
             if include_context_snapshot and isinstance(
                 entry.get("context_snapshot"), str
             ):
@@ -1463,6 +1478,8 @@ def load_api_replay_channel(
         start += 1
     rows = rows[start:]
 
+    from services.effort_markers import stored_effort_marker
+
     messages: list[dict] = []
     replay_sent = replay_sent_user_turns()
     sent_texts: list[str] = []
@@ -1529,22 +1546,27 @@ def load_api_replay_channel(
             else None
         )
         if isinstance(sent, str) and sent:
-            messages.append({"role": "user", "content": sent})
+            content = sent
             sent_texts.append(sent)
-            continue
-        content = row["content"]
-        author = row.get("author")
-        if isinstance(author, str) and author:
-            content = f"[発言者: {author}]\n{content}"
-        # ADR-0070: replay the channel delta this turn saw, ahead of the turn
-        # (like context_snapshot) so a later turn never loses it (#150).
-        if row.get("channel_delta"):
-            from services.channel_context import replay_prefix
+        else:
+            content = row["content"]
+            author = row.get("author")
+            if isinstance(author, str) and author:
+                content = f"[発言者: {author}]\n{content}"
+            # ADR-0070: replay the channel delta this turn saw, ahead of the
+            # turn (like context_snapshot) so a later turn never loses it.
+            if row.get("channel_delta"):
+                from services.channel_context import replay_prefix
 
-            prefix = replay_prefix(row["channel_delta"])
-            if prefix:
-                content = f"{prefix}\n\n{content}"
+                prefix = replay_prefix(row["channel_delta"])
+                if prefix:
+                    content = f"{prefix}\n\n{content}"
         messages.append({"role": "user", "content": content})
+        # ADR-0079: the effort marker this turn was sent with, verbatim. Only
+        # rows whose request carried one stored it; nothing is derived here.
+        marker = stored_effort_marker(row.get("effort_marker"))
+        if marker is not None:
+            messages.append(marker)
     # Final Yy8-style pairing sweep over the assembled window (audit #2):
     # whatever the per-row sanitization dropped, no tool_use may reach the
     # API without its tool_result and vice versa.

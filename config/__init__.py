@@ -469,6 +469,25 @@ HISTORY_COMPACT_PCT_OVERRIDE = float(
 CLAUDE_EFFORT = os.environ.get(
     "CLAUDE_EFFORT", os.environ.get("CLAUDE_CODE_EFFORT_LEVEL", "medium")
 )
+# Per-message effort routing (ADR-0079). On: a plain chat turn (whitelist: no
+# attachments, reply, forward, URL, code, continuation or task cue, and the
+# previous turn used no tools) asks for EFFORT_ROUTER_LOW_EFFORT through a
+# per-message effort marker; the top-level effort above never varies. Off
+# (default): nothing is routed. A marker is sent only to a model (and server-side
+# fallback model) documented to take it, and stored on the row only when sent;
+# a client-side refusal retry on a model without it goes out without markers.
+# Rows that stored markers replay them as sent; EFFORT_MARKERS_REPLAY=0 drops
+# every marker from requests (one cache rebuild per such channel).
+EFFORT_ROUTER_ENABLED = os.environ.get("EFFORT_ROUTER_ENABLED", "false").lower() == "true"
+EFFORT_ROUTER_LOW_EFFORT = os.environ.get("EFFORT_ROUTER_LOW_EFFORT", "low")
+EFFORT_ROUTER_MAX_CHARS = int(os.environ.get("EFFORT_ROUTER_MAX_CHARS", "200"))
+# Strict (default): a turn must also consist only of known chit-chat words
+# (router._CHAT_LEXICON); anything else stays at the configured effort.
+# "false" (or "0") keeps only the negative cue checks.
+EFFORT_ROUTER_STRICT = (
+    os.environ.get("EFFORT_ROUTER_STRICT", "true").strip().lower() not in ("false", "0")
+)
+EFFORT_MARKERS_REPLAY = os.environ.get("EFFORT_MARKERS_REPLAY", "1") != "0"
 # Honor server-supplied retry-after on transient errors (audit #5). When the
 # server asks for a wait longer than this, give up immediately with the
 # rate-limit message instead of blocking a Discord reply for minutes.
