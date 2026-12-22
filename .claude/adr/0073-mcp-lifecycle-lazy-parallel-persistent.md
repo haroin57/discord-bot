@@ -36,14 +36,15 @@
 
 ## Decision (追補 1): 読み取り専用 MCP ツールの並列実行（`TOOL_PARALLEL_MCP`、既定 "1"）
 - インストール済みの mcp SDK（1.30）は request id を同期的に採番し、応答をリクエストごとの stream に振り分ける。stdio transport の書き込みは writer タスク1本で直列化される。1つの session への同時呼び出しは安全。危険なのは gather の子タスクでの lazy spawn だけで、これは A の owner task で解消済み。`MCP_OWNER_TASKS=0` のときは MCP の並列を強制的に OFF にする。
-- `CONCURRENCY_SAFE_TOOLS` は変えない。`CONCURRENCY_SAFE_MCP_TOOLS` に完全修飾名で列挙し、`_is_concurrency_safe` を通常経路と text-form rescue 経路の両方で使う。static schema に `readOnlyHint` は無く、live の x-scraper は削除系ツールも出すので、サーバー単位では許可しない。対象は brave-search の全 6 ツール、x-scraper の検索・取得 4 ツール、yfj-quote / nikkei-indexes / polymarket / minkabu-fx の全ツール（説明を確認し、すべて取得系）、context7 の 2 ツール、google-maps の `maps_*`、mem0 の `search` / `list_all` / `query_observations` / `daily_summary`。`fact_history` はサーバーにあるが static schema に無く広告されないので含めない。全名が static schema に存在することをテストで固定した。playwright・realestate・nature-remo・scholarly・mem0 の `add` / `delete` / `log_observation` は直列のまま。
-- 分割の意味は従来どおり。連続する safe ブロックを1バッチにして並列（全体 `Semaphore(10)`）、非 safe は単独で直列。結果の順序は tool_use の順。加えて、サーバーごとの上限を設ける（`TOOL_PARALLEL_MCP_PER_SERVER`、既定 4。x-scraper はコード内の上書きで 2。小さい方を採用）。サーバー枠を先に取ってから全体枠を取る。evidence の seq はバッチ開始時に block 順で採番してから渡すので、上限で待たされても台帳の順序は崩れない。
+- `CONCURRENCY_SAFE_TOOLS` は変えない。`CONCURRENCY_SAFE_MCP_TOOLS` に完全修飾名で列挙し、通常経路と text-form rescue 経路の両方で `name in CONCURRENCY_SAFE_TOOLS or is_parallel_mcp_tool(name)` を使う。static schema に `readOnlyHint` は無く、live の x-scraper は削除系ツールも出すので、サーバー単位では許可しない。対象は brave-search の全 6 ツール、x-scraper の検索・取得 4 ツール、yfj-quote / nikkei-indexes / polymarket / minkabu-fx の全ツール（説明を確認し、すべて取得系）、context7 の 2 ツール、google-maps の `maps_*`、mem0 の `search` / `list_all` / `query_observations` / `daily_summary`。`fact_history` はサーバーにあるが static schema に無く広告されないので含めない。全名が static schema に存在することをテストで固定した。playwright・realestate・nature-remo・scholarly・mem0 の `add` / `delete` / `log_observation` は直列のまま。
+- 分割の意味は従来どおり。連続する safe ブロックを1バッチにして並列（全体 `Semaphore(10)`）、非 safe は単独で直列。結果の順序は tool_use の順。加えて、サーバーごとの上限を設ける（`TOOL_PARALLEL_MCP_PER_SERVER`、既定 4。x-scraper はコード内の上書きで 2。小さい方を採用）。上限はターンごとの limiter で、entry の `_execute_tool` が `pool.call_tool` を包む（rescue 経路も同じ関数を通る）。evidence の seq は `_run_one_tool` の冒頭で同期的に採番され、上限の待ちはその後なので、台帳の順序は崩れない。
 - `tool_execution` のタイムアウトは `min(TOOL_CALL_TIMEOUT_S, TOOL_TIMEOUT_OVERRIDES[name])`。初期値は `mcp__x-scraper__search_x: 120`（平均 34 s）。`TOOL_TIMEOUT_OVERRIDES_DISABLED=1` で無効。MCP クライアントはキャンセルをサーバーに送らないので、タイムアウト後も x-scraper はサーバー側でスクレイプを続ける。
+- `tool_loop.py` / `tool_execution.py` は release gate の protected manifest で固定されている。一覧・フラグ・limiter・タイムアウト表は新しい `services/claude_api/tool_concurrency.py` に置き、両ファイルの変更は import と呼び出し 3 か所に留めた。リポジトリ所有者の判断で、この2ファイルの manifest 行と `PROTECTED_EVIDENCE_DIGEST` を別コミットで再固定した（ADR-0054 と同じ形）。同じファイルを触る PR とはマージ時に再固定が要る。
 
 ## Consequences (追補 1)
 - 同じターンの複数検索・相場取得は最長の1本分の時間で返る。x-scraper の同時実行は 2 本までなので、サーバー側の共有状態（ブラウザ・レート制限）への負荷は限定される。
 - mem0 `search` は背景でヒットした記憶の再強化（metadata 書き込み）を起こす。1回の search 内でも既に並行で走る処理なので、並列化で新しい種類の競合は増えない。同じ記憶が同時に2回ヒットした場合、強化が1回分になることはありうる。
-- 並列中にサーバー上限で待つ時間はタイムアウトに含まれない（待ちは `_run_one_tool` の外）。
+- サーバー上限で待つ時間はそのツールのタイムアウトに含まれる（待ちは `execute_tool` の中）。x-scraper を 3 本以上同時に呼ぶと、3 本目以降は前の呼び出しの分だけ 120 s の枠を使う。
 
 ## Decision (追補 2): ターンをまたいだサーバーの持ち越し（`MCP_POOL_PERSIST`、既定 "1"）
 - `McpPool(persist=True)`（entry だけが指定）は、ターン終了時に「今ターン呼んだ・失敗していない・対象の」サーバーの owner を `_kept_servers` に引き渡す。次のターンは spawn の前にそこから借りる。サーバーは引き続き自分の owner タスクにいて、閉じるのは常に `request_stop()` 経由（その owner タスク内で巻き戻る）。

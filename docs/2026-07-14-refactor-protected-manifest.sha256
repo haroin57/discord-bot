@@ -4,12 +4,12 @@
 # 2026-10-15 (ADR-0054): refusal fallback のモデル非依存化と refusal 通知の
 # ために loop_contracts.py / request_shape.py / tool_loop.py /
 # tests/test_claude_api_tool_loop.py を更新し、本 manifest を新しい基準として再固定した。
-# 2026-12-22 (#151 B3): 読み取り専用 MCP ツールの並列実行と search_x のタイムアウト上限の
-# ために tool_loop.py / tool_execution.py を更新し、再固定した（ADR-0073）。
+# 2026-12-22 (ADR-0073, #151): 読み取り専用 MCP ツールの並列実行と search_x の
+# タイムアウト上限のために tool_loop.py / tool_execution.py を更新し、再固定した。
 87478bb0ad188609fb82cd37cc5d2f3df01fe406f79990bbe62f40c0575d25d9  .mcp.json
 aac4ba4cc7b555b3a32704850028e242a6e3045df91d7970f04d18c378e57f40  services/claude_api/cli_default_system_prompt.txt
 e55d0853d3dc8b353225efd8463f6077505fb9bba91a312564ae411b81ee97e3  services/claude_api/client.py
-537f8c69ae73a9f2a25304e876e8e743542123a6dba3c2801fc9341dc9533a25  services/claude_api/tool_loop.py
+cc1fc21ca3418534709764be9793d2a40c46b6004787143754d4baca446a5366  services/claude_api/tool_loop.py
 a065c8e449a670ff3e088a4addef278511e42234772ec018c8fb933e11ea1956  services/session.py
 8c02f4fdb704fe6bb674dc83b8fe1d76f61a9fb27aa7db21c7db65c38f1abc9d  tests/test_claude_api.py
 ebf9fdf3e8cbf6ce6e603eabd44fd635186aa70610bdae6b735ca82fa1c753e0  tests/test_claude_api_tool_loop.py
@@ -23,5 +23,5 @@ e3c98b71b2e0a13c2a9133e85311e9832b12b46c6a17f3ca900229440a7336f2  services/claud
 1d9a71ba0d73eaacf7883cdb00ccc2b1a2f6174adba29d40afa3f4eba10d30f2  services/claude_api/message_codec.py
 eaf3fb3de48932d38d534953ec419baea3248bd248968f4981b5eebdf2f99d8e  services/claude_api/request_shape.py
 bfc5fec315b6e8b10769e05b9378884c604f008bd7273f2a061cf832739c2494  services/claude_api/tool_display.py
-451744c11afe46c41303572baaa9aeb406b84995d2c16e5d46dbfa7237162f52  services/claude_api/tool_execution.py
+47d86790a557f4f29247d010a7c974856e9190bfaac7c7e378f68012c8b11b65  services/claude_api/tool_execution.py
 ffeeab2aa0664b5a03c23a9ca008b39445101945cce00d817f3b2f2d8bb3c720  tests/test_tool_loop_refactor_compat.py

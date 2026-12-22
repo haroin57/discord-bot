@@ -3,30 +3,15 @@
 import asyncio
 import inspect
 import logging
-import os
 import time
 from dataclasses import dataclass
 
 from config import TOOL_CALL_TIMEOUT_S
 from services.claude_api.status import _safe_status
+from services.claude_api.tool_concurrency import tool_timeout_s
 
 
 log = logging.getLogger("services.claude_api.tool_loop")
-
-# Per-tool ceilings below the global tool timeout (issue #151 B3). The
-# effective timeout is min(global, override). The MCP client sends no cancel
-# to the server, so a timed-out x-scraper search keeps scraping server-side.
-# TOOL_TIMEOUT_OVERRIDES_DISABLED=1 restores the single global timeout.
-TOOL_TIMEOUT_OVERRIDES: dict[str, float] = {
-    "mcp__x-scraper__search_x": 120,
-}
-
-
-def _tool_timeout_s(tool_name: str, default_s: float) -> float:
-    if os.environ.get("TOOL_TIMEOUT_OVERRIDES_DISABLED", "0") == "1":
-        return default_s
-    override = TOOL_TIMEOUT_OVERRIDES.get(tool_name)
-    return default_s if override is None else min(default_s, override)
 
 
 @dataclass
@@ -156,7 +141,7 @@ async def _run_one_tool_inner(
             "is_error": True,
         }
 
-    _tool_call_timeout_s = _tool_timeout_s(tool_name, _tool_call_timeout_s)
+    _tool_call_timeout_s = tool_timeout_s(tool_name, _tool_call_timeout_s)
     try:
         started = time.monotonic()
         output = await asyncio.wait_for(

@@ -8,21 +8,25 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from services.claude_api import tool_execution
-from services.claude_api import tool_loop
+from services.claude_api import tool_concurrency, tool_execution, tool_loop
 from services.claude_api.mcp_client import STATIC_MCP_TOOL_SCHEMAS
 from services.claude_api.stall import StallWatchdog
-from services.claude_api.tool_loop import (
+from services.claude_api.tool_concurrency import (
     CONCURRENCY_SAFE_MCP_TOOLS,
-    CONCURRENCY_SAFE_TOOLS,
-    _is_concurrency_safe,
-    run_agent_loop,
+    is_parallel_mcp_tool,
+    mcp_server_limiter,
 )
+from services.claude_api.tool_loop import CONCURRENCY_SAFE_TOOLS, run_agent_loop
 
 SEARCH_X = "mcp__x-scraper__search_x"
 BRAVE = "mcp__brave-search__brave_web_search"
 QUOTE = "mcp__yfj-quote__get_quote"
 MEM0_ADD = "mcp__mem0__add"
+
+
+def _safe(name: str) -> bool:
+    # The batching condition tool_loop applies to each tool_use block.
+    return name in CONCURRENCY_SAFE_TOOLS or is_parallel_mcp_tool(name)
 
 
 @pytest.fixture(autouse=True)
@@ -108,12 +112,23 @@ class _Tracker:
         return self.events.index((kind, i))
 
 
+def _capped_execute(tracker: _Tracker):
+    # What entry._execute_tool does around pool.call_tool: one limiter per turn.
+    limit = mcp_server_limiter()
+
+    async def execute(name: str, args: dict) -> str:
+        async with limit(name):
+            return await tracker.execute(name, args)
+
+    return execute
+
+
 async def _run(blocks, tracker: _Tracker, watchdog) -> list[dict]:
     history: list[dict] = []
     await run_agent_loop(
         "go", channel_id=1, history=history, system_prompt="s",
         tools_for_api=[], can_use_tool=lambda *_: (True, ""),
-        execute_tool=tracker.execute, status_callback=None, max_turns=5,
+        execute_tool=_capped_execute(tracker), status_callback=None, max_turns=5,
         stall_watchdog=watchdog, api_client=_client(blocks),
         model="claude-opus-4-6", extra_betas=[],
     )
@@ -166,7 +181,7 @@ async def test_kill_switches_make_mcp_serial(
     results = await _run([_use(i, BRAVE) for i in range(3)], tracker, watchdog)
     assert tracker.peak_total == 1
     assert [r["content"] for r in results] == ["r0", "r1", "r2"]
-    assert all(_is_concurrency_safe(n) for n in ("Read", "Glob", "Grep", "Agent"))
+    assert all(_safe(n) for n in ("Read", "Glob", "Grep", "Agent"))
 
 
 async def test_destructive_mcp_tools_stay_serial(watchdog) -> None:
@@ -178,7 +193,7 @@ async def test_destructive_mcp_tools_stay_serial(watchdog) -> None:
         "mcp__playwright__browser_navigate",
         "mcp__nature-remo__aircon_control",
     ]
-    assert not any(_is_concurrency_safe(n) for n in names)
+    assert not any(_safe(n) for n in names)
     tracker = _Tracker()
     await _run([_use(i, n) for i, n in enumerate(names)], tracker, watchdog)
     assert tracker.peak_total == 1
@@ -218,16 +233,17 @@ async def test_evidence_seq_follows_block_order_under_cap(
     await run_agent_loop(
         "go", channel_id=1, history=history, system_prompt="s",
         tools_for_api=[], can_use_tool=lambda *_: (True, ""),
-        execute_tool=tracker.execute, status_callback=None, max_turns=5,
+        execute_tool=_capped_execute(tracker), status_callback=None, max_turns=5,
         stall_watchdog=watchdog, api_client=_client([_use(i, SEARCH_X) for i in range(4)]),
         model="claude-opus-4-6", extra_betas=[], evidence=evidence,
     )
     assert evidence.records == {0: 1, 1: 2, 2: 3, 3: 4}
+    assert tracker.peak["x-scraper"] == 2
 
 
 async def test_timeout_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert tool_execution.TOOL_TIMEOUT_OVERRIDES[SEARCH_X] == 120
-    monkeypatch.setitem(tool_execution.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.01)
+    assert tool_concurrency.TOOL_TIMEOUT_OVERRIDES[SEARCH_X] == 120
+    monkeypatch.setitem(tool_concurrency.TOOL_TIMEOUT_OVERRIDES, SEARCH_X, 0.01)
 
     async def slow(*_):
         await asyncio.sleep(0.1)

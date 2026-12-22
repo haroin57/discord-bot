@@ -20,9 +20,7 @@ Notes:
 """
 
 import asyncio
-import contextlib
 import logging
-import os
 import time
 import uuid
 
@@ -66,10 +64,8 @@ from services.claude_api.errors import (
     strip_text_tool_call,
     strip_degraded_opener_token,
 )
-from services.claude_api.mcp_client import (
-    kill_orphan_mcp_processes,
-    owner_tasks_enabled,
-)
+from services.claude_api.mcp_client import kill_orphan_mcp_processes
+from services.claude_api.tool_concurrency import is_parallel_mcp_tool
 from services.claude_api.message_codec import (
     _EMPTY_CONTENT_PLACEHOLDER,
     _SERVER_TOOL_RESULT_TYPES,
@@ -223,98 +219,6 @@ async def _idle_guarded(stream, idle_s: float):
 # (SUBAGENT_MAX_PARALLEL), not here.
 CONCURRENCY_SAFE_TOOLS = frozenset({"Read", "Glob", "Grep", "Agent"})
 
-# MCP tools that only read (issue #151 B3), as EXACT qualified names. Never
-# match by server prefix: the static schemas carry no readOnlyHint and the
-# live x-scraper server also exposes delete tools. Every name exists in
-# STATIC_MCP_TOOL_SCHEMAS (pinned by a test); anything unlisted (playwright,
-# realestate, nature-remo, scholarly, mem0 add/delete, ...) stays serial.
-CONCURRENCY_SAFE_MCP_TOOLS = frozenset({
-    "mcp__brave-search__brave_web_search",
-    "mcp__brave-search__brave_local_search",
-    "mcp__brave-search__brave_video_search",
-    "mcp__brave-search__brave_image_search",
-    "mcp__brave-search__brave_news_search",
-    "mcp__brave-search__brave_summarizer",
-    "mcp__x-scraper__search_x",
-    "mcp__x-scraper__get_x_trends",
-    "mcp__x-scraper__get_tweet",
-    "mcp__x-scraper__search_x_with_trends",
-    "mcp__yfj-quote__get_quote",
-    "mcp__yfj-quote__search_ticker",
-    "mcp__yfj-quote__get_price_history",
-    "mcp__yfj-quote__get_fisco_vi_news",
-    "mcp__nikkei-indexes__get_index_history",
-    "mcp__nikkei-indexes__check_vi_signal",
-    "mcp__nikkei-indexes__list_known_indexes",
-    "mcp__polymarket__search_markets",
-    "mcp__polymarket__get_market",
-    "mcp__polymarket__get_market_history",
-    "mcp__minkabu-fx__get_orderbook",
-    "mcp__minkabu-fx__get_positions",
-    "mcp__minkabu-fx__list_instruments",
-    "mcp__minkabu-fx__analyze_orderbook",
-    "mcp__context7__resolve-library-id",
-    "mcp__context7__query-docs",
-    "mcp__google-maps__maps_geocode",
-    "mcp__google-maps__maps_reverse_geocode",
-    "mcp__google-maps__maps_search_places",
-    "mcp__google-maps__maps_place_details",
-    "mcp__google-maps__maps_distance_matrix",
-    "mcp__google-maps__maps_elevation",
-    "mcp__google-maps__maps_directions",
-    "mcp__mem0__search",
-    "mcp__mem0__list_all",
-    "mcp__mem0__query_observations",
-    "mcp__mem0__daily_summary",
-})
-
-# Concurrent calls per MCP server inside one parallel batch. The default comes
-# from TOOL_PARALLEL_MCP_PER_SERVER (4); this map lowers it for servers that
-# scrape with shared state. The smaller of the two wins.
-_MCP_PER_SERVER_CAP_OVERRIDES = {"x-scraper": 2}
-
-
-def _mcp_parallel_enabled() -> bool:
-    """TOOL_PARALLEL_MCP (default "1") lets CONCURRENCY_SAFE_MCP_TOOLS join the
-    parallel batches; "0" keeps every MCP call serial. MCP_OWNER_TASKS=0 also
-    keeps them serial: without owner tasks a lazy spawn inside a gather child
-    would close its session from the wrong task."""
-    return os.environ.get("TOOL_PARALLEL_MCP", "1") == "1" and owner_tasks_enabled()
-
-
-def _is_concurrency_safe(name: str) -> bool:
-    if name in CONCURRENCY_SAFE_TOOLS:
-        return True
-    return name in CONCURRENCY_SAFE_MCP_TOOLS and _mcp_parallel_enabled()
-
-
-def _mcp_server_cap(server: str) -> int:
-    try:
-        cap = int(os.environ.get("TOOL_PARALLEL_MCP_PER_SERVER", "4"))
-    except ValueError:
-        cap = 4
-    cap = min(cap, _MCP_PER_SERVER_CAP_OVERRIDES.get(server, cap))
-    return max(1, cap)
-
-
-def _per_server_limiter():
-    """Return ``limit(tool_name)`` → an async context manager for one batch.
-
-    MCP tools share a semaphore per server; other tools are not limited.
-    """
-    semaphores: dict[str, asyncio.Semaphore] = {}
-
-    def limit(tool_name: str):
-        parts = tool_name.split("__", 2)
-        if not tool_name.startswith("mcp__") or len(parts) != 3:
-            return contextlib.nullcontext()
-        server = parts[1]
-        if server not in semaphores:
-            semaphores[server] = asyncio.Semaphore(_mcp_server_cap(server))
-        return semaphores[server]
-
-    return limit
-
 
 # --- DIAGNOSTIC (temporary): capture the exact request that produced a refusal.
 # stop_reason=refusal with category=None is not a normal safety refusal; this
@@ -437,7 +341,6 @@ async def _run_one_tool(
     tool_invocation_callback,
     turn: int,
     evidence=None,  # services.claude_api.evidence.EvidenceIndex | None
-    seq: int | None = None,
 ) -> dict:
     """Execute one tool_use block → a tool_result dict（evidence/蒸留の wrapper）.
 
@@ -447,11 +350,8 @@ async def _run_one_tool(
       2. result distillation（原文に対して蒸留 → 成功時 content 差し替え）
       3. MCP 結果の文字数 cap（蒸留失敗時の最終防壁。蒸留前の原文は evidence 側に残る）
     を一手に担う。normal / text-form rescue の両経路がここを通る。
-    ``seq`` は並列バッチが per-server 上限で待たされても block 順の採番を
-    保つため、呼び出し側が先に採番して渡す場合だけ使う。
     """
-    if seq is None:
-        seq = evidence.next_seq() if evidence is not None else 0
+    seq = evidence.next_seq() if evidence is not None else 0
     result = await _run_one_tool_inner(
         block,
         can_use_tool=can_use_tool,
@@ -569,26 +469,18 @@ async def _attempt_text_invoke_rescue(
         history.append({"role": "assistant", "content": new_content})
 
     # Execute via the shared path. Read-only batches run concurrently (audit
-    # #12); anything else stays sequential. MCP reads are capped per server;
-    # evidence seqs are taken in block order before any cap can make a
-    # block wait.
+    # #12); anything else stays sequential.
     if len(pseudo_blocks) > 1 and all(
-        _is_concurrency_safe(b.name) for b in pseudo_blocks
+        b.name in CONCURRENCY_SAFE_TOOLS or is_parallel_mcp_tool(b.name)
+        for b in pseudo_blocks
     ):
-        _limit = _per_server_limiter()
-
-        async def _limited(b, seq):
-            async with _limit(b.name):
-                return await _run_one_tool(
-                    b, can_use_tool=can_use_tool, execute_tool=execute_tool,
-                    tool_schemas=tool_schemas, status_callback=status_callback,
-                    tool_invocation_callback=tool_invocation_callback, turn=turn,
-                    evidence=evidence, seq=seq,
-                )
-
         tool_results = list(await asyncio.gather(*(
-            _limited(b, evidence.next_seq() if evidence is not None else 0)
-            for b in pseudo_blocks
+            _run_one_tool(
+                b, can_use_tool=can_use_tool, execute_tool=execute_tool,
+                tool_schemas=tool_schemas, status_callback=status_callback,
+                tool_invocation_callback=tool_invocation_callback, turn=turn,
+                evidence=evidence,
+            ) for b in pseudo_blocks
         )))
     else:
         tool_results = [
@@ -1621,21 +1513,14 @@ async def run_agent_loop(
                     return
                 if len(_safe_batch) > 1:
                     _sem = asyncio.Semaphore(10)
-                    # MCP reads also share a per-server cap (taken before the
-                    # global slot). Evidence seqs are taken in block order up
-                    # front, before any cap can make a block wait.
-                    _limit = _per_server_limiter()
-                    _ev = _tool_kw["evidence"]
 
-                    async def _capped(blk, seq):
-                        async with _limit(getattr(blk, "name", "")):
-                            async with _sem:
-                                return await _run_one_tool(blk, **_tool_kw, seq=seq)
+                    async def _capped(blk):
+                        async with _sem:
+                            return await _run_one_tool(blk, **_tool_kw)
 
-                    tool_results.extend(await asyncio.gather(*(
-                        _capped(b, _ev.next_seq() if _ev is not None else 0)
-                        for b in list(_safe_batch)
-                    )))
+                    tool_results.extend(await asyncio.gather(
+                        *(_capped(b) for b in list(_safe_batch))
+                    ))
                 else:
                     tool_results.append(
                         await _run_one_tool(_safe_batch[0], **_tool_kw)
@@ -1643,7 +1528,8 @@ async def run_agent_loop(
                 _safe_batch.clear()
 
             for _blk in tool_blocks:
-                if _is_concurrency_safe(getattr(_blk, "name", "")):
+                _name = getattr(_blk, "name", "")
+                if _name in CONCURRENCY_SAFE_TOOLS or is_parallel_mcp_tool(_name):
                     _safe_batch.append(_blk)
                 else:
                     await _flush_batch()
