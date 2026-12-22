@@ -715,3 +715,31 @@ async def test_successful_rerank_logs_no_fail_open(search, doubles, caplog):
     await search.search_memories_smart(_QUERY, _USER, limit=3)
     (line,) = _timing_lines(caplog)
     assert "rerank_failopen" not in line and "rerank_gated" not in line
+
+
+# ---------------------------------------------------------------------------
+# 8. The recall helper budget never exceeds the shared one; ints are seconds
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(("recall", "shared", "expected"), [
+    (None, None, 8.0), (None, "5", 5.0), ("2.5", "5", 2.5), ("8", "60", 8.0),
+    (None, "0", 8.0), (None, "nan", 8.0), ("0", "5", None),
+])
+def test_recall_helper_budget_is_clamped_to_the_shared_one(
+        search, monkeypatch, recall, shared, expected):
+    for name, raw in (("MEM0_RECALL_HELPER_TIMEOUT_S", recall), ("MEM0_HELPER_TIMEOUT_S", shared)):
+        if raw is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, raw)
+    assert search._recall_helper_timeout() == expected
+
+
+@pytest.mark.parametrize(("recall", "shared", "expected"), [
+    (8, 60.0, 8.0), (8.0, 5, 5.0), (3, 60, 3.0), (True, 60.0, None), (0, 60.0, None),
+])
+def test_recall_helper_budget_accepts_int_seconds(search, monkeypatch, recall, shared, expected):
+    # Env values always parse as float; an int can only come from a caller
+    # that sets the attribute directly. It used to inherit the 60 s silently.
+    monkeypatch.setattr(search.settings, "MEM0_RECALL_HELPER_TIMEOUT_S", recall, raising=False)
+    monkeypatch.setattr(search.settings, "MEM0_HELPER_TIMEOUT_S", shared, raising=False)
+    assert search._recall_helper_timeout() == expected

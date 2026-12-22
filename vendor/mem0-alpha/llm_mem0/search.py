@@ -605,17 +605,27 @@ _KEYWORD_EXTRACT_PROMPT = """ユーザーの質問から、Mem0 検索に使う�
 {{"keywords":["ユーザー","森川あかり","髪色"],"aliases":["akari"]}}"""
 
 
+def _helper_seconds(value) -> float | None:
+    """A usable helper budget (int or float seconds in (0, 600]), else None."""
+    if (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and 0 < value <= 600):
+        return float(value)
+    return None
+
+
 def _recall_helper_timeout() -> float | None:
     """B2: per-call budget for the recall helpers; None = MEM0_HELPER_TIMEOUT_S.
 
     The shared helper timeout (60 s) is longer than the host's whole-recall
     deadline, so a slow helper never reached its fail-open path: the recall
-    was cancelled and the turn got no memories at all.
+    was cancelled and the turn got no memories at all. Never longer than a
+    valid shared timeout, so lowering that one lowers the recall helpers too.
     """
-    budget = settings.MEM0_RECALL_HELPER_TIMEOUT_S
-    if isinstance(budget, float) and math.isfinite(budget) and 0 < budget <= 600:
-        return budget
-    return None
+    budget = _helper_seconds(settings.MEM0_RECALL_HELPER_TIMEOUT_S)
+    shared = _helper_seconds(settings.MEM0_HELPER_TIMEOUT_S)
+    if budget is not None and shared is not None:
+        budget = min(budget, shared)
+    return budget
 
 
 async def _extract_keywords_via_llm(query: str) -> str:
