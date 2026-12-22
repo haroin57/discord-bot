@@ -234,6 +234,12 @@ class TestEditOrRepost:
 
 # ── LiveRenderer drafts ─────────────────────────────────────────────────────
 class TestDraftRepost:
+    @pytest.fixture(autouse=True)
+    def _inline_previews(self, monkeypatch):
+        # Pins the inline preview path (STREAM_RENDER_DECOUPLED=0); the pump
+        # is covered by tests/unit/test_live_renderer_pump.py (#151 B9).
+        monkeypatch.setenv("STREAM_RENDER_DECOUPLED", "0")
+
     async def test_middle_chunk_deleted_keeps_order(self):
         channel = FakeChannel()
         delivered: list = []
