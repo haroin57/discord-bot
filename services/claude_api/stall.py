@@ -130,9 +130,23 @@ class StallWatchdog:
                 return
 
             if idle > self.stall_threshold_s and not self._warned:
+                if self._inflight > 0:
+                    # A running tool is progress, not a stalled stream (same
+                    # reasoning as the deferral above): no warning and no
+                    # "waiting on API" status. Once per idle period; tool_end()
+                    # heartbeats and clears _warned, so a genuine stall after
+                    # the tool phase still warns.
+                    log.info(
+                        "[ch=%d] tool phase in flight: inflight=%d idle_s=%.0f",
+                        self.channel_id, self._inflight, idle,
+                    )
+                    self._warned = True
+                    continue
                 log.warning(
-                    "[ch=%d] stream stall: no message for %.0fs",
-                    self.channel_id, idle,
+                    "[ch=%d] stream stall: no message for %.0fs "
+                    "phase=stream inflight=%d idle_s=%.0f threshold_s=%.0f",
+                    self.channel_id, idle, self._inflight, idle,
+                    self.stall_threshold_s,
                 )
                 # Surface a user-facing "waiting on API" status so a genuine
                 # no-event stall reads differently from "💭 thinking". Safe:
