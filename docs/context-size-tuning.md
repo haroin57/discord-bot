@@ -58,3 +58,7 @@ stable replay window の余分な先頭行は `max_extra_bytes=100_000` に収�
 - `COMPACT_HISTORY_SENT_USER_CHARS` は文字数の上限。超えたターンは従来の形で保存されるので、cache の挙動はターンごとに 2 通りに分かれる。
 - C3 で安定するのは user ターンだけ。tool_result 本文は `COMPACT_HISTORY_TOOL_RESULT_CHARS` で切って保存され、breakpoint は tool ターンでは tool_result の message に付く。効果が出るのは、tool を使わないか結果が小さいターン。ターンごとの `cache_read` で確かめる。
 - 保存したターンを replay から外すときは `HISTORY_REPLAY_SENT_USER_TURN=0`（cache の作り直し 1 回）。書き込みの flag を off にするだけでは、保存済みの行は replay され続ける。
+- 送ったとおりに replay するのは、そのターンの発言者自身の行だけ（行の `author_id` で判定）。他の話者の行と `author_id` の無い行は従来の形になる。
+  複数の話者がいる channel では、話者が替わるたびに replay のバイト列が変わり、cache の作り直しが 1 回起きる。効果が出るのは主に話者が 1 人の channel。
+- `conversation_policy.filter_rows` の所有者・audience による除外は、本番では今は何もしない（`current_conversation` が設定されないため）。所有者の判定は replay の読み込み側でしている。
+- sleep enforcement や post-compaction の recovery directive を含むターンは保存しない（従来の形）。

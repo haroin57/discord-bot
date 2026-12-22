@@ -145,7 +145,7 @@ async def answer_side_question(
     #    place and appends the prompt itself, so hand it a copy and keep
     #    ``prior`` for the metric.
     prior, _snapshot, _ts = await asyncio.to_thread(
-        load_api_replay_channel, channel_id
+        load_api_replay_channel, channel_id, user_id
     )
     history = list(prior)
     # ADR-0079: replayed effort markers leave their last level in force; put

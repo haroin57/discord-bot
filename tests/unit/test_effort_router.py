@@ -96,7 +96,7 @@ def persist(raw: str, *, marker=None, api_messages=None, channel: int = CHANNEL)
 
 
 def replay(channel: int = CHANNEL):
-    return session.load_api_replay_channel(channel)
+    return session.load_api_replay_channel(channel, 111)
 
 
 def wire(messages: list[dict]) -> bytes:
@@ -896,7 +896,7 @@ async def test_side_question_restores_its_own_effort_or_strips(monkeypatch):
              {"role": "assistant", "content": "b"}]
     monkeypatch.setattr(
         sq, "load_api_replay_channel",
-        lambda _ch: session.ReplayLoad(list(prior), "", ""),
+        lambda _ch, _caller=None: session.ReplayLoad(list(prior), "", ""),
     )
     supported_model(monkeypatch)
     client, calls = _client(h.end_turn("answer"))

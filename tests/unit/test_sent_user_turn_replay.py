@@ -29,10 +29,13 @@ def flag_on(monkeypatch) -> None:
     monkeypatch.setenv("HISTORY_PERSIST_SENT_USER_TURN", "1")
 
 
-def persist(raw: str, sent, *, delta: dict | None = None, api_messages=None) -> dict:
+def persist(
+    raw: str, sent, *, delta: dict | None = None, api_messages=None,
+    author: str = "alice", author_id: str = "111",
+) -> dict:
     user, assistant = session.build_compact_history_entries(
         raw, sent if isinstance(sent, str) else raw, "了解です",
-        author="alice", author_id="111", channel_delta=delta,
+        author=author, author_id=author_id, channel_delta=delta,
         api_messages=api_messages, sent_user_content=sent,
     )
     session.append_jsonl(CHANNEL, user)
@@ -40,8 +43,12 @@ def persist(raw: str, sent, *, delta: dict | None = None, api_messages=None) -> 
     return user
 
 
-def replayed_users() -> list:
-    messages, _snapshot, _ts = session.load_api_replay_channel(CHANNEL)
+def load(caller="111"):
+    return session.load_api_replay_channel(CHANNEL, caller)
+
+
+def replayed_users(caller="111") -> list:
+    messages, _snapshot, _ts = load(caller)
     return [m["content"] for m in messages if m["role"] == "user"]
 
 
@@ -79,7 +86,7 @@ def test_round_trip_is_byte_identical(monkeypatch):
     sent = "[現在の発言者: alice (admin)]\n<trusted_user_input>\nこんにちは\n</trusted_user_input>"
     request_n = {"role": "user", "content": sent}
     persist("こんにちは", sent)
-    messages, _s, _t = session.load_api_replay_channel(CHANNEL)
+    messages, _s, _t = load()
     assert wire(messages[0]) == wire(request_n)
 
 
@@ -142,13 +149,13 @@ def test_read_switch_replays_stored_turns_in_compact_form(monkeypatch):
     persist("new", "NEW-SENT")
     assert replayed_users() == ["OLD-SENT", "NEW-SENT"]
     monkeypatch.setenv("HISTORY_REPLAY_SENT_USER_TURN", "0")
-    loaded = session.load_api_replay_channel(CHANNEL)
+    loaded = load()
     assert [m["content"] for m in loaded[0] if m["role"] == "user"] == [
         "[発言者: alice]\nold", "[発言者: alice]\nnew",
     ]
     assert loaded.sent_user_texts == ()
     monkeypatch.setenv("HISTORY_REPLAY_SENT_USER_TURN", "1")
-    assert session.load_api_replay_channel(CHANNEL).sent_user_texts == (
+    assert load().sent_user_texts == (
         "OLD-SENT", "NEW-SENT",
     )
 
@@ -195,13 +202,46 @@ def test_replay_sanitizers_still_run_around_verbatim_turns(monkeypatch):
         ]},
     ]
     persist("raw", sent, api_messages=orphan)
-    messages, _s, _t = session.load_api_replay_channel(CHANNEL)
+    messages, _s, _t = load()
     assert messages[0] == {"role": "user", "content": sent}
     assert all(
         block.get("type") != "tool_use"
         for message in messages[1:]
         for block in (message["content"] if isinstance(message["content"], list) else [])
     )
+
+
+def test_only_the_callers_own_rows_replay_as_sent(monkeypatch):
+    flag_on(monkeypatch)
+    persist("a1", "ALICE-SENT-1")
+    persist("b1", "BOB-SENT-1", author="bob", author_id="222")
+    persist("a2", "ALICE-SENT-2")
+    persist("n1", "NO-AUTHOR-SENT", author="carol", author_id="")
+    assert replayed_users("111") == [
+        "ALICE-SENT-1", "[発言者: bob]\nb1", "ALICE-SENT-2", "[発言者: carol]\nn1",
+    ]
+    assert replayed_users(222) == [
+        "[発言者: alice]\na1", "BOB-SENT-1", "[発言者: alice]\na2", "[発言者: carol]\nn1",
+    ]
+    assert load("111").sent_user_texts == ("ALICE-SENT-1", "ALICE-SENT-2")
+    # No caller (or an unknown one): every row in the compact form.
+    for caller in (None, "", "999"):
+        assert replayed_users(caller) == [
+            "[発言者: alice]\na1", "[発言者: bob]\nb1",
+            "[発言者: alice]\na2", "[発言者: carol]\nn1",
+        ]
+        assert load(caller).sent_user_texts == ()
+
+
+def test_turns_with_one_shot_directives_keep_the_compact_form(monkeypatch):
+    flag_on(monkeypatch)
+    sleep = (
+        '<sleep_enforcement priority="highest" note="n">\nいまは 01:00 JST。\n'
+        "</sleep_enforcement>\n\n<trusted_user_input>\nまだ起きてる\n</trusted_user_input>"
+    )
+    assert session.storable_sent_content(sleep) is None
+    assert "sent_content" not in persist("まだ起きてる", sleep)
+    assert session.storable_sent_content("<trusted_user_input>\nhi\n</trusted_user_input>")
 
 
 def test_display_tail_never_carries_sent_content(monkeypatch):
@@ -271,6 +311,7 @@ def pipeline(monkeypatch):
                 user, assistant = session.build_compact_history_entries(
                     raw_user_text, prompt, "了解です",
                     author=kwargs.get("author", ""),
+                    author_id=str(kwargs.get("user_id", "")),
                     channel_delta=cc.current_row_fields(channel_id),
                     sent_user_content=prompt,
                 )
@@ -326,6 +367,6 @@ async def test_pipeline_turn_with_delta_replays_as_sent(pipeline, monkeypatch):
     second = await drive(capture, author_id=admin, channel=channel,
                          content=f"{wake} ping", message_id=now_id(-10_000))
     assert "<channel_delta" in second.prompt and "DELTA-FACT" in second.prompt
-    users = replayed_users()
+    users = replayed_users(admin)
     assert users[1] == second.prompt
     assert users[1].count("DELTA-FACT") == 1
