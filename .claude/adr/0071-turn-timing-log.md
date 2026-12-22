@@ -10,7 +10,7 @@
 
 ## Decision:
 - 新モジュール `services/turn_timing.py`。可変の `TurnTiming` を ContextVar に置く。task と `asyncio.to_thread` は context をコピーするので、同じオブジェクトを共有し、子 task の mark も同じターンに入る。
-- 基準時刻はメッセージの到着時刻。Discord の snowflake から `((id >> 22) + 1420070400000) / 1000` で求める。各 mark は、この基準からのミリ秒で出す。
+- 基準時刻はメッセージの到着時刻。Discord の snowflake から `((id >> 22) + 1420070400000) / 1000` で求める。各 mark は、この基準からのミリ秒で出す。壁時計を使うのは `entry`（到着 → `begin()`）だけ。それ以降の mark は `begin()` で取った `time.monotonic()` からの差を `entry` に足して出す。ターン中に NTP で時計が飛んでも区間は狂わない。
 - `mark(name)` は first-write-wins。timing が無いとき（テスト、bot 外の呼び出し）は ContextVar を1回読むだけの no-op にする。`emit()` は1回だけ INFO 行を出し、その後の mark は無視する。ターンより長生きする task が後から書き込んでも行は変わらない。
 - `on_message` の `_conversation_scoped` ラッパーで `begin()` し、その finally で `finish(require="admitted")` する。ラッパーは on_message 全体を包むので、待機中キャンセルなどの早期 return も含めて、受理されたターンは必ず1行になる。bot 宛てでないメッセージ（admission で None）は出さない。
 - 出す項目（ラベル = 置き場所）:
@@ -30,6 +30,7 @@
 ## Consequences:
 - `services/claude_api/tool_loop.py` は release gate が sha256 で固定している（`docs/2026-07-14-refactor-protected-manifest.sha256`、`scripts/check_release_gate.py` の `TOOL_LOOP_PROTECTED_PATHS`）。1行でも変えると deploy が止まるので、tool_loop には手を入れていない。そのため API 区間は httpx の event hook で取り、`ttft_ms` と同じ「最初の SSE event」ではなく「最初の応答ヘッダ」になる。共有 OAuth client を使うのは `call_with_tools`（compaction・verifier を含む）だけなので、recall の Haiku 呼び出しは数えない。
 - 受理されたターンごとに1行増える（1日約30ターンなら無視できる量）。`[HTTP_CALLS]` と同じ rid で突き合わせられる。
-- 基準時刻は Discord 側の時計なので、ホストの時計とのずれがそのまま `entry` に乗る。区間の差（`first_draft_sent - first_text_delta` など）にはずれが乗らない。
+- 基準時刻は Discord 側の時計なので、ホストの時計とのずれがそのまま `entry` に乗る。区間の差（`first_draft_sent - first_text_delta` など）は monotonic なので、ずれも時計の飛びも乗らない。
+- httpx の hook は例外を外に出さない（`url` / `method` の無い request、request の無い response でも黙って何もしない）。共有 client のすべての API 呼び出しの中で走るため。
 - 指定では recall_end を `bot_preprocess.py` に1行足す案だったが、その行には import の追加も要る。`bot_preprocess.py` の import 部分は別の PR が編集中なので、同じ task に `bot_pipeline/context.py` で callback を付けた。`launch_context_tasks` は同期関数なので、callback を付ける前に task が終わることは無い。
 - 計測そのものは挙動を変えない。timing が無いときは、どの mark も ContextVar を1回読むだけで終わる。
