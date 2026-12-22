@@ -518,17 +518,27 @@ def _prepare_api_messages(
     return prepared
 
 
+# Opening tag of the night-time directive prompt_builder injects. Any turn
+# that contains it keeps the compact form (the tag is never stored verbatim).
+_SLEEP_DIRECTIVE_TAG = "<sleep_enforcement"
+
+
 def storable_sent_content(sent_user_content: object) -> str | None:
     """The sent user turn to persist verbatim, or None for the compact form.
 
     HISTORY_PERSIST_SENT_USER_TURN=1 switches this on (ADR-0078); the default
     0 keeps today's compact row. Only plain-text turns up to
     COMPACT_HISTORY_SENT_USER_CHARS (default 40000) qualify: image turns are a
-    block list and an oversized turn would bloat every later replay.
+    block list and an oversized turn would bloat every later replay. A turn
+    that carried the sleep-enforcement directive keeps the compact form too:
+    replayed later it would read as a standing instruction in an old turn
+    (the caller excludes the post-compaction recovery directive the same way).
     """
     if os.environ.get("HISTORY_PERSIST_SENT_USER_TURN", "0") != "1":
         return None
     if not isinstance(sent_user_content, str) or not sent_user_content:
+        return None
+    if _SLEEP_DIRECTIVE_TAG in sent_user_content:
         return None
     try:
         cap = int(os.environ.get("COMPACT_HISTORY_SENT_USER_CHARS", "40000"))
@@ -769,6 +779,9 @@ def _tail_jsonl(
                 and isinstance(entry.get("sent_content"), str)
             ):
                 msg["sent_content"] = entry["sent_content"]
+                # Whose turn it was: only that user replays it as sent.
+                if isinstance(entry.get("author_id"), str) and entry["author_id"]:
+                    msg["author_id"] = entry["author_id"]
             if include_context_snapshot and isinstance(
                 entry.get("context_snapshot"), str
             ):
@@ -1371,7 +1384,9 @@ def _stable_anchor(channel_id: int) -> str | None:
     return entry[0] if entry else None
 
 
-def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
+def load_api_replay_channel(
+    channel_id: int, caller_id: "int | str | None" = None,
+) -> "ReplayLoad":
     """Variant of load_history_channel for the API path.
 
     Returns ``(messages, latest_snapshot, snapshot_timestamp)`` where
@@ -1381,10 +1396,16 @@ def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
     ``snapshot_timestamp`` is the ISO-8601 timestamp of the JSONL row
     that carried that snapshot (or "" if unknown). The caller
     (``entry.py``) uses the timestamp to drop stale snapshots.
+
+    ``caller_id`` is the user the turn is for. A stored sent turn
+    (ADR-0078) replays verbatim only on that user's own rows: it holds the
+    recall and trusted context of its author. Other rows, rows without an
+    author id and calls without a caller use the compact form.
     """
     from config import HISTORY_MAX_AGE_DAYS
 
     _validate_channel_id(channel_id)
+    caller = str(caller_id) if caller_id is not None else ""
     extra_rows = max(0, min(MAX_MESSAGES_PER_CHANNEL, int(os.environ.get("CLAUDE_API_REPLAY_EXTRA_ROWS", "0"))))
     minimum_rows = MAX_MESSAGES_PER_CHANNEL * 2
     tail_stats: dict = {}
@@ -1499,8 +1520,14 @@ def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
         # channel delta, so neither prefix is added again. Honoured whatever
         # HISTORY_PERSIST_SENT_USER_TURN says now: flipping the write flag off
         # must not rewrite rows already in the cached prefix. The read-side
-        # switch HISTORY_REPLAY_SENT_USER_TURN=0 ignores stored turns.
-        sent = row.get("sent_content") if replay_sent else None
+        # switch HISTORY_REPLAY_SENT_USER_TURN=0 ignores stored turns. Only the
+        # caller's own rows replay as sent: another speaker's stored turn
+        # carries that speaker's recall and trusted context.
+        sent = (
+            row.get("sent_content")
+            if replay_sent and caller and row.get("author_id") == caller
+            else None
+        )
         if isinstance(sent, str) and sent:
             messages.append({"role": "user", "content": sent})
             sent_texts.append(sent)

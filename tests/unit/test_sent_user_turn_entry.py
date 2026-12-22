@@ -174,3 +174,53 @@ async def test_snapshot_is_reinjected_when_stored_turns_are_not_replayed(monkeyp
     assert second[0]["messages"][0]["content"][0]["text"] == "[発言者: alice]\nhello there"
     assert recall_count(second[0]) == 1
     assert text_of(second[0]["messages"][-1]) == f"{RECALL}\n\nsecond"
+
+
+@pytest.mark.asyncio
+async def test_each_speaker_replays_only_their_own_sent_turns(monkeypatch):
+    monkeypatch.setenv("HISTORY_PERSIST_SENT_USER_TURN", "1")
+    _, alice_first = await h.run_turn(
+        monkeypatch, f"{RECALL}\n\nhello there", CHANNEL, h.end_turn("hi back"),
+        raw_user_text="hello there",
+    )
+    _, bob = await h.run_turn(
+        monkeypatch, "bob here", CHANNEL, h.end_turn("hi bob"),
+        author="bob", user_id=222,
+    )
+    # Bob's request carries Alice's turn in the compact form, not her bytes.
+    assert text_of(bob[0]["messages"][0]) == "[発言者: alice]\nhello there"
+    rows = stored_rows()
+    assert rows[0]["sent_content"] == f"{RECALL}\n\nhello there"
+    # (The latest recall snapshot still rides into Bob's turn as it does
+    # today; it is stored inside his own row and replays only to him.)
+    assert rows[2]["sent_content"].endswith("bob here") and rows[2]["author_id"] == "222"
+    _, alice_again = await h.run_turn(monkeypatch, "me again", CHANNEL, h.end_turn("ok"))
+    # Alice gets her own turn back verbatim and Bob's in the compact form.
+    assert text_of(alice_again[0]["messages"][0]) == text_of(
+        alice_first[0]["messages"][0]
+    ) == f"{RECALL}\n\nhello there"
+    assert text_of(alice_again[0]["messages"][2]) == "[発言者: bob]\nbob here"
+
+
+@pytest.mark.asyncio
+async def test_recovery_and_sleep_directive_turns_store_no_sent_content(monkeypatch):
+    monkeypatch.setenv("HISTORY_PERSIST_SENT_USER_TURN", "1")
+    monkeypatch.setattr(entry, "pop_pending_recovery", lambda _ch: True)
+    _, first = await h.run_turn(monkeypatch, "after compaction", CHANNEL, h.end_turn("ok"))
+    assert "Post-compaction recovery" in text_of(first[0]["messages"][-1])
+    monkeypatch.setattr(entry, "pop_pending_recovery", lambda _ch: False)
+    sleep = (
+        '<sleep_enforcement priority="highest" note="n">\nlate\n</sleep_enforcement>'
+        "\n\nstill up"
+    )
+    await h.run_turn(
+        monkeypatch, sleep, CHANNEL, h.end_turn("go to bed"), raw_user_text="still up",
+    )
+    _, third = await h.run_turn(monkeypatch, "morning", CHANNEL, h.end_turn("hi"))
+    rows = stored_rows()
+    assert "sent_content" not in rows[0] and "sent_content" not in rows[2]
+    assert rows[4]["sent_content"] == "morning"
+    # Replayed later, neither directive comes back.
+    replayed = " ".join(text_of(m) for m in third[0]["messages"])
+    assert "Post-compaction recovery" not in replayed
+    assert "sleep_enforcement" not in replayed

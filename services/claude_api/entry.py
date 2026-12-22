@@ -453,7 +453,9 @@ async def _prepare_mcp_and_replay(
     """
     async def load_replay() -> tuple[list[dict], str, str] | None:
         try:
-            return await asyncio.to_thread(load_api_replay_channel, channel_id)
+            return await asyncio.to_thread(
+                load_api_replay_channel, channel_id, user_id,
+            )
         except Exception as exc:
             log.warning("[ch=%d] history load failed: %s", channel_id, exc)
             return None
@@ -1038,7 +1040,7 @@ async def call_with_tools(
                 proactive_fired = True
                 record_proactive_compaction(channel_id)
                 reloaded, _s, _t = await asyncio.to_thread(
-                    load_api_replay_channel, channel_id
+                    load_api_replay_channel, channel_id, user_id
                 )
                 return reloaded
 
@@ -2001,8 +2003,12 @@ async def call_with_tools(
                     )
                 else:
                     _sent_chars = 0
+                # ADR-0078: a turn that carried the one-shot recovery
+                # directive keeps the compact form (replayed later it would
+                # read as a standing instruction in an old turn).
                 _persist_sent = (
-                    None if restricted else storable_sent_content(_sent_user)
+                    None if restricted or _inject_recovery
+                    else storable_sent_content(_sent_user)
                 )
                 # Sizes only: what HISTORY_PERSIST_SENT_USER_TURN would cost.
                 log.info(

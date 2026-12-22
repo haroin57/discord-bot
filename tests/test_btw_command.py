@@ -45,7 +45,7 @@ def wired(monkeypatch):
     monkeypatch.setattr(
         sq,
         "load_api_replay_channel",
-        lambda cid: (captured.get("prior", []), "", ""),
+        lambda cid, caller_id=None: (captured.get("prior", []), "", ""),
     )
     monkeypatch.setattr(sq, "StallWatchdog", _FakeWatchdog)
 
