@@ -787,6 +787,49 @@ class TestApplicationLifecycle:
         assert repository.get_fact("wrong") is None
         assert repository.get_fact("missing") is None
 
+    def test_shadow_backfill_and_canonical_coverage_see_past_sdk_default_page(
+        self,
+        repository,
+        projection_paths,
+    ):
+        # mem0ai 1.0.11 Memory.get_all silently defaults to limit=100 (#136).
+        class SdkDefaultLimitMem0(FakeMem0):
+            def get_all(self, *, user_id, filters=None, limit=100):
+                return super().get_all(user_id=user_id, filters=filters, limit=limit)
+
+        mem = SdkDefaultLimitMem0()
+        for n in range(150):
+            mem.rows[f"legacy-{n}"] = {
+                "id": f"legacy-{n}",
+                "memory": f"fact {n}",
+                "user_id": "u1",
+                "metadata": {},
+            }
+
+        outcome = MemoryApplicationService(
+            repository,
+            mode="shadow",
+        ).backfill_legacy(mem, "u1")
+
+        assert outcome["coverage"]["provider_count"] == 150
+        assert repository.get_fact("legacy-149") is not None
+
+        # A provider row the backfill never adopted, past the first SDK page,
+        # must still block canonical writes instead of escaping the check.
+        mem.rows["legacy-unadopted"] = {
+            "id": "legacy-unadopted",
+            "memory": "late",
+            "user_id": "u1",
+            "metadata": {},
+        }
+        reset_repository_cache_for_tests()
+        service = MemoryApplicationService(
+            CanonicalRepository(repository.path),
+            mode="canonical",
+        )
+        with pytest.raises(RuntimeError, match="coverage missing 1 provider rows"):
+            service.create_fact(mem, user_id="u1", text="blocked", metadata={})
+
     def test_canonical_coverage_rejects_missing_provider_identity(
         self,
         repository,

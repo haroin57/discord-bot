@@ -33,6 +33,9 @@ def reset_mocks(monkeypatch):
     """Install fresh service mocks on the module under test for one test."""
     for name in _MEM0_SVC_ATTRS:
         monkeypatch.setattr(_m, name, AsyncMock(return_value=None))
+    # delete's by-id ownership lookup reaches the store directly; never let a
+    # unit test fall through to a real Chroma connection.
+    monkeypatch.setattr(_m, "_memory_owner", AsyncMock(return_value=None))
     yield
 
 
@@ -312,7 +315,7 @@ class TestListAllTool:
 class TestDeleteTool:
     @pytest.mark.asyncio
     async def test_delete_success(self):
-        _svc("get_all_memories").return_value = [{"id": "abc-123", "memory": "x"}]
+        _m._memory_owner.return_value = VALID_UID
         _svc("delete_memory").return_value = True
         out = await _m.delete(memory_id="abc-123")
         assert "deleted abc-123" in out
@@ -320,7 +323,7 @@ class TestDeleteTool:
 
     @pytest.mark.asyncio
     async def test_delete_failure(self):
-        _svc("get_all_memories").return_value = [{"id": "xyz", "memory": "x"}]
+        _m._memory_owner.return_value = VALID_UID
         _svc("delete_memory").return_value = False
         out = await _m.delete(memory_id="xyz")
         assert "delete failed" in out
@@ -328,7 +331,7 @@ class TestDeleteTool:
 
     @pytest.mark.asyncio
     async def test_delete_none_return(self):
-        _svc("get_all_memories").return_value = [{"id": "nope", "memory": "x"}]
+        _m._memory_owner.return_value = VALID_UID
         _svc("delete_memory").return_value = None
         out = await _m.delete(memory_id="nope")
         assert "delete failed" in out
@@ -413,10 +416,12 @@ class TestCrossTenantRejection:
         # The fake-ownership path must never run: rejection happens up front,
         # so neither the listing nor the delete is attempted.
         _svc("get_all_memories").return_value = [{"id": "victim-mem", "memory": "x"}]
+        _m._memory_owner.return_value = VICTIM_UID
         _svc("delete_memory").return_value = True
         out = await _m.delete(memory_id="victim-mem", user_id=VICTIM_UID)
         assert "permission denied" in out
         _svc("get_all_memories").assert_not_awaited()
+        _m._memory_owner.assert_not_awaited()
         _svc("delete_memory").assert_not_awaited()
 
     @pytest.mark.asyncio

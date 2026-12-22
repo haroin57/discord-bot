@@ -2377,7 +2377,9 @@ class MemoryApplicationService:
         )
         if key in _verified_migrations:
             return
-        raw = mem.get_all(user_id=str(user_id))
+        # Explicit limit=None: mem0ai's get_all defaults to 100 rows, which
+        # would let provider rows past the first page escape coverage (#136).
+        raw = mem.get_all(user_id=str(user_id), limit=None)
         _, provider_ids = _provider_rows_for_namespace(raw, str(user_id))
         self.repository.record_migration_coverage(
             str(user_id),
@@ -2836,10 +2838,9 @@ class MemoryApplicationService:
         """Adopt existing provider rows without rewriting the vector projection."""
         if self.mode != "shadow":
             raise RuntimeError("legacy backfill must run in shadow mode before cutover")
-        kwargs = {"user_id": user_id}
-        if limit is not None:
-            kwargs["limit"] = limit
-        raw = mem.get_all(**kwargs)
+        # None means every row: pass it explicitly instead of inheriting
+        # mem0ai's silent limit=100 default (#136).
+        raw = mem.get_all(user_id=user_id, limit=limit)
         provider_identity = _provider_storage_identity(mem)
         rows, provider_ids = _provider_rows_for_namespace(raw, str(user_id))
         adopted = 0
