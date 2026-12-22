@@ -100,11 +100,13 @@ class StatusController:
         # #125: a deleted status message is re-posted (max 2× per turn).
         self._reposts = RepostBudget()
         # #151 A7: the initial reply may be in flight in a tracked task.
-        # Writers wait for it under _write_lock; a reply that lands after a
-        # terminal writer gave up on it, or after close(), deletes itself.
+        # Writers wait for it under _write_lock, at most INITIAL_REPLY_WAIT_S
+        # per turn in total; a reply that lands after a terminal writer gave
+        # up on it, or after close(), deletes itself.
         self._initial_task: "asyncio.Task | None" = None
+        self._initial_landed = False
+        self._initial_gave_up = False
         self._initial_abandoned = False
-        self._reply_if_missing = False
 
     def _spawn(self, coro, *, name: str) -> asyncio.Task | None:
         if self._closed:
@@ -126,10 +128,16 @@ class StatusController:
         if background:
             # Do not await Discord: the turn proceeds to recall while the
             # reply is posted. Never cancelled (see close()).
-            self._initial_task = self._track_task(
-                self._post_initial(was_queued, wait_pos), name="status_initial_reply"
-            )
-            return
+            coro = self._post_initial(was_queued, wait_pos)
+            try:
+                self._initial_task = self._track_task(
+                    coro, name="status_initial_reply"
+                )
+                return
+            except RuntimeError:
+                # The runtime is shutting down and refuses new tasks: post
+                # inline, as with the flag off.
+                coro.close()
         try:
             if was_queued:
                 self.status_msg = await self.message.reply(f"⏳ 待機中({wait_pos}番目)")
@@ -154,6 +162,7 @@ class StatusController:
                 pass
             return
         self.status_msg = posted
+        self._initial_landed = True
 
     def _initial_pending(self) -> bool:
         task = self._initial_task
@@ -162,29 +171,41 @@ class StatusController:
     async def _await_initial(self, *, abandon: bool) -> bool:
         """Wait (bounded, never cancelling) for a background initial reply.
 
-        Returns False when it is still in flight after the bound. ``abandon``
-        (terminal writers) makes a late reply delete itself when it lands.
+        Returns False when it is still in flight. Once one wait has run out,
+        later callers do not wait again. ``abandon`` (terminal writers and
+        close) makes a reply that is still in flight delete itself when it
+        lands.
         """
         task = self._initial_task
         if task is None or task.done():
             return True
-        done, _pending = await asyncio.wait({task}, timeout=INITIAL_REPLY_WAIT_S)
-        if not done and abandon:
+        if not self._initial_gave_up:
+            await asyncio.wait({task}, timeout=INITIAL_REPLY_WAIT_S)
+            # Decide on task.done() itself, with no await in between, so a
+            # reply that completes at the bound is either seen here or sees
+            # the abandon flag when it resumes.
+            if task.done():
+                return True
+            self._initial_gave_up = True
+        if abandon:
             self._initial_abandoned = True
-        return bool(done)
+        return False
 
     def has_status_message(self) -> bool:
-        """True when the status message exists or is still being posted.
+        """True when the status message exists or is still being posted."""
+        return self.status_msg is not None or self._initial_pending()
 
-        For the latter, a later ``edit_final`` that finds no message replies
-        instead, which is what the caller does when this returns False.
-        """
-        if self.status_msg is not None:
-            return True
-        if self._initial_pending():
-            self._reply_if_missing = True
-            return True
-        return False
+    async def _deliver_note(self, text: str) -> None:
+        """Post a terminal note that has no status message to land on."""
+        try:
+            await self.message.reply(text)
+            return
+        except discord.errors.HTTPException as exc:
+            log.warning("terminal note reply failed, sending instead: %s", exc)
+        try:
+            await self.message.channel.send(text)
+        except discord.errors.HTTPException as exc:
+            log.warning("terminal note could not be delivered: %s", exc)
 
     def spin_start(self, *, mode: str) -> None:
         """Start the animator; it owns status_msg until spin_stop()."""
@@ -260,10 +281,16 @@ class StatusController:
         self.cancel_pending()
         self.spin_stop()
         written = await self._write_status(content=text, terminal=True)
-        if not written and self._reply_if_missing and self.status_msg is None:
-            # The caller chose the edit because the reply was still in flight
-            # (has_status_message); it never appeared, so reply as before.
-            await self.message.reply(text)
+        if (
+            not written
+            and self.status_msg is None
+            and self._initial_task is not None
+            and not self._initial_landed
+        ):
+            # The background initial reply failed or was still in flight at
+            # the bound (it deletes itself when it lands): the note would be
+            # lost, so post it on its own.
+            await self._deliver_note(text)
 
     def cancel_pending(self) -> None:
         """Cancel any pending delayed status edit (success path, pre-delete)."""

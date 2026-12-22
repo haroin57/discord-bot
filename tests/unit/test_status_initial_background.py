@@ -13,12 +13,17 @@ import bot_ui
 
 
 class Replies:
-    """``message.reply`` whose first call blocks until ``release`` is set."""
+    """``message.reply`` whose first call blocks until ``release`` is set.
 
-    def __init__(self, *, block_first: bool = True) -> None:
+    With ``fail_first`` the first call raises once released, as a reply the
+    API refused would.
+    """
+
+    def __init__(self, *, block_first: bool = True, fail_first: bool = False) -> None:
         self.release = asyncio.Event()
         if not block_first:
             self.release.set()
+        self.fail_first = fail_first
         self.started = asyncio.Event()
         self.posted: list[MagicMock] = []
         self.calls: list[str] = []
@@ -32,6 +37,8 @@ class Replies:
         if index == 0:
             self.started.set()
             await self.release.wait()
+            if self.fail_first:
+                raise discord.errors.HTTPException(MagicMock(status=500), "boom")
         posted = MagicMock()
         posted.id = 900 + index
         posted.content = content
@@ -39,6 +46,12 @@ class Replies:
         posted.delete = AsyncMock()
         self.posted.append(posted)
         return posted
+
+
+@pytest.fixture(autouse=True)
+def _flag_default(monkeypatch):
+    # The on_message tests exercise the default; flag-off tests set "0".
+    monkeypatch.delenv("TURN_ACK_BACKGROUND_ENABLED", raising=False)
 
 
 def _tracker():
@@ -59,12 +72,21 @@ def _status(replies: Replies):
     return bot_ui.StatusController(message, track_task=track), tasks
 
 
-async def _until(predicate, *, loops: int = 200) -> None:
-    for _ in range(loops):
-        if predicate():
-            return
-        await asyncio.sleep(0)
-    raise AssertionError("condition not reached")
+async def _until(predicate, *, timeout: float = 10.0) -> None:
+    """Poll ``predicate`` until it holds; the bound only catches a hang."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError("condition not reached")
+        await asyncio.sleep(0.001)
+
+
+def _asyncio_with_wait(fake_wait):
+    """``bot_ui``'s view of asyncio with ``wait`` replaced (nothing else)."""
+    proxy = SimpleNamespace(**vars(asyncio))
+    proxy.wait = fake_wait
+    return proxy
 
 
 # ---------------------------------------------------------------------------
@@ -122,7 +144,7 @@ async def test_close_never_cancels_the_reply_and_a_late_one_deletes_itself(monke
 
 
 @pytest.mark.asyncio
-async def test_terminal_note_falls_back_to_a_reply_when_the_status_never_lands(monkeypatch):
+async def test_terminal_note_falls_back_to_a_reply_when_the_status_lands_late(monkeypatch):
     monkeypatch.setattr(bot_ui, "INITIAL_REPLY_WAIT_S", 0.01)
     replies = Replies()
     status, _tasks = _status(replies)
@@ -130,27 +152,181 @@ async def test_terminal_note_falls_back_to_a_reply_when_the_status_never_lands(m
     await replies.started.wait()
     assert status.has_status_message()  # caller picks edit_final
     await status.edit_final("⏹️ 中断しました")
-    assert replies.calls[-1] == "⏹️ 中断しました"
+    assert replies.calls == ["⏳ 考え中...", "⏹️ 中断しました"]
     replies.release.set()
     await status._initial_task
     replies.by_content("⏳ 考え中...").delete.assert_awaited_once()  # late spinner gone
     replies.by_content("⏹️ 中断しました").delete.assert_not_awaited()
+    replies.by_content("⏳ 考え中...").edit.assert_not_awaited()
+    status.message.channel.send.assert_not_awaited()
+    # The writer already gave up: close() arranges nothing more and does not
+    # wait for the bound again.
+    monkeypatch.setattr(bot_ui, "INITIAL_REPLY_WAIT_S", 1000.0)
+    await asyncio.wait_for(status.close(), timeout=5)
+    assert replies.calls == ["⏳ 考え中...", "⏹️ 中断しました"]
+
+
+@pytest.mark.asyncio
+async def test_terminal_note_is_posted_once_when_the_pending_reply_fails():
+    replies = Replies(fail_first=True)
+    status, _tasks = _status(replies)
+    await status.initial_reply(was_queued=False, background=True)
+    await replies.started.wait()
+    final = asyncio.create_task(status.edit_final("❌ エラー"))
+    await _until(lambda: status._write_lock.locked())  # waiting for the reply
+    replies.release.set()  # ...which the API then refuses
+    await asyncio.wait_for(final, timeout=10)
+    assert replies.calls == ["⏳ 考え中...", "❌ エラー"]
+    assert [p.content for p in replies.posted] == ["❌ エラー"]
+    status.message.channel.send.assert_not_awaited()
     await status.close()
 
 
 @pytest.mark.asyncio
-async def test_failed_background_reply_behaves_like_a_failed_awaited_reply():
+async def test_terminal_note_uses_channel_send_when_the_reply_is_refused():
     async def failing(content=None, **_kwargs):
-        raise discord.errors.HTTPException(MagicMock(status=500), "boom")
+        raise discord.errors.HTTPException(MagicMock(status=400), "unknown message")
 
     status, _tasks = _status(Replies())
     status.message.reply = failing
     await status.initial_reply(was_queued=False, background=True)
     await status._initial_task
     assert status.status_msg is None
-    assert status.has_status_message() is False
-    await status.edit_final("note")  # no message, no fallback: caller replies
+    assert status.has_status_message() is False  # error paths reply themselves
+    # The hold-note and queued-cancel paths call edit_final unconditionally.
+    await status.edit_final("note")
+    status.message.channel.send.assert_awaited_once_with("note")
     await status.close()
+
+
+@pytest.mark.asyncio
+async def test_no_fallback_note_once_the_status_message_had_landed():
+    replies = Replies(block_first=False)
+    status, _tasks = _status(replies)
+    await status.initial_reply(was_queued=False, background=True)
+    await status._initial_task
+    status.status_msg = None  # e.g. deleted and the re-post budget ran out
+    await status.edit_final("note")
+    assert replies.calls == ["⏳ 考え中..."]  # as before #151: no second post
+    status.message.channel.send.assert_not_awaited()
+    await status.close()
+
+
+@pytest.mark.asyncio
+async def test_inline_status_failure_keeps_the_old_silent_edit_final():
+    async def failing(content=None, **_kwargs):
+        raise discord.errors.HTTPException(MagicMock(status=500), "boom")
+
+    status, _tasks = _status(Replies())
+    status.message.reply = failing
+    await status.initial_reply(was_queued=False)  # flag-off path
+    await status.edit_final("note")
+    status.message.channel.send.assert_not_awaited()
+    await status.close()
+
+
+@pytest.mark.asyncio
+async def test_reply_completing_at_the_bound_is_edited_not_doubled(monkeypatch):
+    replies = Replies()
+    status, _tasks = _status(replies)
+    await status.initial_reply(was_queued=False, background=True)
+    await replies.started.wait()
+    initial = status._initial_task
+
+    async def bound_hits_as_the_reply_completes(fs, *, timeout):
+        replies.release.set()
+        await initial  # done, but reported as the timeout firing
+        return set(), set(fs)
+
+    monkeypatch.setattr(bot_ui, "asyncio", _asyncio_with_wait(bound_hits_as_the_reply_completes))
+    await status.edit_final("note")
+    monkeypatch.undo()
+    posted = replies.by_content("⏳ 考え中...")
+    posted.edit.assert_awaited_once_with(content="note")
+    posted.delete.assert_not_awaited()
+    assert replies.calls == ["⏳ 考え中..."]
+    await status.close()
+
+
+@pytest.mark.asyncio
+async def test_reply_resuming_after_the_bound_deletes_itself_and_note_is_sent(monkeypatch):
+    replies = Replies()
+    status, _tasks = _status(replies)
+    await status.initial_reply(was_queued=False, background=True)
+    await replies.started.wait()
+    initial = status._initial_task
+
+    async def bound_hits_just_before_the_reply_resumes(fs, *, timeout):
+        replies.release.set()  # the POST has answered; the task resumes later
+        return set(), set(fs)
+
+    monkeypatch.setattr(bot_ui, "asyncio", _asyncio_with_wait(bound_hits_just_before_the_reply_resumes))
+    await status.edit_final("note")
+    monkeypatch.undo()
+    await initial
+    replies.by_content("⏳ 考え中...").delete.assert_awaited_once()
+    replies.by_content("⏳ 考え中...").edit.assert_not_awaited()
+    assert replies.calls == ["⏳ 考え中...", "note"]
+    assert status.status_msg is None
+    await status.close()
+
+
+@pytest.mark.asyncio
+async def test_close_at_the_bound_leaves_no_orphan(monkeypatch):
+    replies = Replies()
+    status, _tasks = _status(replies)
+    await status.initial_reply(was_queued=False, background=True)
+    await replies.started.wait()
+    initial = status._initial_task
+
+    async def bound_hits_as_the_reply_lands(fs, *, timeout):
+        replies.release.set()
+        return set(), set(fs)
+
+    monkeypatch.setattr(bot_ui, "asyncio", _asyncio_with_wait(bound_hits_as_the_reply_lands))
+    await status.close()
+    monkeypatch.undo()
+    await initial
+    replies.posted[0].delete.assert_awaited_once()
+    assert status.status_msg is None
+    assert replies.calls == ["⏳ 考え中..."]
+
+
+@pytest.mark.asyncio
+async def test_spinner_and_reposition_while_the_pending_reply_fails():
+    replies = Replies(fail_first=True)
+    status, tasks = _status(replies)
+    await status.initial_reply(was_queued=False, background=True)
+    await replies.started.wait()
+    status.spin_start(mode="text")
+    reposition = asyncio.create_task(status.reposition())
+    await _until(lambda: status._write_lock.locked())
+    replies.release.set()
+    await asyncio.wait_for(reposition, timeout=10)
+    assert status.status_msg is None
+    status.message.channel.send.assert_not_awaited()  # nothing re-posted
+    assert replies.posted == []
+    await status.close()
+    await _until(lambda: not tasks)
+
+
+@pytest.mark.asyncio
+async def test_background_reply_falls_back_inline_when_the_runtime_is_closing():
+    replies = Replies(block_first=False)
+    refused = []
+
+    def closing_track(coro, *, name=None):
+        refused.append(name)
+        coro.close()
+        raise RuntimeError("runtime resources are closing")
+
+    message = SimpleNamespace(reply=replies, channel=SimpleNamespace(send=AsyncMock()))
+    status = bot_ui.StatusController(message, track_task=closing_track)
+    await status.initial_reply(was_queued=True, wait_pos=2, background=True)
+    assert refused == ["status_initial_reply"]
+    assert status._initial_task is None
+    assert status.status_msg is replies.posted[0]
+    assert replies.calls == ["⏳ 待機中(2番目)"]
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +495,49 @@ async def test_cancelled_turn_leaves_no_orphan_status(harness, monkeypatch):
     spinner = replies.by_content("⏳ 考え中...")
     await _until(lambda: spinner.delete.await_count)  # no orphan spinner
     message.remove_reaction.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_turn_with_reply_and_reactions_in_flight(harness, monkeypatch):
+    monkeypatch.setattr(bot_ui, "INITIAL_REPLY_WAIT_S", 0.01)
+    monkeypatch.setattr(bot_ui, "REACTION_CLEAR_WAIT_S", 0.01)
+    block = asyncio.Event()
+
+    async def stuck_context(**_kwargs):
+        harness.recall_started.set()
+        await block.wait()
+
+    monkeypatch.setattr(harness.bot.bot_context, "prepare_context", stuck_context)
+    replies = Replies()
+    message = _turn_message(replies)
+    reactions: list[str] = []
+    add_release = asyncio.Event()
+
+    async def add_reaction(emoji):
+        await add_release.wait()
+        reactions.append(f"add {emoji}")
+
+    async def remove_reaction(emoji, _user):
+        reactions.append(f"remove {emoji}")
+
+    message.add_reaction = add_reaction
+    message.remove_reaction = remove_reaction
+    turn = asyncio.create_task(harness.bot.bot.on_message(message))
+    await asyncio.wait_for(harness.recall_started.wait(), timeout=5)
+    turn.cancel("user abort")
+    await asyncio.wait_for(asyncio.gather(turn, return_exceptions=True), timeout=5)
+    assert replies.calls == ["⏳ 考え中...", "⏹️ 中断しました"]  # note posted once
+    assert reactions == []  # the add is still in flight
+    replies.release.set()
+    add_release.set()
+    await _until(lambda: any(p.content == "⏳ 考え中..." for p in replies.posted))
+    spinner = replies.by_content("⏳ 考え中...")
+    await _until(lambda: spinner.delete.await_count)
+    await _until(lambda: len(reactions) == 3)
+    assert reactions == ["add \U0001f440", "remove ⏳", "remove \U0001f440"]
+    assert spinner.delete.await_count == 1
+    spinner.edit.assert_not_awaited()
+    replies.by_content("⏹️ 中断しました").delete.assert_not_awaited()
 
 
 @pytest.mark.asyncio

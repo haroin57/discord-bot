@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import importlib
 import logging
 import os
 from collections.abc import Awaitable, Callable
@@ -84,8 +85,9 @@ def start(
     if not enabled():
         return None
     if prepare is None:
-        from services.claude_api import entry
-
+        # Looked up by name: the scoped mypy run checks this module without
+        # following the import into services.claude_api.
+        entry = importlib.import_module("services.claude_api.entry")
         prepare = entry._prepare_mcp_and_replay
     key = make_key(raw_user_text, channel_id, user_id)
     task = track_task(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -21,6 +22,13 @@ from bot_pipeline.attachment_types import (
 
 
 log = logging.getLogger(__name__)
+
+
+def attachment_overlap_enabled() -> bool:
+    # TURN_ATTACH_OVERLAP_ENABLED: "1" (default) downloads a turn's attachment
+    # kinds and groups concurrently (#151 C9); "0" restores the sequential
+    # order (per group: images, texts, then binaries; groups one by one).
+    return os.environ.get("TURN_ATTACH_OVERLAP_ENABLED", "1") == "1"
 
 
 @dataclass(frozen=True)
@@ -261,6 +269,7 @@ async def prepare_context(
         # scope (a ContextVar set inside that task) is never shared. Results,
         # the paths on_message cleans up, and the exception that propagates
         # all follow the original group/kind order.
+        overlap = attachment_overlap_enabled()
         acquired: list[dict[str, Any]] = [
             {"images": [], "texts": [], "binaries": []} for _ in download_groups
         ]
@@ -301,11 +310,15 @@ async def prepare_context(
                 )
 
             with attachment_reuse_scope():
-                for outcome in await asyncio.gather(
-                    images_then_archive(), texts(), return_exceptions=True,
-                ):
-                    if isinstance(outcome, BaseException):
-                        raise outcome
+                if overlap:
+                    for outcome in await asyncio.gather(
+                        images_then_archive(), texts(), return_exceptions=True,
+                    ):
+                        if isinstance(outcome, BaseException):
+                            raise outcome
+                else:
+                    await images_then_archive()
+                    await texts()
                 # Binary inspection is authorized by attachment provenance, not by
                 # the author of the message that happened to reference it.
                 got["binaries"] = await deps.download_arbitrary_attachments(
@@ -314,14 +327,19 @@ async def prepare_context(
                     caller_is_admin=source.trusted,
                 )
 
+        outcomes: list[Any] = []
         try:
-            outcomes = await asyncio.gather(
-                *(
-                    acquire_group(attachments, source, got)
-                    for (attachments, source), got in zip(download_groups, acquired)
-                ),
-                return_exceptions=True,
-            )
+            if overlap:
+                outcomes = await asyncio.gather(
+                    *(
+                        acquire_group(attachments, source, got)
+                        for (attachments, source), got in zip(download_groups, acquired)
+                    ),
+                    return_exceptions=True,
+                )
+            else:
+                for (attachments, source), got in zip(download_groups, acquired):
+                    await acquire_group(attachments, source, got)
         finally:
             # Whatever landed on disk is handed to on_message's cleanup, even
             # when a sibling failed or the turn was cancelled.
