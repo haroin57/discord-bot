@@ -164,6 +164,39 @@ _JA_TASK_RE = re.compile(
     r"て欲しい|しろ|せよ|しよう|しましょう|どうなった|どうなってる|進捗|状況|"
     r"続き|あれ|例の|さっきの|前の)"
 )
+# Confirmations and picks that start work, also inside a longer sentence.
+_GO_RE = re.compile(
+    r"(それで|それやって|やっといて|やっとい|進めて|お願い|もう一回|もう一度|"
+    r"前者|後者|\d+\s*(番|つ目)|[一二三四五]つ目|[A-Ca-c1-9１-９]\s*案|案\s*[A-Ca-c1-9１-９])"
+    r"|\b(go ahead|do that|do it|(first|second|third|fourth|last|other) "
+    r"(one|option|choice|approach|plan)|option [a-c1-9]|plan [a-c1-9])\b",
+    re.IGNORECASE,
+)
+# Operational / diagnostic questions: answering them means looking at logs,
+# code or the running bot.
+_OPS_RE = re.compile(
+    r"(ログ|本番|反映|デプロイ|エラー|バグ|原因|遅い|遅く|遅すぎ|落ち|(?<![正素])直|"
+    r"動かな|動かん|デッドロック|なんで(?!も)|なぜ|どうして)"
+    r"|\b(errors?|bugs?|logs?|slow(er)?|deadlock(s|ed)?|crash(es|ed)?|"
+    r"fail(s|ed|ing)?|broken|why)\b",
+    re.IGNORECASE,
+)
+# Memory verbs: the turn would write or delete memories.
+_MEMORY_RE = re.compile(
+    r"(忘れて|忘れとい|消して|覚えて|覚えとい)|\b(forget|remember)\b", re.IGNORECASE,
+)
+# The previous answer asked something or laid out a plan: a short reply now
+# likely answers it and starts the work.
+_PROPOSAL_RE = re.compile(
+    r"(よろしいですか|しますか|しましょうか|どうしますか|"
+    r"shall i|should i|want me to|would you like)",
+    re.IGNORECASE,
+)
+_LIST_LINE_RE = re.compile(
+    r"^[ \t]*(\d{1,2}\.[ \t]+\S|\d{1,2}[)）．、][ \t]*\S|[①-⑳]|[-*•][ \t]+\S|・)",
+    re.MULTILINE,
+)
+_TAIL_STRIP_RE = re.compile(r"[\s。．.!！~〜ー♪w笑」』)）]+$")
 _ACK_STRIP_RE = re.compile(r"[\s。、．，,.!！?？~〜ー♪w笑]+$")
 
 
@@ -202,7 +235,10 @@ def effort_route_checks(
         "no_code": not _CODE_RE.search(text),
         "not_continuation": not _is_bare_continuation(text),
         "no_task_cue": not (_EN_TASK_RE.search(text) or _JA_TASK_RE.search(text)),
-        "plain": decision.score == 0 and not decision.judgment,
+        "no_go_cue": not _GO_RE.search(text),
+        "no_ops_cue": not _OPS_RE.search(text),
+        "no_memory_verb": not _MEMORY_RE.search(text),
+        "plain":decision.score == 0 and not decision.judgment,
         "no_mcp": set(pick_mcp_servers(text, user_id=user_id)) <= base_servers,
         "no_recall": not should_use_memory_llm_mode(text),
         "no_invest": not is_investment_query(text),
@@ -210,13 +246,27 @@ def effort_route_checks(
     }
 
 
+def _asked_or_planned(text: str) -> bool:
+    """The answer ends on a question / proposal, or contains a list."""
+    if _LIST_LINE_RE.search(text):
+        return True
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    tail = _TAIL_STRIP_RE.sub("", lines[-1])
+    return tail.endswith(("?", "？")) or bool(_PROPOSAL_RE.search(tail))
+
+
 def previous_turn_plain(history: list[dict]) -> bool:
-    """ADR-0079: the last replayed turn used no tools and did not pause.
+    """ADR-0079: the last replayed turn used no tools, did not pause, and
+    did not end on a question, a proposal or a plan.
 
     Looks at the messages after the last user turn with new input (a user
     message without tool_result blocks). A tool_use / server_tool_use block or
     a checkpoint note there means the turn was working, so a follow-up may
-    continue that work. No previous turn counts as plain.
+    continue that work. An answer whose last line asks something (「？」,
+    よろしいですか, "shall I", ...) or that lists numbered / bulleted lines
+    invites a reply that starts the work. No previous turn counts as plain.
     """
     from services.claude_api.loop_contracts import (
         _AUTO_RESUME_NOTE,
@@ -245,6 +295,7 @@ def previous_turn_plain(history: list[dict]) -> bool:
     opening = history[start].get("content")
     if isinstance(opening, str) and AUTO_RESUME_DIRECTIVE in opening:
         return False
+    last_text = ""
     for message in history[start + 1:]:
         if message.get("role") != "assistant":
             continue
@@ -258,7 +309,11 @@ def previous_turn_plain(history: list[dict]) -> bool:
             text = block.get("text")
             if isinstance(text, str) and any(note in text for note in notes):
                 return False
-    return True
+            if block.get("type") == "text" and isinstance(text, str) and text.strip():
+                if _LIST_LINE_RE.search(text):
+                    return False
+                last_text = text
+    return not _asked_or_planned(last_text)
 
 
 async def decide_tier(

@@ -144,6 +144,14 @@ def test_plain_short_turn_passes_every_check():
     assert all(checks("今日は寒いね").values())
 
 
+@pytest.mark.parametrize("text", [
+    "おはよう", "ありがとう", "おやすみなさい", "今日は寒いね", "正直眠い",
+    "なんでもない", "thanks!", "good morning", "lol nice",
+])
+def test_greetings_thanks_and_chit_chat_still_route_low(text):
+    assert all(checks(text).values()), checks(text)
+
+
 @pytest.mark.parametrize(
     ("text", "kw", "failed"),
     [
@@ -181,6 +189,35 @@ def test_plain_short_turn_passes_every_check():
 )
 def test_turns_that_must_not_route_low(text, kw, failed):
     result = checks(text, **kw)
+    assert result[failed] is False
+    assert not all(result.values())
+
+
+@pytest.mark.parametrize(
+    ("text", "failed"),
+    [
+        # Confirmations and picks that start work.
+        ("それやっといて", "no_go_cue"),
+        ("じゃあそれで", "no_go_cue"),
+        ("そうなんだ、じゃあ進めてもらっていい？", "no_go_cue"),
+        ("もう一回", "no_go_cue"),
+        ("how about the second option", "no_go_cue"),
+        ("ok do that", "no_go_cue"),
+        ("じゃあ2番目で", "no_go_cue"),
+        # Operational / diagnostic questions.
+        ("ログ見た？", "no_ops_cue"),
+        ("本番に反映された？", "no_ops_cue"),
+        ("なんでエラー出るの", "no_ops_cue"),
+        ("このバグの原因わかる？", "no_ops_cue"),
+        ("why is it slow", "no_ops_cue"),
+        ("pythonのasyncioのデッドロック原因は", "no_ops_cue"),
+        # Memory verbs.
+        ("忘れて", "no_memory_verb"),
+        ("forget that", "no_memory_verb"),
+    ],
+)
+def test_work_starting_turns_never_route_low(text, failed):
+    result = checks(text)
     assert result[failed] is False
     assert not all(result.values())
 
@@ -299,6 +336,34 @@ def test_previous_turn_plain():
     assert not router.previous_turn_plain([user, paused])
     resumed = {"role": "user", "content": f"x\n{AUTO_RESUME_DIRECTIVE}"}
     assert not router.previous_turn_plain([resumed, text])
+
+
+@pytest.mark.parametrize(("answer", "plain_turn"), [
+    ("どうしますか？", False),
+    ("これで進めてよろしいですか", False),
+    ("テストも回しますか。", False),
+    ("今日はどうだった？", False),
+    ("Shall I run it", False),
+    ("I can do it now. Want me to open a PR?", False),
+    ("Would you like the details", False),
+    ("手順はこうです。\n1. ログを見る\n2. 直す", False),
+    ("- 設定を変える\n- 再起動する", False),
+    ("・ログ\n・設定", False),
+    ("1) 調べる 2) 直す", False),
+    ("おはようございます。", True),
+    ("1.5倍くらいですね", True),
+    ("Is it? I think so.", True),
+])
+def test_previous_answer_that_asked_or_planned_is_not_plain(answer, plain_turn):
+    user = {"role": "user", "content": "a"}
+    as_blocks = {"role": "assistant", "content": [{"type": "text", "text": answer}]}
+    as_string = {"role": "assistant", "content": answer}
+    assert router.previous_turn_plain([user, as_blocks]) is plain_turn
+    assert router.previous_turn_plain([user, as_string]) is plain_turn
+    # A list earlier in the turn counts even when the last text is plain.
+    if not plain_turn and "\n" in answer:
+        later = {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}
+        assert not router.previous_turn_plain([user, as_blocks, later])
 
 
 # --- models, sendability, fail-safe matching -----------------------------------
@@ -464,6 +529,39 @@ def test_replay_puts_back_exactly_the_stored_markers():
         "user", "assistant",
     ]
     assert messages[1] == LOW and messages[6] == HIGH
+
+
+def test_non_reusable_rows_lose_their_marker(monkeypatch):
+    from services import conversation_policy
+    from services.work_context import current_conversation
+
+    policy = SimpleNamespace(
+        epoch=lambda: 2,
+        audience_key=lambda owner, channel, private: f"{owner}:{channel}:{private}",
+        filter_context_rows=lambda rows, *args, **kwargs: rows,
+    )
+    monkeypatch.setattr("services.memory_policy.get_memory_policy", lambda: policy)
+    mine = f"111:{CHANNEL}:False"
+    persist("stored", marker={"effort": "low"})
+    token = current_conversation.set(
+        SimpleNamespace(owner_id=111, channel_id=CHANNEL, private=False),
+    )
+    try:
+        rows = conversation_policy.filter_rows([
+            {"role": "user", "content": "a", "effort_marker": {"effort": "low"},
+             "memory_epoch": 2, "audience_key": mine},
+            {"role": "user", "content": "b", "effort_marker": {"effort": "low"},
+             "memory_epoch": 1, "audience_key": mine},
+        ])
+        # The stored row carries no epoch / audience: not reusable either.
+        messages = replay()[0]
+    finally:
+        current_conversation.reset(token)
+    assert rows[0]["effort_marker"] == {"effort": "low"}
+    assert "effort_marker" not in rows[1]
+    assert shape(messages) == ["user"]
+    # The policy filters a copy; the stored row keeps its marker.
+    assert stored_rows()[0]["effort_marker"] == {"effort": "low"}
 
 
 def test_rows_without_markers_replay_without_any():
@@ -773,6 +871,46 @@ async def test_model_switch_leaves_earlier_history_byte_identical(monkeypatch, p
     # Back on a model that takes markers: turn one replays exactly as sent.
     assert_prefix(first[0], back[0])
     assert markers_in(back[0])[0] == "low"
+
+
+@pytest.mark.asyncio
+async def test_unsendable_turn_then_back_restores_the_replayed_low(monkeypatch, provider):
+    _, first = await turn(monkeypatch, "hello", h.end_turn("hi"), route=ROUTED)
+    _, other = await turn(
+        monkeypatch, "next", h.end_turn("x"), forced_model_override=UNSUPPORTED,
+    )
+    assert markers_in(other[0]) == []
+    assert "effort_marker" not in stored_rows()[2]
+    # Back on the supported model and not routed: the low stored with turn
+    # one is in force again, so this turn puts the top level back.
+    _, back = await turn(monkeypatch, "back", h.end_turn("y"), route=NOT_ROUTED)
+    assert back[0]["output_config"] == OUTPUT_CONFIG
+    assert markers_in(back[0]) == ["low", TOP]
+    assert back[0]["messages"][-1] == RESTORE
+    assert_prefix(first[0], back[0])
+    assert stored_rows()[4]["effort_marker"] == {"effort": TOP}
+
+
+@pytest.mark.asyncio
+async def test_restricted_turn_leaves_stored_markers_alone(monkeypatch, provider):
+    await turn(monkeypatch, "hello", h.end_turn("hi"), route=ROUTED)
+    path = session._history_file(CHANNEL)
+    with open(path, "rb") as f:
+        before = f.read()
+    _, calls = await turn(
+        monkeypatch, "hey", h.end_turn("hi"), route=ROUTED, restricted=True,
+    )
+    assert calls
+    for call in calls:
+        assert not any(m["role"] == "system" for m in call["messages"])
+    # The rows already stored are byte-for-byte untouched; the restricted
+    # turn's own rows carry no marker.
+    with open(path, "rb") as f:
+        assert f.read().startswith(before)
+    rows = stored_rows()
+    assert rows[0]["effort_marker"] == {"effort": "low"}
+    assert len(rows) == 4
+    assert all("effort_marker" not in row for row in rows[2:])
 
 
 @pytest.mark.asyncio

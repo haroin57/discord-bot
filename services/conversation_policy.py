@@ -88,6 +88,8 @@ def filter_rows(rows):
             row.pop("channel_delta", None)
             # The sent turn embeds the same recall/delta blocks (ADR-0078).
             row.pop("sent_content", None)
+            # The marker set the effort of the answer dropped above (ADR-0079).
+            row.pop("effort_marker", None)
         filtered.append(row)
     return policy.filter_context_rows(filtered, context.owner_id,
         channel_id=context.channel_id, is_private=context.private)
