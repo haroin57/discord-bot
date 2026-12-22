@@ -1,0 +1,9 @@
+# Issue #123 / ADR-0062: alert the ops Discord channel when / passes 85%
+# (cooldown 6h, immediate at 95%, one recovery notice).
+# Runs as root because /etc/discord-bot/credentials is 0700 root; the script
+# comes from the root-owned immutable prod release, never a mutable checkout.
+# Output (one line per run, errors on stderr) goes to journald:
+#   journalctl -t disk-usage-alert
+# Install (cron.d file names must not contain dots):
+#   sudo install -o root -g root -m 0644 deploy/cron/disk-usage-alert.cron /etc/cron.d/discord-bot-disk-alert
+*/10 * * * * root /usr/bin/systemd-cat -t disk-usage-alert /usr/bin/python3 -I /var/lib/discord-bot-releases/prod/current/src/scripts/disk_usage_alert.py

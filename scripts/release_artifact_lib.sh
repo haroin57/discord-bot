@@ -692,6 +692,71 @@ activate_release() {
         && validate_release_generation "${sha}"
 }
 
+_prune_release_generation() {
+    local sha="$1"
+    if [[ "${RELEASE_PUBLISHER_USE_SUDO}" == "1" ]]; then
+        sudo -- "${RELEASE_PUBLISHER}" prune "${sha}" "${RELEASE_ROOT}" \
+            "${RELEASE_GENERATION_OWNER_UID}"
+    else
+        RELEASE_PUBLISHER_TEST_MODE="${RELEASE_TEST_PUBLISHER:-0}" \
+            RELEASE_PUBLISHER_TEST_UNIT_DIRS="${RELEASE_RETENTION_UNIT_DIRS:-}" \
+            "${RELEASE_PUBLISHER}" prune "${sha}" "${RELEASE_ROOT}" \
+            "${RELEASE_GENERATION_OWNER_UID}"
+    fi
+}
+
+# Retention (ADR-0062): keep RELEASE_RETAIN_GENERATIONS generations, filled by
+# current and the given protected SHAs first; systemd-pinned generations are
+# always kept. Runs after a release is ready, so it never fails the caller.
+# RELEASE_PRUNE_DRY_RUN=1 logs the plan and deletes nothing.
+prune_release_generations() {
+    local keep="${RELEASE_RETAIN_GENERATIONS:-2}" dry_run="${RELEASE_PRUNE_DRY_RUN:-0}"
+    local planner="${RELEASE_RETENTION_PLANNER:-${BASH_SOURCE[0]%/*}/release_retention.py}"
+    local plan action sha reason rc pruned=0 failed=0 unit_dir
+    local -a args=()
+    if ! [[ "${keep}" =~ ^[1-9][0-9]*$ ]] || [[ "${dry_run}" != "0" && "${dry_run}" != "1" ]]; then
+        echo "[release] WARN: invalid retention config keep=${keep} dry_run=${dry_run}; prune skipped" >&2
+        return 0
+    fi
+    for sha in "$@"; do
+        args+=(--protect "${sha}")
+    done
+    for unit_dir in ${RELEASE_RETENTION_UNIT_DIRS:-}; do
+        args+=(--unit-dir "${unit_dir}")
+    done
+    plan="$(/usr/bin/python3 "${planner}" plan --release-root "${RELEASE_ROOT}" \
+        --keep "${keep}" "${args[@]}")" || {
+        echo "[release] WARN: retention plan failed; prune skipped" >&2
+        return 0
+    }
+    while read -r action sha reason; do
+        case "${action}" in
+            keep)
+                echo "[release] retention keep ${sha:0:12} (${reason})"
+                ;;
+            delete)
+                if [[ "${dry_run}" == "1" ]]; then
+                    echo "[release] retention DRY-RUN would prune ${sha}"
+                    continue
+                fi
+                rc=0
+                _prune_release_generation "${sha}" || rc=$?
+                if [[ "${rc}" -eq 0 ]]; then
+                    echo "[release] retention pruned ${sha}"
+                    pruned=$((pruned + 1))
+                elif [[ "${rc}" -eq 2 ]]; then
+                    echo "[release] WARN: release publisher has no prune command; reinstall it (see ADR-0062)" >&2
+                    return 0
+                else
+                    echo "[release] WARN: publisher refused to prune ${sha} (rc=${rc})" >&2
+                    failed=$((failed + 1))
+                fi
+                ;;
+        esac
+    done <<<"${plan}"
+    echo "[release] retention keep=${keep} pruned=${pruned} failed=${failed} dry_run=${dry_run}"
+}
+
 release_current_matches_sha() {
     local sha="$1"
     [[ -L "${RELEASE_CURRENT_LINK}" \

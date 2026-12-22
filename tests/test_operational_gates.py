@@ -1796,6 +1796,7 @@ exit "$rc"
         "scripts/snapshot_state.sh",
         "scripts/release_artifact_lib.sh",
         "scripts/release_publisher.sh",
+        "scripts/prune_release_generations.sh",
     ],
 )
 def test_operational_shell_syntax(script: str):

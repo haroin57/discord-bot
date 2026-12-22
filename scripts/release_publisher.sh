@@ -121,6 +121,51 @@ if not actual or actual != expected:
 PY
 }
 
+generation_users() {
+    # Print the first live process whose cwd, exe, root or a mapped file is
+    # inside the generation; exit 0 only when none is found. As root every
+    # process is readable, so an unreadable one fails closed. Test mode runs
+    # unprivileged and can only see its own processes.
+    python3 - "$1" "${RELEASE_PUBLISHER_TEST_MODE:-0}" <<'PY'
+import os
+import sys
+
+generation, test_mode = sys.argv[1].rstrip("/"), sys.argv[2] == "1"
+prefix = generation + "/"
+
+
+def inside(path: str) -> bool:
+    path = path.removesuffix(" (deleted)")
+    return path == generation or path.startswith(prefix)
+
+
+for pid in sorted(name for name in os.listdir("/proc") if name.isdigit()):
+    base = f"/proc/{pid}"
+    try:
+        for link in ("cwd", "exe", "root"):
+            try:
+                target = os.readlink(f"{base}/{link}")
+            except FileNotFoundError:
+                continue  # kernel thread or zombie
+            if inside(target):
+                print(f"pid {pid} {link} -> {target}")
+                raise SystemExit(1)
+        with open(f"{base}/maps", encoding="utf-8", errors="replace") as maps:
+            for line in maps:
+                fields = line.split(None, 5)
+                if len(fields) == 6 and inside(fields[5].rstrip("\n")):
+                    print(f"pid {pid} maps {fields[5].strip()}")
+                    raise SystemExit(1)
+    except (FileNotFoundError, ProcessLookupError):
+        continue  # exited during the scan
+    except PermissionError:
+        if test_mode:
+            continue
+        print(f"pid {pid} is unreadable")
+        raise SystemExit(1)
+PY
+}
+
 case "${1:-}" in
     publish)
         [[ "$#" -eq 6 ]] || exit 2
@@ -197,8 +242,72 @@ case "${1:-}" in
         mv -Tf -- "${tmp_link}" "${release_root}/current"
         fsync_dir "${release_root}"
         ;;
+    prune)
+        # Retention (ADR-0062). The caller's plan is advisory: the hard rules
+        # are re-checked here with root read access to every unit file.
+        [[ "$#" -eq 4 ]] || exit 2
+        sha="$2"
+        release_root="$(realpath -e "$3")"
+        owner_uid="$4"
+        unit_dirs="/etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system"
+        if [[ "${RELEASE_PUBLISHER_TEST_MODE:-0}" != "1" ]]; then
+            [[ "${owner_uid}" == "0" ]] || exit 4
+            case "${release_root}" in
+                /var/lib/discord-bot-releases/prod | /var/lib/discord-bot-releases/dev) ;;
+                *)
+                    echo "[publisher] prune target is outside the installed allowlist" >&2
+                    exit 4
+                    ;;
+            esac
+        else
+            unit_dirs="${RELEASE_PUBLISHER_TEST_UNIT_DIRS:-}"
+        fi
+        generations_real="${release_root}/generations"
+        generation="${generations_real}/${sha}"
+        [[ "${sha}" =~ ^[0-9a-f]{40}$ && "${owner_uid}" =~ ^[0-9]+$ \
+            && -d "${generation}" && ! -L "${generation}" \
+            && "$(stat -c %u "${generation}")" == "${owner_uid}" ]] || {
+            echo "[publisher] invalid prune target: ${sha}" >&2
+            exit 4
+        }
+        if [[ "$(readlink "${release_root}/current" 2>/dev/null || true)" == "generations/${sha}" ]]; then
+            echo "[publisher] refusing to prune the current generation: ${sha}" >&2
+            exit 4
+        fi
+        for unit_dir in ${unit_dirs}; do
+            [[ -d "${unit_dir}" ]] || continue
+            # grep exits 2 on unreadable files or dangling links; fail closed.
+            pin_rc=0
+            pinned_by="$(grep -RlsF -- "${generation}" "${unit_dir}")" || pin_rc=$?
+            if [[ "${pin_rc}" -ne 1 ]]; then
+                echo "[publisher] refusing to prune ${sha}: referenced by systemd unit (${pinned_by:-unreadable unit in ${unit_dir}})" >&2
+                exit 4
+            fi
+        done
+        # A consumer that was not restarted after a deploy may still run
+        # from this generation; deleting it would pull files from under it.
+        if ! in_use="$(generation_users "${generation}")"; then
+            echo "[publisher] refusing to prune ${sha}: in use by a live process (${in_use:-scan failed})" >&2
+            exit 4
+        fi
+        # Rename first so no partially deleted directory ever carries a SHA
+        # name, then delete. Leftovers from an interrupted prune are swept.
+        doomed="${generations_real}/.${sha}.pruning.$$"
+        chmod u+w "${generation}"
+        mv -T -- "${generation}" "${doomed}"
+        fsync_dir "${generations_real}"
+        for leftover in "${generations_real}"/.*.pruning.*; do
+            [[ -d "${leftover}" && ! -L "${leftover}" \
+                && "$(basename "${leftover}")" =~ ^\.[0-9a-f]{40}\.pruning\.[0-9]+$ ]] \
+                || continue
+            chmod -R u+w -- "${leftover}"
+            rm -rf -- "${leftover}"
+        done
+        fsync_dir "${generations_real}"
+        echo "[publisher] pruned generation ${sha} from ${release_root}"
+        ;;
     *)
-        echo "usage: release_publisher.sh publish|activate ..." >&2
+        echo "usage: release_publisher.sh publish|activate|prune ..." >&2
         exit 2
         ;;
 esac
