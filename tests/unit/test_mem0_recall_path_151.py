@@ -96,6 +96,7 @@ def doubles(search, monkeypatch):
 
     monkeypatch.setattr(socket.socket, "connect", denied)
     monkeypatch.setattr(socket, "create_connection", denied)
+    d.originals = {name: getattr(search, name) for name in ("_search_multi_hybrid",)}
     monkeypatch.setattr(search, "complete_json", d.complete_json)
     monkeypatch.setattr(search, "_search_multi_hybrid", d.multi)
     monkeypatch.setattr(search, "_graph_expand_candidates", identity_graph)
@@ -417,3 +418,73 @@ async def test_hung_helper_fails_open_at_the_recall_budget(search, monkeypatch):
     assert await asyncio.wait_for(search._rerank_memories(
         _QUERY, [_row("m1", 0.9), _row("m2", 0.2)], top_k=1), 5) == [_row("m2", 0.2)]
     assert _time.perf_counter() - t0 < 3
+
+
+# ---------------------------------------------------------------------------
+# 4. C7: a bounded executor of its own for the recall fan-out
+# ---------------------------------------------------------------------------
+def _thread_name() -> str:
+    import threading
+
+    return threading.current_thread().name
+
+
+async def _in_recall(search, fn, *args):
+    token = search._IN_RECALL.set(True)
+    try:
+        return await search._recall_thread(fn, *args)
+    finally:
+        search._IN_RECALL.reset(token)
+
+
+async def test_recall_pool_threads_are_named_bounded_and_sized_once(search, monkeypatch):
+    monkeypatch.setenv("MEM0_RECALL_THREADS", "3")
+    assert (await _in_recall(search, _thread_name)).startswith("mem0-recall")
+    assert search._RECALL_EXECUTOR._max_workers == 3
+    monkeypatch.setenv("MEM0_RECALL_THREADS", "5")  # read once: no effect now
+    assert (await _in_recall(search, _thread_name)).startswith("mem0-recall")
+    assert search._RECALL_EXECUTOR._max_workers == 3
+    # Outside a smart recall (e.g. ingest's dedup search) the default pool runs it.
+    assert not (await search._recall_thread(_thread_name)).startswith("mem0-recall")
+
+
+async def test_recall_threads_zero_falls_back_to_the_default_pool(search, monkeypatch):
+    monkeypatch.setenv("MEM0_RECALL_THREADS", "0")
+    assert not (await _in_recall(search, _thread_name)).startswith("mem0-recall")
+    assert search._RECALL_EXECUTOR is None and search._RECALL_POOL_SIZE == 0
+
+
+async def test_recall_thread_propagates_context_vars(search, monkeypatch):
+    from contextvars import ContextVar
+
+    monkeypatch.setenv("MEM0_RECALL_THREADS", "2")
+    probe: ContextVar[str] = ContextVar("probe_151", default="unset")
+    probe.set("from-the-loop")
+    token = search._AS_OF.set(12345)
+    try:
+        got = await _in_recall(search, lambda: (probe.get(), search._AS_OF.get(), _thread_name()))
+    finally:
+        search._AS_OF.reset(token)
+    assert got[:2] == ("from-the-loop", 12345)
+    assert got[2].startswith("mem0-recall")
+
+
+async def test_smart_recall_fanout_uses_the_pool_but_a_dedup_search_does_not(
+        search, doubles, monkeypatch):
+    monkeypatch.setenv("MEM0_RECALL_THREADS", "2")
+    monkeypatch.setenv("MEM0_HYBRID_ENABLED", "0")
+    monkeypatch.setattr(search, "_search_multi_hybrid", doubles.originals["_search_multi_hybrid"])
+    monkeypatch.setattr(search, "_get_mem0", lambda: object())
+    names: list[str] = []
+
+    def mem_search(mem, *, query, user_id, limit):
+        names.append(_thread_name())
+        return {"results": [_row("m1", 0.3)]}
+
+    monkeypatch.setattr(search, "mem_search", mem_search)
+    result = await search.search_memories_smart(_QUERY, _USER, limit=3, rewrite=True, rerank=True)
+    assert [r["id"] for r in result] == ["m1"]
+    assert len(names) == 4 and all(n.startswith("mem0-recall") for n in names)
+    names.clear()
+    await search.search_memories(_QUERY, _USER, limit=3)  # how ingest's dedup calls it
+    assert names and not any(n.startswith("mem0-recall") for n in names)

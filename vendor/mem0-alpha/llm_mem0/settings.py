@@ -121,6 +121,11 @@ _SPECS: dict[str, _Spec] = {
     # embeds only the LLM-derived variants. Same vectors, earlier start.
     # false = one prewarm of the whole set after the trio, as before.
     "MEM0_PREWARM_OVERLAP_ENABLED": _Spec(True, _parse_bool),
+    # C7 (#151): worker threads of the pool that runs a smart recall's
+    # blocking fan-out calls (Chroma, BM25, lineage, prewarm), apart from the
+    # default executor used by ingest/dedup. Read once, at first use.
+    # 0 = asyncio.to_thread (shared default executor), as before.
+    "MEM0_RECALL_THREADS": _Spec(8, int),
     # DEPRECATED — no longer consulted on the rerank=True path (a cosine gate
     # after an LLM rerank silently killed non-English queries). Declared so
     # env config that sets it still resolves.

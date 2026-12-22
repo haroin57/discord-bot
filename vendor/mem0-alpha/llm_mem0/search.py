@@ -12,7 +12,8 @@ import threading
 import time
 import weakref
 import uuid
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 from datetime import datetime
 from pathlib import Path
 
@@ -75,6 +76,42 @@ def _log_recall_timing(record: dict) -> None:
         log.info("[MEM0_RECALL_TIMING %s]", " ".join(parts))
     except Exception as exc:  # metrics must never affect the recall result
         log.warning("recall timing log failed (non-fatal): %s", type(exc).__name__)
+
+
+# C7 (#151): the recall fan-out's blocking calls (Chroma search, BM25, fact
+# hydration, lineage checks, embedding prewarm) run on a bounded pool of their
+# own, so ingest/dedup work on the default executor cannot queue ahead of a
+# recall. Only calls made inside search_memories_smart use it: search_memories
+# is shared with ingest's dedup search, which stays on the default executor,
+# as does the core get_all. MEM0_RECALL_THREADS is read once, at first use;
+# 0 = asyncio.to_thread everywhere, as before.
+_IN_RECALL: ContextVar[bool] = ContextVar("mem0_in_recall", default=False)
+_RECALL_POOL_GUARD = threading.Lock()
+_RECALL_POOL_SIZE: int | None = None
+_RECALL_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _recall_executor() -> ThreadPoolExecutor | None:
+    global _RECALL_POOL_SIZE, _RECALL_EXECUTOR
+    if _RECALL_POOL_SIZE is None:
+        with _RECALL_POOL_GUARD:
+            if _RECALL_POOL_SIZE is None:
+                size = max(0, settings.MEM0_RECALL_THREADS)
+                if size:
+                    _RECALL_EXECUTOR = ThreadPoolExecutor(
+                        max_workers=size, thread_name_prefix="mem0-recall")
+                _RECALL_POOL_SIZE = size
+    return _RECALL_EXECUTOR
+
+
+async def _recall_thread(fn, /, *args, **kwargs):
+    """``asyncio.to_thread`` on the recall pool inside a smart recall."""
+    executor = _recall_executor() if _IN_RECALL.get() else None
+    if executor is None:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    # Same as asyncio.to_thread: ContextVars (as_of, timing) reach the worker.
+    call = functools.partial(copy_context().run, fn, *args, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(executor, call)
 
 
 # Caller-side gate for the rewrite/rerank stages. The default conversation
@@ -174,7 +211,7 @@ async def _filter_supported_facts(rows: list[dict]) -> list[dict]:
     if not ids:
         return rows
     from .lineage import unsupported_fact_ids
-    unsupported = await asyncio.to_thread(unsupported_fact_ids, ids, as_of=_AS_OF.get())
+    unsupported = await _recall_thread(unsupported_fact_ids, ids, as_of=_AS_OF.get())
     return [row for row in rows if row.get("id") not in unsupported]
 
 
@@ -216,7 +253,7 @@ async def search_memories(
     if not (query or "").strip() or not user_id or limit <= 0:
         return []
     # 初回 init の ChromaDB heartbeat (同期 requests) でループを止めない。
-    mem = await asyncio.to_thread(_get_mem0)
+    mem = await _recall_thread(_get_mem0)
     if not mem:
         return []
     try:
@@ -225,7 +262,7 @@ async def search_memories(
         max_fetch = min(max(requested * 4, requested), 200)
         results = []
         while True:
-            raw = await asyncio.to_thread(
+            raw = await _recall_thread(
                 mem_search, mem, query=query, user_id=user_id, limit=requested)
             raw_rows = raw.get("results", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
             results = []
@@ -348,7 +385,7 @@ async def search_memories_hybrid(
     requested = max(1, min(int(settings.MEM0_BM25_LIMIT), 200))
     max_fetch = min(requested * 4, 200)
     target = min(limit, requested)
-    bm25_task = asyncio.to_thread(
+    bm25_task = _recall_thread(
         bm25_index.search_bm25, query, user_id, requested,
     )
     vector_hits, bm25_hits = await asyncio.gather(
@@ -389,14 +426,14 @@ async def search_memories_hybrid(
                 missing.append(row)
         if missing:
             if not provider_loaded:
-                mem = await asyncio.to_thread(_get_mem0)
+                mem = await _recall_thread(_get_mem0)
                 provider_loaded = True
             # N+1 → 1: fetch every missing id in a single Chroma round trip,
             # then project back in request order (hydrate drops misses/invalid).
             if mem is None:
                 hydrated = []
             else:
-                facts_by_id = await asyncio.to_thread(
+                facts_by_id = await _recall_thread(
                     batch_get_facts_sync, mem, [row["id"] for row in missing],
                 )
                 hydrated = [hydrate(row, facts_by_id) for row in missing]
@@ -412,7 +449,7 @@ async def search_memories_hybrid(
             break
         requested = min(requested * 2, max_fetch)
         try:
-            bm25_hits = await asyncio.to_thread(bm25_index.search_bm25, query, user_id, requested)
+            bm25_hits = await _recall_thread(bm25_index.search_bm25, query, user_id, requested)
         except Exception as exc:
             log.warning("hybrid: bm25 refill failed: %s", exc)
             break
@@ -1367,13 +1404,13 @@ async def _prewarm_query_embeddings(queries: list[str]) -> None:
     try:
         from .query_embed_cache import prewarm_sync
         t0 = time.perf_counter()
-        mem = await asyncio.to_thread(_get_mem0)
+        mem = await _recall_thread(_get_mem0)
         record = _RECALL_TIMING.get()
         if record is not None:
             record.setdefault("get_mem0_ms", _elapsed_ms(t0))  # first call pays init
         if mem is None:
             return
-        await asyncio.to_thread(
+        await _recall_thread(
             prewarm_sync, mem, list(queries), ttl, settings.MEM0_QUERY_EMBED_CACHE_MAX,
         )
     except Exception as exc:
@@ -1466,6 +1503,7 @@ async def search_memories_smart(
     timing = ({"_t0": time.perf_counter(), "query_len": len(query)}
               if settings.MEM0_RECALL_TIMING_LOG else None)
     timing_token = _RECALL_TIMING.set(timing)
+    recall_token = _IN_RECALL.set(True)  # C7: fan-out threads use the recall pool
     # core memory はクエリ検索と独立なので並行に走らせる（TTL cache 命中時は即返る）。
     core_task = (
         asyncio.create_task(
@@ -1488,6 +1526,7 @@ async def search_memories_smart(
             if not core_task.done():
                 core_task.cancel()
             await asyncio.gather(core_task, return_exceptions=True)
+        _IN_RECALL.reset(recall_token)
         _RECALL_TIMING.reset(timing_token)
         if timing is not None:
             _log_recall_timing(timing)
