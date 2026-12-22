@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -21,6 +22,13 @@ from bot_pipeline.attachment_types import (
 
 
 log = logging.getLogger(__name__)
+
+
+def attachment_overlap_enabled() -> bool:
+    # TURN_ATTACH_OVERLAP_ENABLED: "1" (default) downloads a turn's attachment
+    # kinds and groups concurrently (#151 C9); "0" restores the sequential
+    # order (per group: images, texts, then binaries; groups one by one).
+    return os.environ.get("TURN_ATTACH_OVERLAP_ENABLED", "1") == "1"
 
 
 @dataclass(frozen=True)
@@ -255,17 +263,24 @@ async def prepare_context(
         download_groups = [(direct_attachments, direct_source)]
         if reference_attachments:
             download_groups.append((reference_attachments, reply_source))
-        for attachments, source in download_groups:
-            with attachment_reuse_scope():
+        # #151 C9: per group, (images then R2 staging) overlaps texts, then
+        # arbitraries (they consult the image/text validation receipts); the
+        # groups overlap too. Each group runs in its own task, so its reuse
+        # scope (a ContextVar set inside that task) is never shared. Results,
+        # the paths on_message cleans up, and the exception that propagates
+        # all follow the original group/kind order.
+        overlap = attachment_overlap_enabled()
+        acquired: list[dict[str, Any]] = [
+            {"images": [], "texts": [], "binaries": []} for _ in download_groups
+        ]
+
+        async def acquire_group(attachments, source, got: dict[str, Any]) -> None:
+            async def images_then_archive() -> None:
                 downloaded_images = await deps.download_attachments(
                     http_session,
                     attachments,
                 )
-                image_paths.extend(downloaded_images)
-                artifacts.images.extend(
-                    ImageArtifact(path=path, provenance=source)
-                    for path in downloaded_images
-                )
+                got["images"] = downloaded_images
                 if downloaded_images:
                     inbound_metadata = deps.attachment_metadata_by_path(
                         attachments,
@@ -288,45 +303,83 @@ async def prepare_context(
                             message.id,
                         )
 
-                downloaded_texts = await deps.download_text_attachments(
+            async def texts() -> None:
+                got["texts"] = await deps.download_text_attachments(
                     http_session,
                     attachments,
                 )
-                text_attachments.extend(downloaded_texts)
-                artifacts.texts.extend(
-                    TextArtifact(
-                        filename=filename,
-                        content=content,
-                        provenance=source,
-                    )
-                    for filename, content in downloaded_texts
-                )
 
+            with attachment_reuse_scope():
+                if overlap:
+                    for outcome in await asyncio.gather(
+                        images_then_archive(), texts(), return_exceptions=True,
+                    ):
+                        if isinstance(outcome, BaseException):
+                            raise outcome
+                else:
+                    await images_then_archive()
+                    await texts()
                 # Binary inspection is authorized by attachment provenance, not by
                 # the author of the message that happened to reference it.
-                downloaded_binaries = await deps.download_arbitrary_attachments(
+                got["binaries"] = await deps.download_arbitrary_attachments(
                     http_session,
                     attachments,
                     caller_is_admin=source.trusted,
                 )
-                arbitrary_attachments.extend(downloaded_binaries)
+
+        outcomes: list[Any] = []
+        try:
+            if overlap:
+                outcomes = await asyncio.gather(
+                    *(
+                        acquire_group(attachments, source, got)
+                        for (attachments, source), got in zip(download_groups, acquired)
+                    ),
+                    return_exceptions=True,
+                )
+            else:
+                for (attachments, source), got in zip(download_groups, acquired):
+                    await acquire_group(attachments, source, got)
+        finally:
+            # Whatever landed on disk is handed to on_message's cleanup, even
+            # when a sibling failed or the turn was cancelled.
+            for got in acquired:
+                image_paths.extend(got["images"])
                 if binary_paths is not None:
                     binary_paths.extend(
                         str(metadata["path"])
-                        for metadata in downloaded_binaries
+                        for metadata in got["binaries"]
                         if metadata.get("path")
                     )
-                artifacts.binaries.extend(
-                    BinaryArtifact(
-                        metadata=metadata,
-                        provenance=AttachmentProvenance(
-                            sender_id=source.sender_id,
-                            origin=source.origin,
-                            trusted=False,
-                        ),
-                    )
-                    for metadata in downloaded_binaries
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        for (attachments, source), got in zip(download_groups, acquired):
+            artifacts.images.extend(
+                ImageArtifact(path=path, provenance=source)
+                for path in got["images"]
+            )
+            text_attachments.extend(got["texts"])
+            artifacts.texts.extend(
+                TextArtifact(
+                    filename=filename,
+                    content=content,
+                    provenance=source,
                 )
+                for filename, content in got["texts"]
+            )
+            arbitrary_attachments.extend(got["binaries"])
+            artifacts.binaries.extend(
+                BinaryArtifact(
+                    metadata=metadata,
+                    provenance=AttachmentProvenance(
+                        sender_id=source.sender_id,
+                        origin=source.origin,
+                        trusted=False,
+                    ),
+                )
+                for metadata in got["binaries"]
+            )
 
         resolved_prompt = await launched.links
         conv_context = await launched.thread

@@ -55,6 +55,7 @@ python_version = "3.13"
 files = [
     "services/correlation.py",
     "services/turn_timing.py",
+    "services/turn_prewarm.py",
     "services/structured_log.py",
     "utils/atomic_write.py",
     "services/offload/endpoint.py",

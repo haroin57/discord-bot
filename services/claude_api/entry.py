@@ -138,6 +138,7 @@ from services.claude_api.session_store import (
 from services.claude_api.stall import StallWatchdog
 from services.claude_api.status import _safe_status
 from services import turn_timing
+from services import turn_prewarm
 from services.claude_api.tool_loop import (
     REFUSAL_FALLBACK_HEADER,
     AgentLoopResult,
@@ -532,8 +533,9 @@ async def call_with_tools(
             always_advertised_mcp_keys: set[str] = set()
             loaded_replay = None
         else:
-            chosen_mcp_cfg, loaded_replay = await _prepare_mcp_and_replay(
-                raw_user_text, channel_id, user_id,
+            # #151 A4: consume the result on_message prewarmed, if it matches.
+            chosen_mcp_cfg, loaded_replay = await turn_prewarm.take_or_run(
+                _prepare_mcp_and_replay, raw_user_text, channel_id, user_id,
             )
             always_advertised_mcp_keys = set(ALWAYS_ADVERTISED_MCP_KEYS)
             if EVAL_MCP_ENABLED and "evalsearch" in MCP_SERVERS:
