@@ -141,6 +141,12 @@ if _alpha_enabled():
         get_all_memories,
     )
 
+    # The installed llm_mem0 must be built from this checkout's vendor tree
+    # (issue #121): ERROR + /ready mem0.vendor=vendor_drift otherwise.
+    from services.mem0 import vendor_drift as _vendor_drift
+
+    _vendor_drift.check_at_startup()
+
     _logging.getLogger(__name__).info(
         "services.mem0: Mem0α bridge ACTIVE "
         "(llm_mem0 aliased, BotOAuthBackend injected)"
