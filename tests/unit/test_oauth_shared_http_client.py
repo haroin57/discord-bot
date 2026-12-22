@@ -1,7 +1,7 @@
 """#145: one pooled httpx client / TLS context for every AsyncAnthropic."""
 
-import gc
 import ssl
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -18,9 +18,29 @@ def fresh_cache(monkeypatch):
     )
 
 
-def _live_ssl_contexts() -> int:
-    gc.collect()
-    return sum(1 for obj in gc.get_objects() if isinstance(obj, ssl.SSLContext))
+def _ssl_contexts_built_here(monkeypatch) -> list[ssl.SSLContext]:
+    """Record every ``ssl.SSLContext`` this thread constructs from now on.
+
+    This used to be a census (``isinstance`` over ``gc.get_objects()``, before
+    and after). The census changes what it counts: ``isinstance`` reads
+    ``__class__`` on every live object, and on ``openai``'s lazy module-level
+    client that builds a real ``OpenAI`` client, whose httpx transport makes a
+    TLS context of its own. In a worker where an earlier test had imported
+    ``openai``, the first census created that context after taking its
+    snapshot and the second one counted it (``assert 4 == 3``).
+    """
+    built: list[ssl.SSLContext] = []
+    real_new = ssl.SSLContext.__new__
+    me = threading.get_ident()
+
+    def recording_new(cls, *args, **kwargs):
+        ctx = real_new(cls, *args, **kwargs)
+        if threading.get_ident() == me:
+            built.append(ctx)
+        return ctx
+
+    monkeypatch.setattr(ssl.SSLContext, "__new__", staticmethod(recording_new))
+    return built
 
 
 async def test_clients_share_one_transport():
@@ -30,14 +50,25 @@ async def test_clients_share_one_transport():
     await first._client.aclose()
 
 
-async def test_many_turns_keep_one_tls_context():
+async def test_many_turns_keep_one_tls_context(monkeypatch):
     clients = [om.make_async_oauth_client(default_headers={}) for _ in range(3)]
-    baseline = _live_ssl_contexts()
+    shared = om._nodejs_ssl_context
+    assert shared is not None
+    built = _ssl_contexts_built_here(monkeypatch)
     for _ in range(40):
         clients.append(om.make_async_oauth_client(default_headers={}))
-    assert _live_ssl_contexts() == baseline
+    assert built == []
+    assert om._nodejs_ssl_context is shared
     assert len({id(c._client) for c in clients}) == 1
+    assert clients[0]._client._transport._pool._ssl_context is shared
     await clients[0]._client.aclose()
+
+
+async def test_first_client_builds_exactly_one_tls_context(monkeypatch):
+    built = _ssl_contexts_built_here(monkeypatch)
+    client = om.make_async_oauth_client(default_headers={})
+    assert built == [om._nodejs_ssl_context]
+    await client._client.aclose()
 
 
 async def test_closed_client_is_replaced_and_tls_context_reused():

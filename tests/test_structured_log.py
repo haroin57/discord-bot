@@ -617,6 +617,10 @@ class TestConfigureNoisyLoggers:
 
         counter = configure_noisy_loggers()
         assert counter is not None
+        # The counter is a process-wide singleton. Drop whatever an earlier test
+        # in this worker counted, or its aggregate is what the first rid change
+        # below flushes.
+        flush_http_counters()
         emitted: list[tuple[str, dict[str, int]]] = []
         orig = sl._emit_http_counter
         sl._emit_http_counter = lambda rid, counts: emitted.append((rid, dict(counts)))

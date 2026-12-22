@@ -206,7 +206,7 @@ class TestProjectionDelivery:
             )
             thread.start()
             time.sleep(0.05)
-        thread.join(1)
+        thread.join(10)
 
         assert ack_results == [False]
         assert repository.retry_outbox(lease, "expired") == "lost"
@@ -234,27 +234,31 @@ class TestProjectionDelivery:
         def slow_handler(lease):
             handled_ids.append(lease.id)
             entered.set()
-            assert release.wait(1)
+            assert release.wait(5)
 
+        # Real time, so leave room for a loaded runner: with a 30 ms lease the
+        # heartbeat thread only had to be descheduled for 30 ms for the lease to
+        # expire. The sleep still outlasts the lease, so a worker that never
+        # renewed it would lose the row to the competing lease below.
         worker = ProjectionWorker(
             repository,
             {"bm25": slow_handler},
             retry_seconds=0,
-            lease_seconds=0.03,
-            heartbeat_interval=0.005,
+            lease_seconds=0.6,
+            heartbeat_interval=0.05,
         )
         thread = threading.Thread(
             target=lambda: results.append(worker.run_once(limit=1))
         )
         thread.start()
         try:
-            assert entered.wait(1)
-            time.sleep(0.08)
+            assert entered.wait(10)
+            time.sleep(0.9)
             competing = repository.lease_outbox("competing-worker", limit=20)
             assert handled_ids[0] not in {lease.id for lease in competing}
         finally:
             release.set()
-            thread.join(1)
+            thread.join(10)
 
         assert not thread.is_alive()
         assert results[0]["acked"] == 1
@@ -1262,6 +1266,9 @@ def test_failed_redrive_opens_next_generation(repository):
     assert open_items[0]["generation"] == 1
 
 
+# The waits and shutdown timeouts in the consumer tests below are upper bounds:
+# they return as soon as the work is done, so a generous bound costs nothing on
+# a healthy run. 1-2 s was not enough on a loaded CI runner (run 51168424845).
 def test_projection_consumer_drains_startup_pending_and_stops(
     repository,
     projection_paths,
@@ -1273,12 +1280,12 @@ def test_projection_consumer_drains_startup_pending_and_stops(
         repository=repository,
         interval_seconds=0.01,
     )
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         if all(row["status"] == "acked" for row in repository.outbox_rows()):
             break
         time.sleep(0.01)
-    shutdown_projection_consumers(timeout=1)
+    shutdown_projection_consumers(timeout=10)
 
     assert all(row["status"] == "acked" for row in repository.outbox_rows())
     assert not consumer.alive
@@ -1288,14 +1295,14 @@ def test_projection_consumer_drains_pending_work_during_shutdown(
     repository,
     projection_paths,
 ):
-    shutdown_projection_consumers(timeout=1)
+    shutdown_projection_consumers(timeout=10)
     mem = FakeMem0()
     factory_entered = threading.Event()
     allow_factory = threading.Event()
 
     def mem_factory():
         factory_entered.set()
-        assert allow_factory.wait(1)
+        assert allow_factory.wait(10)
         return mem
 
     consumer = ensure_projection_consumer(
@@ -1303,11 +1310,11 @@ def test_projection_consumer_drains_pending_work_during_shutdown(
         repository=repository,
         interval_seconds=10,
     )
-    assert factory_entered.wait(1)
+    assert factory_entered.wait(10)
     repository.create_fact("u1", "pending", {}, fact_id="shutdown-drain")
     allow_factory.set()
 
-    shutdown_projection_consumers(timeout=2)
+    shutdown_projection_consumers(timeout=10)
 
     assert all(row["status"] == "acked" for row in repository.outbox_rows())
     assert not consumer.alive
@@ -1317,7 +1324,7 @@ def test_projection_consumer_join_timeout_preserves_registry_owner(
     repository,
     projection_paths,
 ):
-    shutdown_projection_consumers(timeout=1)
+    shutdown_projection_consumers(timeout=10)
 
     class BlockingMem0(FakeMem0):
         def __init__(self):
@@ -1327,7 +1334,7 @@ def test_projection_consumer_join_timeout_preserves_registry_owner(
 
         def add(self, messages, *, user_id, metadata, infer):
             self.entered.set()
-            assert self.release.wait(2)
+            assert self.release.wait(10)
             return super().add(
                 messages,
                 user_id=user_id,
@@ -1343,7 +1350,7 @@ def test_projection_consumer_join_timeout_preserves_registry_owner(
         interval_seconds=0.01,
     )
     try:
-        assert mem.entered.wait(1)
+        assert mem.entered.wait(10)
         shutdown_projection_consumers(timeout=0.01)
         assert consumer.alive
 
@@ -1355,7 +1362,7 @@ def test_projection_consumer_join_timeout_preserves_registry_owner(
         assert same_consumer is consumer
     finally:
         mem.release.set()
-        shutdown_projection_consumers(timeout=2)
+        shutdown_projection_consumers(timeout=10)
 
     assert not consumer.alive
 
@@ -1377,8 +1384,8 @@ def test_projection_consumer_alerts_open_dead_letter(repository):
         interval_seconds=0.01,
         notifier=notify,
     )
-    assert event.wait(1)
-    shutdown_projection_consumers(timeout=1)
+    assert event.wait(10)
+    shutdown_projection_consumers(timeout=10)
 
     assert notified[0]["last_error"] == "alert me"
     assert not consumer.alive
@@ -1511,7 +1518,9 @@ async def test_inherited_batch_work_rejects_ambiguous_metadata_before_provider(
         tmp_path,
         10,
         worker_id="ambiguous-owner",
-        lease_seconds=0.1,
+        # Must still be held at the retry_batch below; nothing here waits for
+        # it to expire, so 0.1 s of real time only made a slow runner fail.
+        lease_seconds=5.0,
     )
     assert claimed is not None
     list(claimed)
@@ -1599,7 +1608,9 @@ async def test_expired_batch_identity_requires_reacquire_before_provider(
         tmp_path,
         10,
         worker_id="successor-worker",
-        lease_seconds=0.5,
+        # Real time: the heartbeat renews every lease/3. With 0.5 s a loaded
+        # runner only had to delay one renewal by 0.33 s for the lease to lapse.
+        lease_seconds=2.0,
     )
     assert successor is not None
     assert successor.lease.id == expired.lease.id
@@ -1617,7 +1628,7 @@ async def test_expired_batch_identity_requires_reacquire_before_provider(
     task.cancel()
     await asyncio.sleep(0)
     task.cancel()
-    await asyncio.sleep(0.75)
+    await asyncio.sleep(2.5)  # longer than the lease: only renewals keep it
     competing = await asyncio.to_thread(
         batch.lease_batch,
         tmp_path,
@@ -1692,7 +1703,7 @@ async def test_batch_repeated_cancel_drains_once_and_heartbeats_short_lease(
         tmp_path,
         10,
         worker_id="first-worker",
-        lease_seconds=0.5,
+        lease_seconds=2.0,  # real time; see the successor lease above
     )
     assert claimed is not None
     list(claimed)
@@ -1728,7 +1739,7 @@ async def test_batch_repeated_cancel_drains_once_and_heartbeats_short_lease(
     task.cancel()
     await asyncio.sleep(0)
     task.cancel()
-    await asyncio.sleep(0.75)
+    await asyncio.sleep(2.5)  # longer than the lease: only renewals keep it
 
     competing = await asyncio.to_thread(
         batch.lease_batch,
@@ -2048,8 +2059,11 @@ async def test_replay_heartbeat_prevents_reclaim_during_provider_call(
             await release.wait()
             return {"kept": 1}
 
-    monkeypatch.setattr(replay, "REPLAY_WORK_LEASE_SECONDS", 0.03)
-    monkeypatch.setattr(replay, "REPLAY_WORK_HEARTBEAT_INTERVAL", 0.005)
+    # Real time, like the projection heartbeat test above: a 30 ms lease was
+    # lost whenever a loaded runner delayed one renewal by 30 ms. The wait
+    # below still outlasts the lease.
+    monkeypatch.setattr(replay, "REPLAY_WORK_LEASE_SECONDS", 0.6)
+    monkeypatch.setattr(replay, "REPLAY_WORK_HEARTBEAT_INTERVAL", 0.05)
     monkeypatch.setattr(integrity, "get_application_service", lambda: SlowService())
     monkeypatch.setattr(
         "services.mem0.history_index.get_lines_since",
@@ -2063,8 +2077,8 @@ async def test_replay_heartbeat_prevents_reclaim_during_provider_call(
         replay.replay_channel_history(123, "u1", dry_run=False),
     )
     try:
-        await asyncio.wait_for(entered.wait(), timeout=1)
-        await asyncio.sleep(0.08)
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.sleep(0.9)
         competing = await asyncio.to_thread(
             repository.lease_work,
             "replay",
