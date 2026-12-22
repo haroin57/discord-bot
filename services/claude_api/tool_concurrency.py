@@ -1,17 +1,21 @@
 """Read-only MCP tools that may run in parallel, and per-tool timeouts.
 
-Issue #151 B3. ``tool_loop.py`` and ``tool_execution.py`` are pinned by the
-release-gate manifest, so the lists, flags and limits live here and those
-files only call :func:`is_parallel_mcp_tool` and :func:`tool_timeout_s`. The
-per-server cap wraps the MCP call itself (:func:`mcp_server_limiter`, used by
-the turn entry point), so it also covers the text-form rescue path.
+Issue #151 B3. ``tool_loop.py`` is pinned by the release-gate manifest, so
+the lists, flags and limits live here and that file only calls
+:func:`is_parallel_mcp_tool`. The per-server cap and the per-tool timeout wrap
+the MCP call itself (:func:`call_mcp_limited`, used by the turn's tool
+executor), so they also cover the text-form rescue path.
 """
 
 import asyncio
-import contextlib
 import os
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
 
+from config import TOOL_CALL_TIMEOUT_S
 from services.claude_api.mcp_client import owner_tasks_enabled
+
+_T = TypeVar("_T")
 
 # MCP tools that only read, as EXACT qualified names. Never match by server
 # prefix: the static schemas carry no readOnlyHint and the live x-scraper
@@ -60,12 +64,16 @@ CONCURRENCY_SAFE_MCP_TOOLS = frozenset({
 
 # Concurrent calls per MCP server in one turn. The default comes from
 # TOOL_PARALLEL_MCP_PER_SERVER (4); this map lowers it for servers that scrape
-# with shared state. The smaller of the two wins.
-_MCP_PER_SERVER_CAP_OVERRIDES = {"x-scraper": 2}
+# with shared state or sit behind a strict API rate limit. The smaller of the
+# two wins. TOOL_PARALLEL_MCP_CAP_<SERVER> (upper case, "-" as "_", e.g.
+# TOOL_PARALLEL_MCP_CAP_BRAVE_SEARCH=2) replaces one server's entry here.
+# brave-search is 1 because the plan's per-second limit is not verified.
+_MCP_PER_SERVER_CAP_OVERRIDES = {"x-scraper": 2, "brave-search": 1}
 
 # Per-tool ceilings below the global tool timeout. The effective timeout is
-# min(global, override). The MCP client sends no cancel to the server, so a
-# timed-out x-scraper search keeps scraping server-side.
+# min(global, override) and counts only the call itself, not the time spent
+# waiting for a per-server slot. The MCP client sends no cancel to the server,
+# so a timed-out x-scraper search keeps scraping server-side.
 # TOOL_TIMEOUT_OVERRIDES_DISABLED=1 restores the single global timeout.
 TOOL_TIMEOUT_OVERRIDES: dict[str, float] = {
     "mcp__x-scraper__search_x": 120,
@@ -84,32 +92,91 @@ def is_parallel_mcp_tool(name: str) -> bool:
     return name in CONCURRENCY_SAFE_MCP_TOOLS and mcp_parallel_enabled()
 
 
-def mcp_server_cap(server: str) -> int:
+def _env_int(name: str) -> int | None:
     try:
-        cap = int(os.environ.get("TOOL_PARALLEL_MCP_PER_SERVER", "4"))
-    except ValueError:
+        return int(os.environ[name])
+    except (KeyError, ValueError):
+        return None
+
+
+def mcp_server_cap(server: str) -> int:
+    cap = _env_int("TOOL_PARALLEL_MCP_PER_SERVER")
+    if cap is None:
         cap = 4
-    cap = min(cap, _MCP_PER_SERVER_CAP_OVERRIDES.get(server, cap))
-    return max(1, cap)
+    own = _env_int("TOOL_PARALLEL_MCP_CAP_" + server.upper().replace("-", "_"))
+    if own is None:
+        own = _MCP_PER_SERVER_CAP_OVERRIDES.get(server, cap)
+    return max(1, min(cap, own))
 
 
-def mcp_server_limiter():
-    """Return ``limit(tool_name)`` for one turn: an async context manager.
+def mcp_server_limiter() -> Callable[[str], asyncio.Semaphore | None]:
+    """Return ``limit(tool_name)`` for one turn.
 
-    Calls to one MCP server share a semaphore; other tools are not limited.
+    Calls to one MCP server share a semaphore; other tools get ``None``.
     """
     semaphores: dict[str, asyncio.Semaphore] = {}
 
-    def limit(tool_name: str):
+    def limit(tool_name: str) -> asyncio.Semaphore | None:
         parts = tool_name.split("__", 2)
         if not tool_name.startswith("mcp__") or len(parts) != 3:
-            return contextlib.nullcontext()
+            return None
         server = parts[1]
         if server not in semaphores:
             semaphores[server] = asyncio.Semaphore(mcp_server_cap(server))
         return semaphores[server]
 
     return limit
+
+
+class McpToolNotRun(RuntimeError):
+    """The call never got a slot on its server before the tool backstop."""
+
+
+class McpToolTimeout(RuntimeError):
+    """The call ran past its own timeout after it got a slot.
+
+    Not a ``TimeoutError``: the loop's backstop handler would report the
+    backstop's limit instead of this one.
+    """
+
+
+async def call_mcp_limited(
+    limit: Callable[[str], asyncio.Semaphore | None],
+    tool_name: str,
+    call: Callable[[], Awaitable[_T]],
+    *,
+    backstop_s: float | None = None,
+) -> _T:
+    """Run ``call()`` in a per-server slot, then under the per-tool timeout.
+
+    The tool loop already bounds the whole call with ``TOOL_CALL_TIMEOUT_S``
+    (``backstop_s``), queueing included. The per-tool timeout starts only once
+    a slot is held. Queueing stops a little before the backstop, so a call
+    that never ran says so instead of reporting the backstop's timeout. A slot
+    is released on every exit, including timeout and cancellation; a call
+    that never got one releases nothing.
+    """
+    if backstop_s is None:
+        backstop_s = TOOL_CALL_TIMEOUT_S
+    slot = limit(tool_name)
+    if slot is not None:
+        queue_s = backstop_s - min(1.0, backstop_s / 10)
+        try:
+            await asyncio.wait_for(slot.acquire(), queue_s)
+        except TimeoutError:
+            raise McpToolNotRun(
+                f"{tool_name} did not run: no free slot on its server "
+                f"within {queue_s:g}s"
+            ) from None
+    try:
+        timeout_s = tool_timeout_s(tool_name, backstop_s)
+        try:
+            return await asyncio.wait_for(call(), timeout_s)
+        except TimeoutError:
+            raise McpToolTimeout(f"{tool_name} timed out after {timeout_s:g}s") from None
+    finally:
+        if slot is not None:
+            slot.release()
 
 
 def tool_timeout_s(tool_name: str, default_s: float) -> float:

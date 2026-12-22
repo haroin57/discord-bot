@@ -8,7 +8,6 @@ from dataclasses import dataclass
 
 from config import TOOL_CALL_TIMEOUT_S
 from services.claude_api.status import _safe_status
-from services.claude_api.tool_concurrency import tool_timeout_s
 
 
 log = logging.getLogger("services.claude_api.tool_loop")
@@ -141,7 +140,6 @@ async def _run_one_tool_inner(
             "is_error": True,
         }
 
-    _tool_call_timeout_s = tool_timeout_s(tool_name, _tool_call_timeout_s)
     try:
         started = time.monotonic()
         output = await asyncio.wait_for(
