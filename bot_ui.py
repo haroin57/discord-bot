@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import time
 
 import discord
@@ -39,6 +40,18 @@ log = logging.getLogger(__name__)
 
 STATUS_INTERVAL_S = 2.0
 SPIN_INTERVAL_S = 1.0  # ≈ Discord's sustainable single-message edit rate
+# Upper bound for a writer waiting on the background initial status reply.
+INITIAL_REPLY_WAIT_S = 5.0
+# Upper bound for a cleanup waiting on queued reaction operations.
+REACTION_CLEAR_WAIT_S = 5.0
+
+
+def ack_background_enabled() -> bool:
+    # TURN_ACK_BACKGROUND_ENABLED: "1" (default) posts the initial status reply,
+    # the ⏳/👀 reactions and the guild-context receipt in background tasks so
+    # recall starts without waiting for Discord; "0" restores the old serial
+    # awaits before ticket.wait().
+    return os.environ.get("TURN_ACK_BACKGROUND_ENABLED", "1") == "1"
 
 
 class StatusController:
@@ -78,6 +91,12 @@ class StatusController:
         self._closed = False
         # #125: a deleted status message is re-posted (max 2× per turn).
         self._reposts = RepostBudget()
+        # #151 A7: the initial reply may be in flight in a tracked task.
+        # Writers wait for it under _write_lock; a reply that lands after a
+        # terminal writer gave up on it, or after close(), deletes itself.
+        self._initial_task: "asyncio.Task | None" = None
+        self._initial_abandoned = False
+        self._reply_if_missing = False
 
     def _spawn(self, coro, *, name: str) -> asyncio.Task | None:
         if self._closed:
@@ -91,8 +110,17 @@ class StatusController:
         return task
 
     # ── lifecycle ──────────────────────────────────────────────────────────
-    async def initial_reply(self, *, was_queued: bool, wait_pos: int = 1) -> None:
+    async def initial_reply(
+        self, *, was_queued: bool, wait_pos: int = 1, background: bool = False
+    ) -> None:
         if self._closed:
+            return
+        if background:
+            # Do not await Discord: the turn proceeds to recall while the
+            # reply is posted. Never cancelled (see close()).
+            self._initial_task = self._track_task(
+                self._post_initial(was_queued, wait_pos), name="status_initial_reply"
+            )
             return
         try:
             if was_queued:
@@ -101,6 +129,54 @@ class StatusController:
                 self.status_msg = await self.message.reply("⏳ 考え中...")
         except discord.errors.HTTPException:
             self.status_msg = None
+
+    async def _post_initial(self, was_queued: bool, wait_pos: int) -> None:
+        try:
+            if was_queued:
+                posted = await self.message.reply(f"⏳ 待機中({wait_pos}番目)")
+            else:
+                posted = await self.message.reply("⏳ 考え中...")
+        except discord.errors.HTTPException:
+            return  # as before: no status message for this turn
+        if self._closed or self._initial_abandoned:
+            # Nobody will edit or delete it any more: remove the orphan.
+            try:
+                await posted.delete()
+            except discord.errors.HTTPException:
+                pass
+            return
+        self.status_msg = posted
+
+    def _initial_pending(self) -> bool:
+        task = self._initial_task
+        return task is not None and not task.done()
+
+    async def _await_initial(self, *, abandon: bool) -> bool:
+        """Wait (bounded, never cancelling) for a background initial reply.
+
+        Returns False when it is still in flight after the bound. ``abandon``
+        (terminal writers) makes a late reply delete itself when it lands.
+        """
+        task = self._initial_task
+        if task is None or task.done():
+            return True
+        done, _pending = await asyncio.wait({task}, timeout=INITIAL_REPLY_WAIT_S)
+        if not done and abandon:
+            self._initial_abandoned = True
+        return bool(done)
+
+    def has_status_message(self) -> bool:
+        """True when the status message exists or is still being posted.
+
+        For the latter, a later ``edit_final`` that finds no message replies
+        instead, which is what the caller does when this returns False.
+        """
+        if self.status_msg is not None:
+            return True
+        if self._initial_pending():
+            self._reply_if_missing = True
+            return True
+        return False
 
     def spin_start(self, *, mode: str) -> None:
         """Start the animator; it owns status_msg until spin_stop()."""
@@ -131,10 +207,11 @@ class StatusController:
             self._closed
             or self._terminal
             or not self.spin["on"]
-            or self.status_msg is None
+            or (self.status_msg is None and not self._initial_pending())
         ):
             return
         async with self._write_lock:
+            await self._await_initial(abandon=False)
             if (
                 self._closed
                 or self._terminal
@@ -174,7 +251,11 @@ class StatusController:
         self._revision += 1
         self.cancel_pending()
         self.spin_stop()
-        await self._write_status(content=text, terminal=True)
+        written = await self._write_status(content=text, terminal=True)
+        if not written and self._reply_if_missing and self.status_msg is None:
+            # The caller chose the edit because the reply was still in flight
+            # (has_status_message); it never appeared, so reply as before.
+            await self.message.reply(text)
 
     def cancel_pending(self) -> None:
         """Cancel any pending delayed status edit (success path, pre-delete)."""
@@ -192,6 +273,7 @@ class StatusController:
         self.cancel_pending()
         self.spin_stop()
         async with self._write_lock:
+            await self._await_initial(abandon=True)
             status_message = self.status_msg
             if status_message is None or self.consumed["v"]:
                 return
@@ -221,6 +303,9 @@ class StatusController:
         self._owned_tasks.clear()
         self._pending_status["task"] = None
         self._animator_task = None
+        # Never cancel an in-flight initial reply: a cancelled POST can still
+        # create the message. _closed is set, so a late one deletes itself.
+        await self._await_initial(abandon=True)
 
     # ── status text (latest-wins, throttled) ───────────────────────────────
     async def update(self, text: str) -> None:
@@ -277,6 +362,7 @@ class StatusController:
         if attachments is not None:
             kwargs["attachments"] = attachments
         async with self._write_lock:
+            await self._await_initial(abandon=terminal)
             if (
                 self._closed
                 or self.status_msg is None
@@ -454,6 +540,81 @@ class StatusController:
                 await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 break
+
+
+class ReactionMarker:
+    """The ⏳/👀 reactions on the user's message (#151 A7).
+
+    With ``spawn`` (TURN_ACK_BACKGROUND_ENABLED) every add / swap / removal is
+    one link of a per-message chain of tracked tasks: each link awaits the
+    previous one, so a removal can never run ahead of its add. Without it the
+    operations are awaited inline exactly as before.
+    """
+
+    MARKERS = ("⏳", "\U0001f440")
+
+    def __init__(self, message: "discord.Message", *, spawn=None) -> None:
+        self.message = message
+        self._spawn = spawn
+        self._tail: "asyncio.Task | None" = None
+
+    async def _add(self, emoji: str) -> None:
+        try:
+            await self.message.add_reaction(emoji)
+        except discord.errors.HTTPException:
+            pass
+
+    async def _swap(self, old: str, new: str, user) -> None:
+        try:
+            await self.message.remove_reaction(old, user)
+            await self.message.add_reaction(new)
+        except discord.errors.HTTPException:
+            pass
+
+    async def _remove_all(self, user) -> None:
+        for marker in self.MARKERS:
+            try:
+                await self.message.remove_reaction(marker, user)
+            except (discord.errors.HTTPException, AttributeError):
+                pass
+
+    def _chain(self, operation) -> "asyncio.Task":
+        previous = self._tail
+
+        async def link():
+            if previous is not None:
+                await asyncio.wait({previous})
+            await operation()
+
+        self._tail = self._spawn(link(), name="reaction_marker")
+        return self._tail
+
+    async def add(self, emoji: str) -> None:
+        if self._spawn is None:
+            await self._add(emoji)
+        else:
+            self._chain(lambda: self._add(emoji))
+
+    async def swap(self, old: str, new: str, user) -> None:
+        if self._spawn is None:
+            await self._swap(old, new, user)
+        else:
+            self._chain(lambda: self._swap(old, new, user))
+
+    async def clear(self, user) -> None:
+        """Remove both markers after every queued operation (bounded wait)."""
+        if self._spawn is None:
+            await self._remove_all(user)
+            return
+        # The removal stays queued behind the adds even if the bound expires
+        # or this turn is cancelled, so no marker can be left behind.
+        removal = self._chain(lambda: self._remove_all(user))
+        await asyncio.wait({removal}, timeout=REACTION_CLEAR_WAIT_S)
+
+
+async def clear_reactions(marker: "ReactionMarker | None", message, user) -> None:
+    """Remove the ⏳/👀 markers, through ``marker`` when one was created."""
+    await (marker if marker is not None else ReactionMarker(message)).clear(user)
 
 
 class LiveRenderer:

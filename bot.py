@@ -99,6 +99,7 @@ from services.oauth_manager import OAuthRefreshFailed
 from services import claude_tag
 from services import r2_archive
 from services import turn_timing
+from services import turn_prewarm
 from services.mem0 import (
     add_memories,
     delete_memory,
@@ -888,6 +889,34 @@ def _guild_message_addresses_bot(message: discord.Message) -> bool:
     )
 
 
+def _track_eager_task(coro, *, name: str | None = None) -> asyncio.Task:
+    """Like ``_track_task`` but run ``coro`` synchronously up to its first
+    suspension (#151 A7). A receipt keeps its place in lock queues relative to
+    later gateway events, and a failure before any I/O is raised here exactly
+    as an awaited call would raise it."""
+    task = asyncio.Task(
+        coro, loop=asyncio.get_running_loop(), name=name, eager_start=True,
+    )
+    if task.done():
+        task.result()
+        return task
+    task.add_done_callback(_log_task_exception)
+    try:
+        _runtime_resources.register_task(task)
+    except RuntimeError:
+        pass  # shutting down: register_task cancelled it
+    return task
+
+
+async def _observe_receipt(guild_context, message) -> None:
+    if not bot_ui.ack_background_enabled():
+        await guild_context.observe(message)
+        return
+    # Takes its _store_lock slot before on_message's next await, so later
+    # readers and delete/edit events stay ordered behind it.
+    _track_eager_task(guild_context.observe(message), name="guild_context_observe")
+
+
 def _conversation_scoped(handler):
     @wraps(handler)
     async def wrapped(message):
@@ -935,7 +964,7 @@ async def on_message(message: discord.Message):
     from services import guild_context
     # Receipt precedes admission: a correction addressed to another speaker
     # must still be visible to subsequent turns, without making the bot reply.
-    await guild_context.observe(message)
+    await _observe_receipt(guild_context, message)  # #151 A7
     admitted = await bot_admission.admit_message(
         message,
         bot=bot,
@@ -1040,15 +1069,22 @@ async def on_message(message: discord.Message):
     # StatusController construction failure cannot leak the active JobState.
     ticket: AdmissionTicket | None = None
     status: bot_ui.StatusController | None = None
+    reactions: bot_ui.ReactionMarker | None = None
+    _ack_background = bot_ui.ack_background_enabled()
     sema_acquired = False
     try:
         ticket = sema.issue()
         was_queued = ticket.position > 1
         # Status/spinner UI — one writer for the status message (R2, bot_ui.py).
         status = bot_ui.StatusController(message, track_task=_track_task)
+        reactions = bot_ui.ReactionMarker(
+            message, spawn=_track_eager_task if _ack_background else None,
+        )
         if was_queued:
             wait_pos = max(1, ticket.position - 1)
-            await status.initial_reply(was_queued=True, wait_pos=wait_pos)
+            await status.initial_reply(
+                was_queued=True, wait_pos=wait_pos, background=_ack_background,
+            )
             log.info(
                 "Message %s queued in channel %s (pos=%d)",
                 message.id,
@@ -1056,22 +1092,16 @@ async def on_message(message: discord.Message):
                 wait_pos,
             )
         else:
-            await status.initial_reply(was_queued=False)
+            await status.initial_reply(was_queued=False, background=_ack_background)
 
         # 👀/⏳ reaction marker on the user's message (restored 2026-06-13,
         # haroin request). The job-state status reply above replaced the old
         # reaction-only flow, but the reaction is the at-a-glance "seen" signal
         # on the message itself — keep BOTH: ⏳ while queued, 👀 once processing.
         if was_queued:
-            try:
-                await message.add_reaction("⏳")  # ⏳ queued
-            except discord.errors.HTTPException:
-                pass
+            await reactions.add("⏳")  # ⏳ queued
         else:
-            try:
-                await message.add_reaction("\U0001f440")  # 👀 processing
-            except discord.errors.HTTPException:
-                pass
+            await reactions.add("\U0001f440")  # 👀 processing
         await ticket.wait()
         sema_acquired = True
         turn_timing.mark("fifo_acquired")
@@ -1114,11 +1144,7 @@ async def on_message(message: discord.Message):
             _runtime_resources.unregister_job(job)
             if status is not None:
                 await status.close()
-            for marker in ("⏳", "\U0001f440"):
-                try:
-                    await message.remove_reaction(marker, bot.user)
-                except (discord.errors.HTTPException, AttributeError):
-                    pass
+            await bot_ui.clear_reactions(reactions, message, bot.user)
 
     assert status is not None
     assert ticket is not None
@@ -1128,6 +1154,7 @@ async def on_message(message: discord.Message):
     binary_paths: list[str] = []
     is_thread = isinstance(message.channel, discord.Thread)
     context_result = None
+    _prewarm_token = None
     _renderer = None
     delivery = bot_publish.DeliveryState(
         request_id=turn_request_id,
@@ -1195,14 +1222,24 @@ async def on_message(message: discord.Message):
         if privacy is not None and privacy.rebuild:
             from services.conversation_policy import retire_native_context
             await retire_native_context(message.channel.id, message.author.id)
+        if (
+            _provider == PROVIDER_CLAUDE
+            and caller_is_admin
+            and call_with_tools is call_with_provider
+        ):
+            # #151 A4: MCP selection + replay load overlap recall. Only after
+            # ticket.wait(): the previous turn's history append is visible.
+            # A replaced model boundary would never consume it: not started.
+            _prewarm_token = turn_prewarm.start(
+                raw_user_text=raw_user_text,
+                channel_id=message.channel.id,
+                user_id=message.author.id,
+                track_task=_track_task,
+            )
         if was_queued:
             await status.update("⏳ 考え中...")
             # Swap ⏳→👀 now that processing actually starts.
-            try:
-                await message.remove_reaction("⏳", bot.user)
-                await message.add_reaction("\U0001f440")
-            except discord.errors.HTTPException:
-                pass
+            await reactions.swap("⏳", "\U0001f440", bot.user)
             log.info(
                 "Dequeued message %s in channel %s, processing now",
                 message.id,
@@ -1536,7 +1573,7 @@ async def on_message(message: discord.Message):
         # Leave a short note on the status message instead of deleting it
         # (P0: errors keep a brief explanation; success deletes).
         try:
-            if status.status_msg is not None:
+            if status.has_status_message():
                 await status.edit_final(_final_note)
             else:
                 await message.channel.send(_final_note)
@@ -1561,7 +1598,7 @@ async def on_message(message: discord.Message):
             "（再認証後は次のメッセージから自動で復帰します）"
         )
         try:
-            if status.status_msg is not None:
+            if status.has_status_message():
                 await status.edit_final(oauth_text)
             else:
                 await message.reply(oauth_text)
@@ -1579,7 +1616,7 @@ async def on_message(message: discord.Message):
             "`/home/ubuntu/.volta/bin/codex login` を実行してください。"
         )
         try:
-            if status.status_msg is not None:
+            if status.has_status_message():
                 await status.edit_final(auth_text)
             else:
                 await message.reply(auth_text)
@@ -1599,7 +1636,7 @@ async def on_message(message: discord.Message):
         if caller_is_admin and rid:
             err_text += f"\n-# req: {rid}"
         try:
-            if status.status_msg is not None:
+            if status.has_status_message():
                 await status.edit_final(err_text)
             else:
                 await message.reply(err_text)
@@ -1618,7 +1655,7 @@ async def on_message(message: discord.Message):
             # Short request id so the admin can grep the logs (P2).
             err_text += f"\n-# req: {rid}"
         try:
-            if status.status_msg is not None:
+            if status.has_status_message():
                 await status.edit_final(err_text)
             else:
                 await message.reply(err_text)
@@ -1631,13 +1668,10 @@ async def on_message(message: discord.Message):
         ticket.release()
         try:
             await status.close()
-            for marker in ("⏳", "\U0001f440"):
-                try:
-                    await message.remove_reaction(marker, bot.user)
-                except (discord.errors.HTTPException, AttributeError):
-                    pass
+            await bot_ui.clear_reactions(reactions, message, bot.user)
         finally:
             try:
+                await turn_prewarm.finish(_prewarm_token)
                 if context_result is not None:
                     await context_result.close()
             finally:

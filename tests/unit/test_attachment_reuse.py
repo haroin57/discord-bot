@@ -260,7 +260,9 @@ async def test_context_seams_keep_provenance_scopes_separate():
         return []
     async def binaries(http, attachments, *, caller_is_admin):
         permissions.append(caller_is_admin)
-        assert downloader._validated_attachments.get() is scopes[-1]
+        # Groups overlap (#151 C9): the n-th group's arbitraries run in the
+        # scope its own images ran in, not in the most recent one.
+        assert downloader._validated_attachments.get() is scopes[len(permissions) - 1]
         return []
     async def value(result):
         return result
