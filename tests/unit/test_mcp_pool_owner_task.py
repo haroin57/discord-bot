@@ -30,8 +30,10 @@ class _Recorder:
         self.server_gate: asyncio.Event | None = None  # server waits before serving
         self.fail: Exception | None = None
         self.fail_names: set[str] = set()
-        self.delays: dict[str, float] = {}
+        self.name_gates: dict[str, asyncio.Event] = {}  # per server, before starting
         self.crash: asyncio.Event | None = None  # transport fails after ready
+        self.serving = asyncio.Event()  # the server side is up (or at its gate)
+        self.tool_started = asyncio.Event()  # a slow call reached the server
 
 
 def _task_name() -> str:
@@ -40,7 +42,7 @@ def _task_name() -> str:
     return task.get_name()
 
 
-def _fake_server():
+def _fake_server(rec: _Recorder):
     server = FastMCP("fake")
 
     @server.tool()
@@ -49,10 +51,18 @@ def _fake_server():
 
     @server.tool()
     async def slow(seconds: float) -> str:
+        rec.tool_started.set()
         await anyio.sleep(seconds)
         return "done"
 
     return server._mcp_server
+
+
+async def _until(condition, timeout: float = 10.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not condition():
+        assert asyncio.get_running_loop().time() < deadline, "condition not reached"
+        await asyncio.sleep(0.01)
 
 
 @pytest.fixture
@@ -69,10 +79,12 @@ def rec(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
             raise recorder.fail
         if argv[0] in recorder.fail_names:
             raise RuntimeError("cannot start")
-        await asyncio.sleep(recorder.delays.get(argv[0], 0))
-        server = _fake_server()
+        if argv[0] in recorder.name_gates:
+            await recorder.name_gates[argv[0]].wait()
+        server = _fake_server(recorder)
 
         async def serve(read, write) -> None:
+            recorder.serving.set()
             if recorder.server_gate is not None:
                 await recorder.server_gate.wait()
             await server.run(read, write, server.create_initialization_options())
@@ -145,8 +157,7 @@ async def test_turn_cancelled_during_spawn_leaks_nothing(rec: _Recorder) -> None
             await pool.ensure_spawned("srv")
 
     task = asyncio.create_task(turn())
-    await rec.started.wait()
-    await asyncio.sleep(0.05)  # ClientSession entered, initialize() pending
+    await rec.serving.wait()  # transport up, initialize() pending at the gate
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -200,17 +211,18 @@ async def test_startup_failure_reaches_every_waiter(rec: _Recorder) -> None:
 
 
 async def test_spawn_eager_is_concurrent_and_keeps_handle_order(rec: _Recorder) -> None:
-    rec.delays = {"slow": 0.1, "fast": 0.0}
+    rec.name_gates = {"slow": asyncio.Event()}
     rec.fail_names = {"bad"}
     async with AsyncExitStack() as stack:
         pool = McpPool(stack=stack, available_configs=_configs("slow", "bad", "fast"))
-        started = asyncio.get_running_loop().time()
-        await pool.spawn_eager(["slow", "bad", "fast"])
-        elapsed = asyncio.get_running_loop().time() - started
+        warmup = asyncio.create_task(pool.spawn_eager(["slow", "bad", "fast"]))
+        # fast is ready while slow is still held: they did not run in turn.
+        await _until(lambda: "fast" in pool.handles)
+        rec.name_gates["slow"].set()
+        await warmup
         # Completion order was fast, slow; the advertised order stays the
         # order a sequential warmup gives.
         assert list(pool.handles) == ["slow", "fast"]
-    assert elapsed < 0.2  # fast did not wait behind slow
     assert _live_owner_tasks() == []
 
 
@@ -288,7 +300,7 @@ async def test_cancel_during_tool_call(rec: _Recorder) -> None:
         call = asyncio.create_task(
             pool.call_tool("mcp__srv__slow", {"seconds": 30})
         )
-        await asyncio.sleep(0.2)
+        await rec.tool_started.wait()  # the call is in flight on the server
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await call
@@ -318,12 +330,24 @@ async def test_parallel_first_calls_share_one_spawn(rec: _Recorder) -> None:
     rec.gate = asyncio.Event()
     async with AsyncExitStack() as stack:
         pool = McpPool(stack=stack, available_configs=_configs("srv"))
+        spawn = pool.ensure_spawned
+        entered: list[str] = []
+        both_waiting = asyncio.Event()
+
+        async def counting_spawn(name: str, **kwargs):
+            entered.append(name)
+            if len(entered) == 2:
+                both_waiting.set()
+            return await spawn(name, **kwargs)
+
+        pool.ensure_spawned = counting_spawn  # type: ignore[method-assign]
         pair = asyncio.gather(
             pool.call_tool("mcp__srv__echo", {"text": "1"}),
             pool.call_tool("mcp__srv__echo", {"text": "2"}),
         )
+        # Both calls are inside ensure_spawned while the transport is held.
+        await both_waiting.wait()
         await rec.started.wait()
-        await asyncio.sleep(0.05)  # both calls are waiting on the same spawn
         rec.gate.set()
         assert await pair == ["1", "2"]
     assert rec.entered_in == ["mcp-owner:srv"]
