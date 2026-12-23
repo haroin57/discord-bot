@@ -26,6 +26,7 @@ class PromptConfig:
     sleep_enforce_enabled: bool
     sleep_enforce_start_hour: int
     sleep_enforce_end_hour: int
+    admin_user_ids: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,8 @@ class PromptInput:
     history_embed_task: Any
     skill_overrides: dict[tuple[int, int], object]
     attachment_artifacts: AttachmentArtifacts | None = None
+    # ADR-0070: services.channel_context.ChannelDelta (None = legacy path).
+    channel_delta: Any = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +77,8 @@ class PromptResult:
     active_skill_prompt: str
     breakdown: dict[str, int | str]
     path_label: str
+    # What this turn records about channel continuity (TurnDeltaRecord).
+    channel_delta_record: Any = None
 
 
 def cap_text(text: str, limit: int) -> str:
@@ -349,12 +354,33 @@ async def _inject_recent_history(
         pass
 
 
+def _channel_delta_blocks(
+    record: Any,
+    breakdown: dict[str, int | str],
+) -> tuple[str, str]:
+    """Render the turn's ``<channel_delta>`` blocks (ADR-0070)."""
+    if record is None or not getattr(record, "inject", False):
+        return "", ""
+    from services.channel_context import render_blocks
+
+    trusted_block, untrusted_block = render_blocks(record)
+    if trusted_block or untrusted_block:
+        breakdown["channel_delta"] = len(trusted_block) + len(untrusted_block)
+        breakdown["channel_delta_msgs"] = record.messages
+        if record.omitted:
+            breakdown["channel_delta_omitted"] = record.omitted
+        if record.pending:
+            breakdown["channel_delta_pending"] = record.pending
+    return trusted_block, untrusted_block
+
+
 async def _build_base_prompt(
     data: PromptInput,
     *,
     config: PromptConfig,
     deps: PromptDeps,
     breakdown: dict[str, int | str],
+    delta_record: Any = None,
 ) -> tuple[str, str]:
     resolved_prompt = data.resolved_prompt
     linked_context_block = ""
@@ -376,6 +402,17 @@ async def _build_base_prompt(
     parts: list[str] = []
     untrusted_attachment_parts: list[str] = (
         [linked_context_block] if linked_context_block else []
+    )
+    # The channel delta precedes the user text on BOTH paths; its non-admin
+    # lines go to the external untrusted block like any untrusted context.
+    delta_trusted, delta_untrusted = _channel_delta_blocks(delta_record, breakdown)
+    if delta_untrusted:
+        untrusted_attachment_parts.insert(0, delta_untrusted)
+    if delta_trusted:
+        parts.append(delta_trusted)
+    delta_mode = bool(
+        data.channel_delta is not None
+        and getattr(data.channel_delta, "has_transcript", False)
     )
 
     if path_label == "lean":
@@ -445,10 +482,13 @@ async def _build_base_prompt(
     # for a non-admin — the old `else parts` branch dropped it straight into
     # the non-admin's untrusted block — leaked admin conversation to the
     # restricted model (F-w1-06). Gate the whole call on caller_is_admin.
+    # With a transcript (delta mode) the replay already carries the turns;
+    # injecting the JSONL tail again would duplicate it (ADR-0070).
     if (
         not data.will_resume
         and not data.conv_context
         and data.caller_is_admin
+        and not delta_mode
     ):
         await _inject_recent_history(
             parts=untrusted_attachment_parts,
@@ -563,11 +603,34 @@ async def build_prompt(
             reply_context=sanitize_derived(data.reply_context),
             forwarded_context=sanitize_derived(data.forwarded_context))
 
+    delta_record = None
+    message_id = getattr(data.message, "id", None)
+    channel_id = getattr(getattr(data.message, "channel", None), "id", None)
+    if isinstance(message_id, int) and isinstance(channel_id, int):
+        from services.channel_context import build_turn_record
+
+        try:
+            delta_record = build_turn_record(
+                data.channel_delta if privacy is None else None,
+                channel_id=channel_id,
+                message_id=message_id,
+                caller_is_admin=data.caller_is_admin,
+                admin_user_ids=config.admin_user_ids,
+                sanitize=deps.sanitize,
+                legacy_context=data.conv_context,
+            )
+        except Exception as exc:  # continuity never fails a turn
+            log.warning(
+                "channel delta render failed (non-fatal): %s: %s",
+                type(exc).__name__, str(exc),
+            )
+
     prompt, path_label = await _build_base_prompt(
         data,
         config=config,
         deps=deps,
         breakdown=breakdown,
+        delta_record=delta_record,
     )
 
     if data.mem0_task is not None:
@@ -750,4 +813,5 @@ async def build_prompt(
         active_skill_prompt=active_skill_prompt,
         breakdown=breakdown,
         path_label=path_label,
+        channel_delta_record=delta_record,
     )

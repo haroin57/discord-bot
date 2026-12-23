@@ -534,6 +534,7 @@ def build_compact_history_entries(
     author_id: str = "",
     source_id: str = "",
     api_messages: list[dict] | None = None,
+    channel_delta: dict | None = None,
 ) -> tuple[dict, dict]:
     """Build the user+assistant JSONL pair without re-saving the full prompt.
 
@@ -559,6 +560,11 @@ def build_compact_history_entries(
     this field replay via ``content`` (back-compat). Because each request's whole
     tool_use/tool_result expansion lives inside one assistant row, tail
     truncation can never split a tool_use from its tool_result.
+
+    ``channel_delta`` (optional, ADR-0070) is the turn's channel-continuity
+    record (``TurnDeltaRecord.row_fields()``): the Discord id of the message
+    being answered and, on admin turns, the channel-scoped watermark
+    ``seen_until_message_id``. Absent on old rows and non-Discord callers.
     """
     snapshot = extract_context_snapshot(prompt_text) or previous_context_snapshot
     user_entry: dict = {
@@ -578,6 +584,15 @@ def build_compact_history_entries(
         user_entry["context_snapshot"] = _compact_text(
             snapshot, COMPACT_HISTORY_CONTEXT_SNAPSHOT_CHARS
         )
+    if channel_delta:
+        for key in ("discord_message_id", "seen_until_message_id"):
+            value = channel_delta.get(key)
+            if value:
+                user_entry[key] = str(value)
+        # What the turn showed of the channel (sanitized lines + trust split);
+        # load_api_replay_channel prepends it to this user turn on replay.
+        if isinstance(channel_delta.get("channel_delta"), dict):
+            user_entry["channel_delta"] = channel_delta["channel_delta"]
     # Strip any text-form tool-call XML from the display string too, so the
     # web view / BM25 index / flattened-replay fallback never carry poison.
     # If the reply was nothing but a text-form call, the display string ends
@@ -605,11 +620,14 @@ def _tail_jsonl(
     *,
     include_context_snapshot: bool = False,
     max_age_days: int | None = None,
+    include_timestamp: bool = False,
+    stats: dict | None = None,
 ) -> list[dict]:
     """Read the last `max_entries` valid role='user'/'assistant' rows from a JSONL file.
 
     When ``max_age_days`` is set, entries whose ``timestamp`` is older than
-    that many days are silently dropped.
+    that many days are silently dropped (counted in ``stats["aged_out"]``
+    when a ``stats`` dict is passed, so callers can tell a row fell out).
 
     Reads from the end of the file in chunks to avoid loading huge transcripts
     into memory on hot-path access. Accumulates chunks in a list and joins
@@ -694,6 +712,8 @@ def _tail_jsonl(
                         if ts.tzinfo is None:
                             ts = ts.replace(tzinfo=_tz.utc)
                         if ts < cutoff_dt:
+                            if stats is not None and not entry.get("is_compact_summary"):
+                                stats["aged_out"] = stats.get("aged_out", 0) + 1
                             continue
                     except (ValueError, TypeError):
                         pass
@@ -721,6 +741,12 @@ def _tail_jsonl(
                 msg["is_compact_summary"] = True
                 if isinstance(entry.get("keep_tail_rows"), int):
                     msg["keep_tail_rows"] = entry["keep_tail_rows"]
+            if include_timestamp and entry.get("timestamp"):
+                msg["timestamp"] = entry["timestamp"]
+            # ADR-0070: the channel context this turn showed (replay and
+            # compaction both read it). Absent on old rows.
+            if entry["role"] == "user" and isinstance(entry.get("channel_delta"), dict):
+                msg["channel_delta"] = entry["channel_delta"]
             if include_context_snapshot and isinstance(
                 entry.get("context_snapshot"), str
             ):
@@ -745,6 +771,188 @@ def load_history_channel(channel_id: int) -> list[dict]:
         MAX_MESSAGES_PER_CHANNEL * 2,
         max_age_days=HISTORY_MAX_AGE_DAYS,
     )
+
+
+# ---------------------------------------------------------------------------
+# Channel-continuity tail scan (ADR-0070)
+# ---------------------------------------------------------------------------
+_DISCORD_EPOCH_MS = 1420070400000
+# Rows appended up to this long before the anchor are still scanned: a channel
+# row's append time tracks its Discord receive time, but appends race by a few
+# seconds and the watermark is the *request* message (its turn finishes later).
+_SCAN_SLACK_MS = 120_000
+# Bound the scan when no watermark exists yet (transcripts written before
+# ADR-0070): stop looking for an older watermark after this many turn rows.
+_SCAN_MAX_TURN_ROWS_WITHOUT_WATERMARK = 50
+_SCAN_MAX_BYTES = 16 * 1024 * 1024
+
+
+def snowflake_ms(message_id: int) -> int:
+    """Epoch milliseconds encoded in a Discord snowflake."""
+    return (int(message_id) >> 22) + _DISCORD_EPOCH_MS
+
+
+def ms_to_snowflake(epoch_ms: int) -> int:
+    """Smallest snowflake at ``epoch_ms`` (inclusive lower bound)."""
+    return max(0, int(epoch_ms) - _DISCORD_EPOCH_MS) << 22
+
+
+def _timestamp_ms(value) -> int | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except (ValueError, TypeError):
+        return None
+
+
+def _discord_id(value) -> int | None:
+    """Parse ``123`` / ``"123"`` / ``"discord:123"`` into a snowflake."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value:
+        text = value.split(":", 1)[1] if value.startswith("discord:") else value
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+def _iter_lines_reverse(path: str, max_bytes: int):
+    """Yield non-empty raw lines from the end of ``path`` (newest first)."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = f.tell()
+        remaining = max_bytes
+        buf = b""
+        while pos > 0 and remaining > 0:
+            size = min(65536, pos, remaining)
+            pos -= size
+            remaining -= size
+            f.seek(pos)
+            buf = f.read(size) + buf
+            lines = buf.split(b"\n")
+            buf = lines[0]
+            for line in reversed(lines[1:]):
+                if line.strip():
+                    yield line
+        if pos == 0 and buf.strip():
+            yield buf
+
+
+class ChannelTail:
+    """What the newest part of a channel transcript says about continuity.
+
+    ``anchor_id`` is the snowflake the delta starts after: the channel-scoped
+    watermark (``seen_until_message_id`` of the newest admin turn) or, for
+    transcripts predating ADR-0070, the newest turn's timestamp as a
+    snowflake. ``channel_rows`` are the ``role: channel`` rows appended since
+    the anchor (file order — not necessarily id order).
+    """
+
+    __slots__ = (
+        "has_turn", "last_turn_ts", "watermark_id", "anchor_id",
+        "channel_rows", "answered_ids", "known_ids", "complete",
+    )
+
+    def __init__(self) -> None:
+        self.has_turn = False
+        self.last_turn_ts = ""
+        self.watermark_id: int | None = None
+        self.anchor_id: int | None = None
+        self.channel_rows: list[dict] = []
+        self.answered_ids: set[int] = set()
+        self.known_ids: set[int] = set()
+        self.complete = False
+
+
+def scan_channel_tail(
+    channel_id: int,
+    *,
+    max_bytes: int = _SCAN_MAX_BYTES,
+) -> ChannelTail:
+    """Scan the channel JSONL backwards for the delta anchor and newer rows.
+
+    Stops once rows were appended before ``anchor - _SCAN_SLACK_MS``: anything
+    older cannot carry a message newer than the anchor. Scanning by append time
+    (not by stopping at the anchor row) keeps channel rows that were appended
+    while the anchoring turn was still running, i.e. *before* its user row.
+    """
+    _validate_channel_id(channel_id)
+    tail = ChannelTail()
+    path = _history_file(channel_id)
+    if not os.path.isfile(path):
+        tail.complete = True
+        return tail
+    stop_ms: int | None = None
+    fallback_anchor_ms: int | None = None
+    turn_rows_seen = 0
+    for raw in _iter_lines_reverse(path, max_bytes):
+        try:
+            entry = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        row_ms = _timestamp_ms(entry.get("timestamp"))
+        if stop_ms is not None and row_ms is not None and row_ms < stop_ms:
+            tail.complete = True
+            break
+        role = entry.get("role")
+        if role == "channel":
+            message_id = _discord_id(entry.get("source_id"))
+            if message_id is not None:
+                tail.known_ids.add(message_id)
+            tail.channel_rows.append(entry)
+            continue
+        if role not in ("user", "assistant") or entry.get("is_compact_summary"):
+            continue
+        if not tail.has_turn:
+            tail.has_turn = True
+            tail.last_turn_ts = str(entry.get("timestamp") or "")
+        turn_rows_seen += 1
+        answered = _discord_id(entry.get("discord_message_id"))
+        if answered is not None:
+            tail.answered_ids.add(answered)
+            tail.known_ids.add(answered)
+        if fallback_anchor_ms is None and row_ms is not None:
+            fallback_anchor_ms = row_ms
+        watermark = (
+            _discord_id(entry.get("seen_until_message_id"))
+            if role == "user"
+            else None
+        )
+        if watermark is not None and tail.watermark_id is None:
+            tail.watermark_id = watermark
+            tail.anchor_id = watermark
+            tail.known_ids.add(watermark)
+            stop_ms = snowflake_ms(watermark) - _SCAN_SLACK_MS
+            continue
+        if (
+            tail.watermark_id is None
+            and stop_ms is None
+            and turn_rows_seen >= _SCAN_MAX_TURN_ROWS_WITHOUT_WATERMARK
+        ):
+            break
+    else:
+        tail.complete = True
+    if tail.anchor_id is None and fallback_anchor_ms is not None:
+        tail.anchor_id = ms_to_snowflake(fallback_anchor_ms)
+    if tail.anchor_id is not None and tail.watermark_id is None:
+        # Legacy transcript: keep only rows appended after the newest turn.
+        cutoff = snowflake_ms(tail.anchor_id) - _SCAN_SLACK_MS
+        tail.channel_rows = [
+            row for row in tail.channel_rows
+            if (_timestamp_ms(row.get("timestamp")) or cutoff) >= cutoff
+        ]
+    tail.channel_rows.reverse()
+    return tail
 
 
 _THINKING_BLOCK_TYPES = frozenset(("thinking", "redacted_thinking"))
@@ -974,20 +1182,121 @@ def history_file_path(channel_id: int) -> str:
     return _history_file(channel_id)
 
 
-def load_compaction_rows(channel_id: int) -> list[dict]:
-    """Row-level replay window (compact-summary applied) for compaction."""
+def load_compaction_rows(
+    channel_id: int,
+    *,
+    include_aged: bool = False,
+) -> list[dict]:
+    """Row-level replay window (compact-summary applied) for compaction.
+
+    ``include_aged`` (window-coverage compaction, ADR-0070) also returns rows
+    already past ``HISTORY_MAX_AGE_DAYS`` — they must be summarized, not
+    dropped — and stamps each row's ``timestamp`` for the age floor.
+    """
     from config import HISTORY_MAX_AGE_DAYS
 
     _validate_channel_id(channel_id)
     rows = _tail_jsonl(
         _history_file(channel_id),
         MAX_MESSAGES_PER_CHANNEL * 2,
-        max_age_days=HISTORY_MAX_AGE_DAYS,
+        max_age_days=None if include_aged else HISTORY_MAX_AGE_DAYS,
+        include_timestamp=include_aged,
     )
     return _apply_compact_summary(rows)
 
 
-def load_api_replay_channel(channel_id: int) -> tuple[list[dict], str, str]:
+class WindowCoverage:
+    """Whether replay-window rows are about to fall out un-summarized.
+
+    Rows from ``uncovered_start`` onwards (the verbatim tail kept by the
+    latest summary plus everything after it) are covered by nothing but the
+    window itself. ``slack_rows`` is how many more rows can be appended
+    before the oldest of them leaves the ``window_rows`` tail.
+    """
+
+    __slots__ = (
+        "window_rows", "rows", "summary_index", "uncovered_start",
+        "oldest_needed_ms", "aged_out",
+    )
+
+    def __init__(self, rows: list[dict], *, window_rows: int, aged_out: int) -> None:
+        self.window_rows = window_rows
+        self.rows = len(rows)
+        self.summary_index: int | None = None
+        for index, row in enumerate(rows):
+            if row.get("is_compact_summary"):
+                self.summary_index = index
+        keep = 0
+        if self.summary_index is not None:
+            raw_keep = rows[self.summary_index].get("keep_tail_rows")
+            keep = raw_keep if isinstance(raw_keep, int) and raw_keep > 0 else 0
+            self.uncovered_start = max(0, self.summary_index - keep)
+        else:
+            self.uncovered_start = 0
+        needed = []
+        if self.uncovered_start < len(rows):
+            needed.append(rows[self.uncovered_start])
+        if self.summary_index is not None:
+            needed.append(rows[self.summary_index])
+        stamps = [_timestamp_ms(row.get("timestamp")) for row in needed]
+        known = [stamp for stamp in stamps if stamp is not None]
+        self.oldest_needed_ms = min(known) if known else None
+        self.aged_out = aged_out
+
+    @property
+    def uncovered_rows(self) -> int:
+        summary = 1 if self.summary_index is not None else 0
+        return max(0, self.rows - self.uncovered_start - summary)
+
+    @property
+    def slack_rows(self) -> int:
+        return self.window_rows - (self.rows - self.uncovered_start)
+
+    def compaction_plan(self, *, now_ms: int | None = None) -> dict | None:
+        """Kwargs for ``compact_channel_history`` when rows are about to drop."""
+        from config import (
+            HISTORY_MAX_AGE_DAYS,
+            HISTORY_WINDOW_COMPACT_MARGIN_DAYS,
+            HISTORY_WINDOW_COMPACT_MARGIN_ROWS,
+        )
+
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        reasons: list[str] = []
+        plan: dict = {}
+        if self.aged_out > 0 and self.summary_index is None:
+            reasons.append("aged_out")
+            plan["include_aged"] = True
+        if self.uncovered_rows > 0:
+            if self.slack_rows < HISTORY_WINDOW_COMPACT_MARGIN_ROWS:
+                reasons.append("rows")
+            horizon_days = max(0, HISTORY_MAX_AGE_DAYS - HISTORY_WINDOW_COMPACT_MARGIN_DAYS)
+            threshold = now - horizon_days * 86_400_000
+            if self.oldest_needed_ms is not None and self.oldest_needed_ms < threshold:
+                reasons.append("age")
+                plan["include_aged"] = True
+                plan["cover_before_ms"] = threshold
+        if not reasons:
+            return None
+        plan["reason"] = "+".join(reasons)
+        return plan
+
+
+class ReplayLoad(tuple):
+    """``(messages, snapshot, snapshot_ts)`` plus the window ``coverage``.
+
+    Still a 3-tuple for every existing caller; entry.py reads ``coverage``
+    to fold rows into a summary before they leave the replay window.
+    """
+
+    coverage: "WindowCoverage | None"
+
+    def __new__(cls, messages, snapshot, snapshot_ts, coverage=None):
+        instance = super().__new__(cls, (messages, snapshot, snapshot_ts))
+        instance.coverage = coverage
+        return instance
+
+
+def load_api_replay_channel(channel_id: int) -> "ReplayLoad":
     """Variant of load_history_channel for the API path.
 
     Returns ``(messages, latest_snapshot, snapshot_timestamp)`` where
@@ -1003,11 +1312,17 @@ def load_api_replay_channel(channel_id: int) -> tuple[list[dict], str, str]:
     _validate_channel_id(channel_id)
     extra_rows = max(0, min(MAX_MESSAGES_PER_CHANNEL, int(os.environ.get("CLAUDE_API_REPLAY_EXTRA_ROWS", "0"))))
     minimum_rows = MAX_MESSAGES_PER_CHANNEL * 2
+    tail_stats: dict = {}
     rows = _tail_jsonl(
         _history_file(channel_id),
         minimum_rows + extra_rows + (1 if extra_rows else 0),
         include_context_snapshot=True,
         max_age_days=HISTORY_MAX_AGE_DAYS,
+        include_timestamp=True,
+        stats=tail_stats,
+    )
+    coverage = WindowCoverage(
+        rows, window_rows=minimum_rows, aged_out=tail_stats.get("aged_out", 0),
     )
     if extra_rows:
         rows = _stable_api_replay_window.select(
@@ -1100,12 +1415,20 @@ def load_api_replay_channel(channel_id: int) -> tuple[list[dict], str, str]:
         author = row.get("author")
         if isinstance(author, str) and author:
             content = f"[発言者: {author}]\n{content}"
+        # ADR-0070: replay the channel delta this turn saw, ahead of the turn
+        # (like context_snapshot) so a later turn never loses it (#150).
+        if row.get("channel_delta"):
+            from services.channel_context import replay_prefix
+
+            prefix = replay_prefix(row["channel_delta"])
+            if prefix:
+                content = f"{prefix}\n\n{content}"
         messages.append({"role": "user", "content": content})
     # Final Yy8-style pairing sweep over the assembled window (audit #2):
     # whatever the per-row sanitization dropped, no tool_use may reach the
     # API without its tool_result and vice versa.
     messages = _prune_orphan_tool_blocks(messages)
-    return messages, latest_snapshot, latest_snapshot_ts
+    return ReplayLoad(messages, latest_snapshot, latest_snapshot_ts, coverage)
 
 
 # `LazyHistory` and `load_all_history` were removed in Phase D — they were

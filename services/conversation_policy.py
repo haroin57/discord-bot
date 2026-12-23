@@ -85,6 +85,7 @@ def filter_rows(rows):
                 continue
             row.pop("context_snapshot", None)
             row.pop("api_messages", None)
+            row.pop("channel_delta", None)
         filtered.append(row)
     return policy.filter_context_rows(filtered, context.owner_id,
         channel_id=context.channel_id, is_private=context.private)

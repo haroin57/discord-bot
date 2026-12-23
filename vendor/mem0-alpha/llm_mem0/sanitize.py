@@ -58,6 +58,7 @@ SENTINEL_RE = re.compile(
     r"End of history)[^\]\n]*\]"
     r"|</?retrieved_memories[^>]*>"
     r"|</?history_search[^>]*>"
+    r"|</?channel_delta[^>]*>"
     r"|</?untrusted_user_input[^>]*>"
     r"|</?trusted_user_input[^>]*>",
     re.IGNORECASE,

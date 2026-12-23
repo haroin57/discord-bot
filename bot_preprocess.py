@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 import discord
@@ -41,6 +41,11 @@ class ContextTasks:
     invest_kb: "asyncio.Task | None"
     history_search: "asyncio.Task | None"
     history_embed: "asyncio.Task | None"
+    # ADR-0070: channel continuity is independent of ``will_resume`` (which
+    # only selects the lean header now). The task resolves to a ChannelDelta
+    # or None (feature off / non-admin / scan failure -> legacy behaviour).
+    channel_delta: "asyncio.Task | None" = None
+    channel_continuity: bool = False
     _reply_metadata: dict[str, int | None] = field(
         default_factory=dict,
         repr=False,
@@ -72,6 +77,7 @@ class ContextTasks:
                 self.invest_kb,
                 self.history_search,
                 self.history_embed,
+                self.channel_delta,
             )
             if task is not None
         ]
@@ -135,13 +141,16 @@ def launch_context_tasks(
     mem0_history_embed_limit: int,
     will_resume_override: bool | None = None,
     create_task: Callable[..., asyncio.Task] | None = None,
+    collect_channel_delta: Callable[..., Any] | None = None,
 ) -> ContextTasks:
     """Fire all pre-processing tasks for ``message`` in parallel."""
     is_thread = isinstance(message.channel, discord.Thread)
     reply_metadata: dict[str, int | None] = {"author_id": None}
-    # If we expect to resume an existing session in this channel, skip
-    # fetching thread/channel context — Claude already has it in its context
-    # window. Saves tokens on every resumed turn. 機能1: resume 可否は
+    # If we expect to resume an existing session in this channel, use the
+    # lean header and skip the legacy 40-message context. The messages posted
+    # since the previous turn still arrive via the channel delta below
+    # (ADR-0070), so this is a header/token decision, not a continuity one.
+    # 機能1: resume 可否は
     # (channel, user) 単位で判定する。同一チャンネルに複数 admin がいても、
     # 相手のセッションを自分の resume 判定に使わない。
     if will_resume_override is None:
@@ -158,6 +167,42 @@ def launch_context_tasks(
         will_resume = caller_is_admin and bool(will_resume_override)
 
     spawn = create_task or asyncio.create_task
+
+    # ADR-0070: ``will_resume`` (TTL freshness) only chooses the lean header.
+    # Channel continuity — the messages since the previous turn — is carried
+    # on every admin turn regardless of the TTL. Inert when a privacy policy
+    # is bound (that subsystem filters context rows itself).
+    from services.work_context import current_conversation
+
+    channel_continuity = bool(
+        caller_is_admin
+        and collect_channel_delta is not None
+        and current_conversation.get() is None
+    )
+    # A provider-owned session store (Codex app-server: will_resume_override
+    # is set) never replays the JSONL transcript. Starting such a thread cold,
+    # the model has seen nothing yet, so it gets the legacy recent-messages
+    # view (persisted as kind=initial) instead of a delta since a turn it
+    # never saw.
+    provider_cold_start = will_resume_override is not None and not will_resume
+
+    async def _collect_channel_delta():
+        delta = await collect_channel_delta(
+            channel=message.channel,
+            message=message,
+            caller_is_admin=caller_is_admin,
+            bot_user_id=getattr(getattr(bot, "user", None), "id", None),
+        )
+        if delta is not None and delta.has_transcript and provider_cold_start:
+            return replace(delta, has_transcript=False)
+        return delta
+
+    channel_delta_task: "asyncio.Task | None" = None
+    if channel_continuity:
+        channel_delta_task = spawn(
+            _collect_channel_delta(),
+            name="context-channel-delta",
+        )
 
     async def _fetch_reply():
         if not (message.reference and message.reference.message_id):
@@ -218,6 +263,15 @@ def launch_context_tasks(
             return "", [], False
 
     async def _fetch_thread():
+        if channel_delta_task is not None:
+            # With a transcript, the delta replaces the legacy 40-message
+            # context on the full path too (no duplication with the replay).
+            try:
+                delta = await channel_delta_task
+            except Exception:
+                delta = None
+            if delta is not None and delta.has_transcript:
+                return ""
         if will_resume:
             return ""
         bot_user_id = getattr(getattr(bot, "user", None), "id", None)
@@ -364,6 +418,8 @@ def launch_context_tasks(
         invest_kb=invest_kb_task,
         history_search=history_search_task,
         history_embed=history_embed_task,
+        channel_delta=channel_delta_task,
+        channel_continuity=channel_continuity,
         _reply_metadata=reply_metadata,
         _create_task=spawn,
     )

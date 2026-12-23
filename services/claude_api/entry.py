@@ -1043,6 +1043,48 @@ async def call_with_tools(
                         exc,
                     )
 
+            # 7c. Replay-window coverage (ADR-0070): rows about to leave the
+            # MAX_MESSAGES_PER_CHANNEL*2 / HISTORY_MAX_AGE_DAYS window without
+            # a covering summary row are folded in the background first, so
+            # short-message channels no longer lose old turns silently. Runs
+            # even when prior_history is empty (everything already aged out).
+            if not restricted and loaded_replay is not None:
+                try:
+                    from config import (
+                        HISTORY_COMPACT_ENABLED,
+                        HISTORY_WINDOW_COMPACT_ENABLED,
+                    )
+
+                    _coverage = getattr(loaded_replay, "coverage", None)
+                    _plan = (
+                        _coverage.compaction_plan()
+                        if HISTORY_COMPACT_ENABLED
+                        and HISTORY_WINDOW_COMPACT_ENABLED
+                        and _coverage is not None
+                        else None
+                    )
+                    if _plan is not None:
+                        _spawned = start_background_compaction(
+                            channel_id, api_client, **_plan,
+                        )
+                        log.info(
+                            "[ch=%d] window-coverage compaction: reason=%s "
+                            "slack_rows=%d uncovered_rows=%d aged_out=%d — "
+                            "dispatched to background (spawned=%s)",
+                            channel_id,
+                            _plan.get("reason"),
+                            _coverage.slack_rows,
+                            _coverage.uncovered_rows,
+                            _coverage.aged_out,
+                            _spawned,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "[ch=%d] window-coverage check failed (non-fatal): %s",
+                        channel_id,
+                        exc,
+                    )
+
             # 8. Retry loop around run_agent_loop. The loop range
             # (TRANSIENT_MAX_ATTEMPTS) is the single source of truth for the
             # attempt count — there is no separate max_attempts to keep in
@@ -2037,6 +2079,8 @@ async def call_with_tools(
                 )
                 new_turns = history_for_loop[_prior_len:]
                 api_messages = new_turns[1:] if len(new_turns) > 1 else None
+                from services.channel_context import current_row_fields
+
                 user_entry, assistant_entry = build_compact_history_entries(
                     raw_user_text=raw_user_text or prompt_text,
                     prompt_text=prompt_text,
@@ -2045,6 +2089,8 @@ async def call_with_tools(
                     author=author,
                     author_id=str(user_id) if user_id is not None else "",
                     api_messages=api_messages,
+                    # ADR-0070: watermark + what the turn saw of the channel.
+                    channel_delta=current_row_fields(channel_id),
                 )
                 await asyncio.to_thread(append_jsonl, channel_id, user_entry)
                 await asyncio.to_thread(append_jsonl, channel_id, assistant_entry)

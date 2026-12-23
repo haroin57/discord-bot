@@ -59,20 +59,27 @@ async def index_channel_message(
     max_user_message_chars: int,
     append_jsonl: Callable[..., Any],
 ) -> None:
-    """Persist an unaddressed channel message for later literal recall."""
+    """Persist an unaddressed channel message for recall and channel delta.
+
+    The row feeds the BM25 history_search (``content``) and the next turn's
+    ``<channel_delta>`` (ADR-0070), which also shows attachment names.
+    """
     try:
-        content = (message.content or "").strip()
-        if len(content) < 2:
-            return
-        content = cap_text(content, max_user_message_chars)
-        author = getattr(message.author, "display_name", "") or str(message.author)
-        await asyncio.to_thread(
-            append_jsonl,
-            message.channel.id,
-            {"role": "channel", "content": content, "author": author,
-             "author_id": str(getattr(message.author, "id", "") or ""),
-             "source_id": f"discord:{message.id}" if getattr(message, "id", None) else ""},
+        from services.channel_context import build_channel_row, note_indexed
+
+        row = build_channel_row(
+            message,
+            cap_text=cap_text,
+            max_chars=max_user_message_chars,
         )
+        if row is None:
+            return
+        message_id = getattr(message, "id", None)
+        if isinstance(message_id, int) and not note_indexed(
+            message.channel.id, message_id,
+        ):
+            return
+        await asyncio.to_thread(append_jsonl, message.channel.id, row)
     except Exception as exc:
         log.debug("channel-message index failed (non-fatal): %s", exc)
 

@@ -115,13 +115,37 @@ def _bounded_items(
     return selected, False
 
 
+def split_items_by_trust(
+    items,
+    *,
+    caller_is_admin: bool,
+) -> tuple[tuple[ContextItem, ...], tuple[ContextItem, ...]]:
+    """``(trusted, untrusted)`` partition shared by every channel-context source.
+
+    A non-admin caller never gets a trusted partition. For an admin, only
+    items whose ``trusted`` flag is exactly True (admin humans, decided at
+    item construction) cross into the trusted block. ``_partition_context``
+    and the channel delta (ADR-0070) both go through this rule.
+    """
+    items = tuple(items)
+    if not caller_is_admin:
+        return (), items
+    return (
+        tuple(item for item in items if item.trusted is True),
+        tuple(item for item in items if item.trusted is not True),
+    )
+
+
 def render_context_items(
     block: ContextBlock,
     *,
     trusted: bool,
 ) -> str:
     """Render one trust partition without discarding its original label."""
-    lines = [item.rendered for item in block.items if item.trusted is trusted]
+    trusted_items, untrusted_items = split_items_by_trust(
+        block.items, caller_is_admin=True,
+    )
+    lines = [item.rendered for item in (trusted_items if trusted else untrusted_items)]
     if not lines:
         return ""
     return (
