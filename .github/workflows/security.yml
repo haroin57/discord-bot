@@ -38,6 +38,17 @@ jobs:
         #   PYSEC-2026-3552/3553/3554  cryptography 48.0.1 -> 49/50 (two major
         #     bumps). It underpins TLS, OAuth and JWT paths, so the upgrade
         #     needs its own verification pass instead of riding a bugfix PR.
+        # 2026-12-23 batch (#118), checked against PyPI and OSV that day:
+        #   PYSEC-2026-4403/4405/4406  orjson 3.11.8 -> NO fixed release; all
+        #     three list 3.13.0, the newest, as last affected. chromadb pulls
+        #     orjson in, and discord.py switches its gateway/REST JSON to it
+        #     whenever it is importable, so the bot process does run it. 4403
+        #     needs attacker-chosen object keys, 4405 a released memoryview
+        #     passed by the caller, 4406 a crafted nested array in dumps().
+        #   CVE-2026-137940  pillow 13.0.0 -> NO fixed release (13.0.0 is the
+        #     newest). ImageMath integer divide/modulo only; nothing in this
+        #     tree or its dependencies calls ImageMath.
+        #   Drop each of these as soon as a fixed release can be locked.
         # pip_audit covers third-party PyPI dependencies. The in-tree vendored
         # package (./vendor/mem0-alpha) is our own source, not on PyPI, so
         # --strict errors "not found on PyPI"; strip local-path requirements
@@ -53,6 +64,10 @@ jobs:
           --ignore-vuln PYSEC-2026-3552
           --ignore-vuln PYSEC-2026-3553
           --ignore-vuln PYSEC-2026-3554
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
+          --ignore-vuln CVE-2026-137940
       - name: Bandit static scan
         # Fixed /tmp paths are an intentional deployment convention and are
         # separately constrained by attachment and render-store policies.
