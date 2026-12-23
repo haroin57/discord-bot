@@ -806,7 +806,13 @@ async def call_with_tools(
                     log.warning(
                         "observation scope stamping failed: %s", type(exc).__name__,
                     )
-            pool = McpPool(stack=stack, available_configs=pool_available)
+            # persist: borrow servers kept from earlier turns and keep the
+            # eligible ones this turn calls (MCP_POOL_PERSIST). A kept server
+            # is lent only for a key in pool_available, so restricted turns
+            # and disabled servers never get one.
+            pool = McpPool(
+                stack=stack, available_configs=pool_available, persist=True,
+            )
             lazy_static_keys: set[str] = set()
             if chosen_mcp_cfg:
                 # Always-advertised MCPs (Mem0) and servers with a static

@@ -15,16 +15,21 @@ discovers processes from command lines, argv, or environment data.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import time
+from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import anyio
 from mcp import ClientSession
+from mcp.shared.exceptions import McpError
+from mcp.types import CONNECTION_CLOSED
 
 from services.claude_api.mcp_transport import ProcessObserver, managed_stdio_client
 from services.claude_api.subprocess_runner import (
@@ -559,11 +564,16 @@ class _ServerOwner:
         *,
         reason: str,
         process_observer: ProcessObserver | None,
+        capture_process: bool = False,
     ) -> None:
         self.key = name
         self._cfg = cfg
         self._reason = reason
         self._process_observer = process_observer
+        self._capture_process = capture_process
+        # The stdio child, when captured; a kept server whose child exited is
+        # never lent again.
+        self.process: asyncio.subprocess.Process | None = None
         self.ready: asyncio.Future[McpServerHandle] = (
             asyncio.get_running_loop().create_future()
         )
@@ -574,24 +584,40 @@ class _ServerOwner:
     @property
     def failed(self) -> bool:
         """The server never started, or its owner already ended (a transport
-        crash or child exit after ``ready``): its handle must not be used."""
+        crash or child exit after ``ready``): its handle must not be used.
+        A captured stdio child that exited counts too: the task stays alive
+        until stopped, but the session can no longer answer."""
+        if self.process is not None and self.process.returncode is not None:
+            return True
         return self.task.done() or (
             self.ready.done()
             and (self.ready.cancelled() or self.ready.exception() is not None)
         )
 
+    def _observer(self) -> ProcessObserver | None:
+        if not self._capture_process:
+            return self._process_observer
+        outer = self._process_observer
+
+        def observe(process: asyncio.subprocess.Process):
+            self.process = process
+            return outer(process) if outer is not None else None
+
+        return observe
+
     async def _run(self) -> None:
         started = time.monotonic()
+        observer = self._observer()
         async with AsyncExitStack() as stack:
             try:
-                if self._process_observer is None:
+                if observer is None:
                     handle = await _spawn_one(stack, self.key, self._cfg)
                 else:
                     handle = await _spawn_one(
                         stack,
                         self.key,
                         self._cfg,
-                        process_observer=self._process_observer,
+                        process_observer=observer,
                     )
             except asyncio.CancelledError:
                 self.ready.cancel()
@@ -633,6 +659,381 @@ async def _wait_owners(owners: list[_ServerOwner]) -> None:
             log.warning("MCP close failed for %s: %s", owner.key, result)
 
 
+# --- Kept servers (issue #151 B4) ------------------------------------------
+# A server that a turn called may stay alive after the turn and be lent to the
+# next turn, which then skips the spawn. Only McpPool(persist=True) (the turn
+# entry point) takes part. A kept server still lives in its owner task, and
+# every close goes through request_stop(), so it unwinds in that task.
+
+_DEFAULT_PERSIST_KEYS = (
+    "x-scraper,yfj-quote,nikkei-indexes,polymarket,minkabu-fx,brave-search"
+)
+# Never kept, whatever MCP_POOL_PERSIST_KEYS says: mem0 carries a per-request
+# observation scope, playwright holds a browser, github and inshi-vault write,
+# the rest are gated per user.
+_NEVER_PERSIST_KEYS = frozenset({
+    "mem0", "playwright", "realestate", "nature-remo", "kanae-alarm",
+    "agentic-inbox", "github", "inshi-vault",
+})
+_KEPT_PING_TIMEOUT_S = 2.0
+_MEMORY_HIGH_FRACTION = 0.75
+
+
+def persist_enabled() -> bool:
+    """``MCP_POOL_PERSIST`` (default "1"): keep eligible servers that a turn
+    called alive for later turns. "0" restores the per-turn lifecycle. Forced
+    off with ``MCP_OWNER_TASKS=0``."""
+    return os.environ.get("MCP_POOL_PERSIST", "1") == "1" and owner_tasks_enabled()
+
+
+def _persist_keys() -> set[str]:
+    # MCP_POOL_PERSIST_KEYS: comma-separated servers that may be kept, stdio
+    # and HTTP alike; "" keeps none. _NEVER_PERSIST_KEYS always wins.
+    raw = os.environ.get("MCP_POOL_PERSIST_KEYS", _DEFAULT_PERSIST_KEYS)
+    return {key.strip() for key in raw.split(",") if key.strip()}
+
+
+def _env_number(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+def _idle_ttl_s() -> float:
+    # MCP_POOL_IDLE_TTL_S (default 300): a kept server unused this long closes.
+    return _env_number("MCP_POOL_IDLE_TTL_S", 300.0)
+
+
+def _max_kept_stdio() -> int:
+    # MCP_POOL_MAX_STDIO (default 2): kept stdio servers; the least recently
+    # used one closes first. HTTP connections are not counted.
+    return int(_env_number("MCP_POOL_MAX_STDIO", 2))
+
+
+def _is_http(cfg: dict) -> bool:
+    return cfg.get("type") in ("http", "sse")
+
+
+def _persist_eligible(name: str, cfg: dict) -> bool:
+    if name in _NEVER_PERSIST_KEYS:
+        return False
+    if any(str(key).upper().startswith("OBS") for key in cfg.get("env") or {}):
+        return False  # stamped per request (observation scope)
+    if any("obs-" in str(key).lower() for key in cfg.get("headers") or {}):
+        return False
+    return name in _persist_keys()
+
+
+def _read_only_call(qualified_name: str) -> bool:
+    # Local import: tool_concurrency imports this module.
+    from services.claude_api.tool_concurrency import CONCURRENCY_SAFE_MCP_TOOLS
+
+    return qualified_name in CONCURRENCY_SAFE_MCP_TOOLS
+
+
+def _config_fingerprint(cfg: dict) -> str:
+    # Command, args, env, cwd, URL and headers: any change means a fresh spawn.
+    blob = json.dumps(cfg, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _memory_use(
+    proc_cgroup: str = "/proc/self/cgroup", root: str = "/sys/fs/cgroup"
+) -> tuple[float, str] | None:
+    """The cgroup v2 share of ``memory.high`` in use, and what was measured.
+
+    Anonymous memory (``anon`` in ``memory.stat``) is measured, because
+    ``memory.current`` also counts page cache the kernel can reclaim. Without
+    a readable ``anon`` it falls back to ``memory.current``. None when unknown:
+    no cgroup v2 (macOS, cgroup v1) or no ``memory.high`` limit. Callers then
+    keep servers, bounded by MCP_POOL_MAX_STDIO.
+    """
+    try:
+        with open(proc_cgroup, encoding="utf-8") as fh:
+            group = next(
+                (line[3:].strip() for line in fh if line.startswith("0::")), None
+            )
+        if group is None:
+            return None
+        base = Path(root) / group.lstrip("/")
+        high = (base / "memory.high").read_text(encoding="utf-8").strip()
+        if high == "max":
+            return None
+        limit = int(high)
+        used, kind = None, "anon"
+        try:
+            for line in (base / "memory.stat").read_text(encoding="utf-8").splitlines():
+                name, _, value = line.partition(" ")
+                if name == "anon":
+                    used = int(value)
+                    break
+        except (OSError, ValueError):
+            used = None
+        if used is None:
+            used = int((base / "memory.current").read_text(encoding="utf-8").strip())
+            kind = "current"
+    except (OSError, ValueError):
+        return None
+    if limit <= 0:
+        return None
+    return used / limit, kind
+
+
+class _LogLimiter:
+    """At most one line per ``interval_s``; counts the lines it held back."""
+
+    def __init__(self, interval_s: float) -> None:
+        self.interval_s = interval_s
+        self.last: float | None = None
+        self.held_back = 0
+
+    def admit(self) -> int | None:
+        """None to skip this line, else how many were skipped before it."""
+        now = time.monotonic()
+        if self.last is not None and now - self.last < self.interval_s:
+            self.held_back += 1
+            return None
+        held_back, self.held_back, self.last = self.held_back, 0, now
+        return held_back
+
+
+# Every borrow and give-back re-checks memory, so under pressure the line
+# would repeat on every turn.
+_memory_log = _LogLimiter(60.0)
+
+
+def _memory_blocks_keeping(action: str) -> bool:
+    """True above 75% of ``memory.high``; logs the share and ``action``
+    (at most once a minute)."""
+    use = _memory_use()
+    if use is None or use[0] <= _MEMORY_HIGH_FRACTION:
+        return False
+    held_back = _memory_log.admit()
+    if held_back is not None:
+        log.info(
+            "MCP pool: memory %s at %.0f%% of memory.high (limit %d%%); %s"
+            " (%d similar lines skipped since the last one)",
+            use[1],
+            use[0] * 100,
+            int(_MEMORY_HIGH_FRACTION * 100),
+            action,
+            held_back,
+        )
+    return True
+
+
+_kept_task_registrar: Callable[[asyncio.Task], object] | None = None
+
+
+def set_kept_task_registrar(
+    registrar: Callable[[asyncio.Task], object] | None,
+) -> None:
+    """Hand the owner task of every kept server to the process's task tracking.
+
+    The bot passes ``RuntimeResources.register_task``, so shutdown accounts
+    for the owner tasks; it also closes kept servers before it cancels tasks.
+    Without a registrar nothing is kept, and a registrar that raises (shutdown
+    has started) means the server is not kept.
+    """
+    global _kept_task_registrar
+    _kept_task_registrar = registrar
+
+
+@dataclass(eq=False)
+class _KeptServer:
+    key: str
+    fingerprint: str
+    owner: _ServerOwner
+    handle: McpServerHandle
+    stdio: bool
+    last_used: float
+    lent: bool = False
+    retired: bool = False  # closes when given back
+    timer: asyncio.TimerHandle | None = None
+
+    def alive(self) -> bool:
+        if self.owner.task.done():
+            return False
+        process = self.owner.process
+        return process is None or process.returncode is None
+
+    def cancel_timer(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+
+
+class _KeptServers:
+    """Kept servers: at most one per key, lent to one turn at a time."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, _KeptServer] = {}
+        self._stopping: set[asyncio.Task] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _bind_loop(self) -> bool:
+        loop = asyncio.get_running_loop()
+        if self._loop is loop:
+            return True
+        # Owner tasks of another (finished) event loop can be neither lent
+        # nor awaited from this one.
+        self._entries.clear()
+        self._stopping.clear()
+        self._loop = loop
+        return False
+
+    def borrow(self, key: str, fingerprint: str) -> _KeptServer | None:
+        self._bind_loop()
+        entry = self._entries.get(key)
+        if entry is None or entry.lent:
+            return None
+        if entry.fingerprint != fingerprint:
+            self._drop(entry, "config changed")
+            return None
+        if not entry.alive():
+            self._drop(entry, "server exited")
+            return None
+        entry.cancel_timer()
+        entry.lent = True
+        self._relieve_memory()
+        return entry
+
+    def give_back(
+        self, entry: _KeptServer, *, used: bool, keep: bool, reason: str
+    ) -> None:
+        entry.lent = False
+        if used:
+            entry.last_used = time.monotonic()
+        if keep and not entry.retired and entry.alive() and (
+            self._entries.get(entry.key) is entry
+        ):
+            self._schedule_expiry(entry)
+            self._relieve_memory()
+            return
+        self._stop(entry, reason if not entry.retired else "retired")
+
+    def _relieve_memory(self) -> None:
+        # Under memory pressure, idle kept stdio servers close now instead of
+        # at their TTL. Lent ones are in use; HTTP ones hold no process.
+        idle = [e for e in self._entries.values() if e.stdio and not e.lent]
+        if idle and _memory_blocks_keeping("closing idle kept stdio servers"):
+            for entry in idle:
+                self._stop(entry, "memory")
+
+    def adopt(
+        self,
+        key: str,
+        fingerprint: str,
+        owner: _ServerOwner,
+        handle: McpServerHandle,
+        *,
+        stdio: bool,
+    ) -> bool:
+        """Take over a turn's owner; False leaves it to the caller to stop."""
+        self._bind_loop()
+        current = self._entries.get(key)
+        if current is not None:
+            if current.fingerprint == fingerprint and current.alive():
+                return False  # one kept server per key
+            self._drop(current, "replaced")
+        entry = _KeptServer(
+            key, fingerprint, owner, handle, stdio, last_used=time.monotonic()
+        )
+        registrar = _kept_task_registrar
+        if registrar is None or not entry.alive():
+            return False  # no process task tracking: never outlive the turn
+        try:
+            registrar(owner.task)
+        except Exception as exc:
+            log.info("MCP pool: not keeping %s (%s)", key, exc)
+            return False
+        self._entries[key] = entry
+
+        def forget(task: asyncio.Task) -> None:
+            self._forget(entry, task)
+
+        owner.task.add_done_callback(forget)
+        log.info("MCP pool: keeping %s for later turns", key)
+        self._evict_over_limit()
+        if self._entries.get(key) is entry:
+            self._schedule_expiry(entry)
+        return True
+
+    def _evict_over_limit(self) -> None:
+        stdio = sorted(
+            (e for e in self._entries.values() if e.stdio),
+            key=lambda e: (e.lent, e.last_used),
+        )
+        for entry in stdio[: max(0, len(stdio) - _max_kept_stdio())]:
+            self._drop(entry, "MCP_POOL_MAX_STDIO")
+
+    def _schedule_expiry(self, entry: _KeptServer) -> None:
+        entry.cancel_timer()
+        delay = max(0.0, entry.last_used + _idle_ttl_s() - time.monotonic())
+        entry.timer = asyncio.get_running_loop().call_later(
+            delay, self._expire, entry
+        )
+
+    def _expire(self, entry: _KeptServer) -> None:
+        entry.timer = None
+        if self._entries.get(entry.key) is entry and not entry.lent:
+            self._stop(entry, "idle")
+
+    def _drop(self, entry: _KeptServer, reason: str) -> None:
+        """Remove from the registry; a lent server closes when given back."""
+        if self._entries.get(entry.key) is entry:
+            del self._entries[entry.key]
+        if entry.lent:
+            entry.retired = True
+        else:
+            self._stop(entry, reason)
+
+    def _stop(self, entry: _KeptServer, reason: str) -> None:
+        entry.cancel_timer()
+        if self._entries.get(entry.key) is entry:
+            del self._entries[entry.key]
+        log.info("MCP pool: closing kept %s (%s)", entry.key, reason)
+        entry.owner.request_stop()
+        task = entry.owner.task
+        if not task.done():
+            self._stopping.add(task)
+            task.add_done_callback(self._stopping.discard)
+
+    def _forget(self, entry: _KeptServer, task: asyncio.Task) -> None:
+        entry.cancel_timer()
+        if self._entries.get(entry.key) is entry:
+            del self._entries[entry.key]
+        if not task.cancelled() and task.exception() is not None:
+            log.warning("MCP kept %s closed with an error: %s", entry.key, task.exception())
+
+    async def close_all(self) -> None:
+        if not self._bind_loop():
+            return
+        entries = list(self._entries.values())
+        self._entries.clear()
+        for entry in entries:
+            entry.retired = True
+            entry.cancel_timer()
+            entry.owner.request_stop()
+            self._stopping.add(entry.owner.task)
+        tasks = list(self._stopping)
+        if tasks:
+            await await_cleanup_task(_wait_tasks(tasks), name="mcp-kept-close")
+
+
+async def _wait_tasks(tasks: list[asyncio.Task]) -> None:
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+_kept_servers = _KeptServers()
+
+
+async def close_kept_servers() -> None:
+    """Close every kept server and wait until each owner task has unwound."""
+    await _kept_servers.close_all()
+
+
 @dataclass
 class McpPool:
     """Pool of MCP server handles with on-demand spawn support.
@@ -649,6 +1050,11 @@ class McpPool:
     owners and waits until each has unwound in its own task. With owner tasks
     off, the per-server ``_spawn_locks`` use a double-checked-locking pattern
     and the servers' contexts are entered into the caller's stack directly.
+
+    With ``persist`` (and ``MCP_POOL_PERSIST``) the pool first borrows a kept
+    server for an eligible key, and at close hands the eligible owners it
+    called, with read-only calls only, over to ``_kept_servers`` instead of
+    stopping them.
     """
 
     stack: AsyncExitStack
@@ -656,6 +1062,10 @@ class McpPool:
     handles: dict[str, McpServerHandle] = field(default_factory=dict)
     _spawn_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     process_observer: ProcessObserver | None = None
+    # Borrow kept servers and keep the eligible ones this turn called (issue
+    # #151 B4, MCP_POOL_PERSIST). Only the turn entry point sets it; a kept
+    # server is lent only for a key in this pool's available_configs.
+    persist: bool = False
     _owners: dict[str, _ServerOwner] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -664,6 +1074,11 @@ class McpPool:
     )
     _close_registered: bool = field(default=False, init=False, repr=False)
     _closing: bool = field(default=False, init=False, repr=False)
+    _called: set[str] = field(default_factory=set, init=False, repr=False)
+    _retired: set[str] = field(default_factory=set, init=False, repr=False)
+    _borrowed: dict[str, _KeptServer] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         # Snapshot the persistent override at pool construction. A command that
@@ -692,18 +1107,32 @@ class McpPool:
         server that did not start rather than a slow tool.
         """
         if name in self.handles:
-            owner = self._owners.get(name)
-            if owner is None or not owner.failed:
-                return self.handles[name]
-            # Its owner ended after the server was ready: never hand out the
-            # dead session again; the next call spawns a fresh one.
-            log.warning("MCP server %s stopped during the turn; spawning it again", name)
-            del self.handles[name]
+            kept = self._borrowed.get(name)
+            if kept is not None and not kept.alive():
+                # A borrowed server whose owner ended or whose child exited
+                # is treated like a failed owner of this turn.
+                self._drop_borrowed(name, "server exited")
+            else:
+                owner = self._owners.get(name)
+                if owner is None or not owner.failed:
+                    return self.handles[name]
+                # Its owner ended after the server was ready: never hand out
+                # the dead session again; the next call spawns a fresh one.
+                log.warning(
+                    "MCP server %s stopped during the turn; spawning it again", name
+                )
+                del self.handles[name]
         if not owner_tasks_enabled():
             return await self._ensure_spawned_inline(name, reason)
         owner = self._owners.get(name)
         if owner is None or owner.failed:
-            owner = self._start_owner(name, reason)
+            if self._persist_active():
+                found = await self._borrow_or_start(name, reason)
+                if isinstance(found, McpServerHandle):
+                    return found
+                owner = found
+            else:
+                owner = self._start_owner(name, reason)
         # shield: a cancelled waiter must not cancel the spawn other waiters
         # share. The pool's close callback stops an unfinished spawn.
         try:
@@ -722,27 +1151,146 @@ class McpPool:
             ) from exc
         return self.handles.setdefault(name, handle)
 
+    def _persist_active(self) -> bool:
+        return self.persist and persist_enabled()
+
+    def _register_close(self) -> None:
+        if not self._close_registered:
+            self.stack.push_async_callback(self._close_owners)
+            self._close_registered = True
+
     def _start_owner(self, name: str, reason: str) -> _ServerOwner:
         if self._closing:
             raise RuntimeError(f"MCP pool is closing; not spawning '{name}'")
         cfg = self._config_for(name)
-        if not self._close_registered:
-            self.stack.push_async_callback(self._close_owners)
-            self._close_registered = True
+        self._register_close()
         owner = _ServerOwner(
-            name, cfg, reason=reason, process_observer=self.process_observer
+            name,
+            cfg,
+            reason=reason,
+            process_observer=self.process_observer,
+            capture_process=(
+                self._persist_active()
+                and not _is_http(cfg)
+                and _persist_eligible(name, cfg)
+            ),
         )
         self._owners[name] = owner
         self._owner_list.append(owner)
         return owner
 
+    async def _borrow_or_start(
+        self, name: str, reason: str
+    ) -> McpServerHandle | _ServerOwner:
+        # One borrow-or-spawn decision per key: parallel calls of one turn
+        # share the borrowed server or the one owner.
+        async with self._spawn_locks.setdefault(name, asyncio.Lock()):
+            if name in self.handles:
+                return self.handles[name]
+            owner = self._owners.get(name)
+            if owner is not None and not owner.failed:
+                return owner
+            kept = await self._borrow_kept(name)
+            if kept is not None:
+                return self.handles.setdefault(name, kept.handle)
+            return self._start_owner(name, reason)
+
+    async def _borrow_kept(self, name: str) -> _KeptServer | None:
+        cfg = self._config_for(name)  # unavailable or disabled: never lent
+        if self._closing or not _persist_eligible(name, cfg):
+            return None
+        kept = _kept_servers.borrow(name, _config_fingerprint(cfg))
+        if kept is None:
+            return None
+        try:
+            await asyncio.wait_for(
+                kept.handle.session.send_ping(), _KEPT_PING_TIMEOUT_S
+            )
+        except BaseException as exc:
+            _kept_servers.give_back(kept, used=False, keep=False, reason="no ping")
+            if not isinstance(exc, Exception):
+                raise
+            log.info(
+                "MCP kept %s did not answer a ping (%s); spawning fresh",
+                name,
+                type(exc).__name__,
+            )
+            return None
+        if self._closing:
+            _kept_servers.give_back(kept, used=False, keep=True, reason="unused")
+            return None
+        self._register_close()
+        self._borrowed[name] = kept
+        log.info("MCP reused (kept): %s", name)
+        return kept
+
+    def _drop_borrowed(self, name: str, reason: str) -> None:
+        """Stop using a borrowed server for the rest of the turn and close it.
+
+        It leaves the registry, so the next call in this turn spawns fresh.
+        """
+        kept = self._borrowed.pop(name)
+        if self.handles.get(name) is kept.handle:
+            del self.handles[name]
+        log.warning("MCP kept %s stopped during the turn; spawning it again", name)
+        _kept_servers.give_back(kept, used=True, keep=False, reason=reason)
+
+    def _server_lost(self, name: str, handle: McpServerHandle) -> bool:
+        kept = self._borrowed.get(name)
+        if kept is not None and kept.handle is handle:
+            return not kept.alive()
+        owner = self._owners.get(name)
+        return owner is not None and owner.failed
+
     async def _close_owners(self) -> None:
-        """Stop every owner and wait until each has unwound in its own task."""
+        """Stop every owner and wait until each has unwound in its own task.
+
+        With the persistent pool, borrowed servers go back and the eligible
+        owners this turn called are handed over instead of stopped.
+        """
         self._closing = True
-        owners = list(self._owner_list)
+        keep = self._persist_active() and self._may_keep()
+        for name, kept in self._borrowed.items():
+            _kept_servers.give_back(
+                kept,
+                used=name in self._called,
+                keep=keep and name not in self._retired,
+                reason="not kept",
+            )
+        self._borrowed.clear()
+        owners = [
+            owner for owner in self._owner_list
+            if not (keep and self._hand_over(owner))
+        ]
         for owner in owners:
             owner.request_stop()
         await await_cleanup_task(_wait_owners(owners), name="mcp-pool-close")
+
+    def _may_keep(self) -> bool:
+        if not (self._borrowed or self._called):
+            return False
+        return not _memory_blocks_keeping("not keeping this turn's servers")
+
+    def _hand_over(self, owner: _ServerOwner) -> bool:
+        name = owner.key
+        if (
+            self._owners.get(name) is not owner
+            or name not in self._called
+            or name in self._retired
+            or not owner.ready.done()
+            or owner.failed
+        ):
+            return False
+        cfg = self.available_configs.get(name)
+        if cfg is None or not _persist_eligible(name, cfg):
+            return False
+        return _kept_servers.adopt(
+            name,
+            _config_fingerprint(cfg),
+            owner,
+            owner.ready.result(),
+            stdio=not _is_http(cfg),
+        )
 
     async def _ensure_spawned_inline(self, name: str, reason: str) -> McpServerHandle:
         lock = self._spawn_locks.setdefault(name, asyncio.Lock())
@@ -808,7 +1356,40 @@ class McpPool:
                 f"MCP server '{server}' has no tool '{tool_name}' "
                 "(the advertised schema is out of date)"
             )
-        return await _dispatch_tool_call(handle, tool_name, args)
+        self._called.add(server)
+        if not _read_only_call(qualified_name):
+            # Only servers that served read-only calls (the parallel-safe list)
+            # are kept: a write may leave state behind for the next turn.
+            self._retired.add(server)
+        try:
+            return await _dispatch_tool_call(handle, tool_name, args)
+        except BaseException as exc:
+            # Failed, cancelled or timed out: the session state is unknown, so
+            # the server is not kept past this turn. The call is not retried.
+            self._retired.add(server)
+            if not isinstance(exc, Exception):
+                raise
+            lost = _connection_lost(exc)
+            if lost or self._server_lost(server, handle):
+                kept = self._borrowed.get(server)
+                if kept is not None and kept.handle is handle:
+                    self._drop_borrowed(server, "connection lost")
+                # Server name and error type only, as for a failed start;
+                # transport errors often carry no text at all.
+                raise RuntimeError(
+                    f"MCP server '{server}' lost its connection during the call "
+                    f"({type(exc).__name__}); the call was not retried"
+                ) from exc
+            raise
+
+
+def _connection_lost(exc: Exception) -> bool:
+    """The session's transport is gone (not an error the tool returned)."""
+    if isinstance(
+        exc, (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream)
+    ):
+        return True
+    return isinstance(exc, McpError) and exc.error.code == CONNECTION_CLOSED
 
 
 def kill_orphan_mcp_processes() -> int:
