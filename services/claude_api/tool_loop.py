@@ -65,6 +65,7 @@ from services.claude_api.errors import (
     strip_degraded_opener_token,
 )
 from services.claude_api.mcp_client import kill_orphan_mcp_processes
+from services.claude_api.tool_concurrency import is_parallel_mcp_tool
 from services.claude_api.message_codec import (
     _EMPTY_CONTENT_PLACEHOLDER,
     _SERVER_TOOL_RESULT_TYPES,
@@ -470,7 +471,8 @@ async def _attempt_text_invoke_rescue(
     # Execute via the shared path. Read-only batches run concurrently (audit
     # #12); anything else stays sequential.
     if len(pseudo_blocks) > 1 and all(
-        b.name in CONCURRENCY_SAFE_TOOLS for b in pseudo_blocks
+        b.name in CONCURRENCY_SAFE_TOOLS or is_parallel_mcp_tool(b.name)
+        for b in pseudo_blocks
     ):
         tool_results = list(await asyncio.gather(*(
             _run_one_tool(
@@ -1526,7 +1528,8 @@ async def run_agent_loop(
                 _safe_batch.clear()
 
             for _blk in tool_blocks:
-                if getattr(_blk, "name", "") in CONCURRENCY_SAFE_TOOLS:
+                _name = getattr(_blk, "name", "")
+                if _name in CONCURRENCY_SAFE_TOOLS or is_parallel_mcp_tool(_name):
                     _safe_batch.append(_blk)
                 else:
                     await _flush_batch()

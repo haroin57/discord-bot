@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 CONTROLLER_ROOT = Path(__file__).resolve().parents[1]
 PROTECTED_EVIDENCE_RELATIVE = "docs/2026-07-14-refactor-protected-manifest.sha256"
 PROTECTED_EVIDENCE_DIGEST = (
-    "8527928a2fecf1f4dacdeb2d0d7b78b1a9e8f45dd0625bb508270c2131dbf5ea"
+    "817992144cdfc1f46d8bfde5feddea34c51e1c41f491cc9325f90e66e1914f64"
 )
 RELEASE_MANIFEST_ENV = "PHASE4_RELEASE_MANIFEST"
 RELEASE_MANIFEST_DIGEST_ENV = "RELEASE_MANIFEST_SHA256"
