@@ -120,6 +120,57 @@ def test_case_insensitive_match():
     assert "heavy" in out
 
 
+class TestMapsSplit:
+    """issue #151: a web trigger no longer starts google-maps."""
+
+    @pytest.fixture(autouse=True)
+    def _web_with_maps(self):
+        web = {"web": {"command": "web-cmd"}, "google-maps": {"command": "maps-cmd"}}
+        with patch.object(mcp_selector, "MCP_SERVERS_WEB", web):
+            yield
+
+    def test_web_trigger_excludes_maps(self):
+        out = mcp_selector.pick_mcp_servers("最新ニュースを検索して")
+        assert "web" in out
+        assert "google-maps" not in out
+
+    @pytest.mark.parametrize("text", ["渋谷駅までの経路は？", "近くのカフェを地図で", "directions to the station"])
+    def test_maps_trigger_selects_web_with_maps(self, text):
+        out = mcp_selector.pick_mcp_servers(text)
+        assert {"web", "google-maps"} <= set(out)
+
+    @pytest.mark.parametrize("text", [
+        "渋谷から新宿までの所要時間を調べて",
+        "東京駅と横浜駅の距離は？",
+        "富士山の標高を調べて",
+        "美術館への行き方を教えて",
+        "会場の最寄りのバス停は",
+        "what is the distance from tokyo to osaka",
+        "find a route to the airport",
+        "elevation of mount fuji",
+    ])
+    def test_distance_time_and_elevation_select_maps(self, text):
+        out = mcp_selector.pick_mcp_servers(text)
+        assert {"web", "google-maps"} <= set(out)
+
+    @pytest.mark.parametrize("text", [
+        "調べて", "最新ニュースを検索して", "search the news",
+        "configure the router", "flask routes の書き方を調べて",
+    ])
+    def test_generic_web_word_alone_does_not_select_maps(self, text):
+        out = mcp_selector.pick_mcp_servers(text)
+        assert "google-maps" not in out
+
+    def test_web_and_maps_triggers_select_maps(self):
+        out = mcp_selector.pick_mcp_servers("近くのラーメン屋を検索して")
+        assert {"web", "google-maps"} <= set(out)
+
+    def test_no_trigger_selects_neither(self):
+        out = mcp_selector.pick_mcp_servers("おはよう")
+        assert "web" not in out
+        assert "google-maps" not in out
+
+
 def test_get_mcp_servers_by_keys_filters():
     out = mcp_selector.get_mcp_servers_by_keys(["web", "memory"])
     assert set(out.keys()) == {"web", "memory"}

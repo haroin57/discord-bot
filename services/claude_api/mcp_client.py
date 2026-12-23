@@ -17,6 +17,8 @@ discovers processes from command lines, argv, or environment data.
 import asyncio
 import json
 import logging
+import os
+import time
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +29,7 @@ from mcp import ClientSession
 from services.claude_api.mcp_transport import ProcessObserver, managed_stdio_client
 from services.claude_api.subprocess_runner import (
     await_before_deadline,
+    await_cleanup_task,
     build_allowlisted_env,
     deadline_after,
 )
@@ -52,6 +55,32 @@ except ImportError:  # pragma: no cover
 log = logging.getLogger(__name__)
 
 
+def owner_tasks_enabled() -> bool:
+    """``MCP_OWNER_TASKS`` (default "1"): spawn and close every MCP server in
+    its own owner task. "0" restores the inline spawn in the calling task and
+    also forces off the eager-spawn gather, parallel MCP tool calls and the
+    persistent pool, none of which is safe without owner tasks."""
+    return os.environ.get("MCP_OWNER_TASKS", "1") == "1"
+
+
+def lazy_static_spawn_enabled() -> bool:
+    """``MCP_LAZY_STATIC_SPAWN`` (default "1"): a selected server that has a
+    static schema is not spawned before the request; its tools are advertised
+    from the static schema and the first call spawns it. "0" restores the
+    eager spawn (and live tool list) of every selected non-always server."""
+    return os.environ.get("MCP_LAZY_STATIC_SPAWN", "1") == "1"
+
+
+def _log_spawned(reason: str, name: str, handle: "McpServerHandle", started: float) -> None:
+    log.info(
+        "MCP spawned (%s): %s (%d tools) in %.2fs",
+        reason,
+        name,
+        len(handle.tools),
+        time.monotonic() - started,
+    )
+
+
 @dataclass
 class McpServerHandle:
     """Live MCP server connection + its tool list."""
@@ -59,6 +88,9 @@ class McpServerHandle:
     key: str
     session: ClientSession
     tools: list[Any] = field(default_factory=list)  # mcp.Tool
+    # False when list_tools returned a nextCursor (only the first page is
+    # read), so ``tools`` cannot prove that a tool is missing.
+    tools_complete: bool = True
 
 
 async def _enter_task_affine_session(
@@ -186,7 +218,12 @@ async def _spawn_one(
             raise
         raise
     await stack.enter_async_context(local_stack.pop_all())
-    return McpServerHandle(key=name, session=session, tools=tools_resp.tools)
+    return McpServerHandle(
+        key=name,
+        session=session,
+        tools=tools_resp.tools,
+        tools_complete=not getattr(tools_resp, "nextCursor", None),
+    )
 
 
 async def spawn_servers(
@@ -496,6 +533,106 @@ async def call_mcp_tool(
     return await _dispatch_tool_call(handle, tool_name, args)
 
 
+def _mark_retrieved(fut: asyncio.Future) -> None:
+    # A startup failure is reported to every waiter; when all of them were
+    # cancelled, nobody reads it. Read it here so asyncio does not log it.
+    if not fut.cancelled():
+        fut.exception()
+
+
+class _ServerOwner:
+    """One task that enters, holds and exits one MCP server's exit stack.
+
+    ``ClientSession`` and the stdio transport hold AnyIO task groups whose
+    cancel scopes must be exited by the task that entered them. The owner task
+    runs ``_spawn_one`` in its own ``AsyncExitStack``, publishes the handle (or
+    the startup exception) through ``ready``, waits for a stop request and then
+    unwinds that stack in the same task. Which task asked for the server (an
+    eager-spawn gather child, a parallel tool call) and which task closes the
+    pool no longer matter.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        cfg: dict,
+        *,
+        reason: str,
+        process_observer: ProcessObserver | None,
+    ) -> None:
+        self.key = name
+        self._cfg = cfg
+        self._reason = reason
+        self._process_observer = process_observer
+        self.ready: asyncio.Future[McpServerHandle] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self.ready.add_done_callback(_mark_retrieved)
+        self._stop = asyncio.Event()
+        self.task = asyncio.create_task(self._run(), name=f"mcp-owner:{name}")
+
+    @property
+    def failed(self) -> bool:
+        """The server never started, or its owner already ended (a transport
+        crash or child exit after ``ready``): its handle must not be used."""
+        return self.task.done() or (
+            self.ready.done()
+            and (self.ready.cancelled() or self.ready.exception() is not None)
+        )
+
+    async def _run(self) -> None:
+        started = time.monotonic()
+        async with AsyncExitStack() as stack:
+            try:
+                if self._process_observer is None:
+                    handle = await _spawn_one(stack, self.key, self._cfg)
+                else:
+                    handle = await _spawn_one(
+                        stack,
+                        self.key,
+                        self._cfg,
+                        process_observer=self._process_observer,
+                    )
+            except asyncio.CancelledError:
+                self.ready.cancel()
+                raise
+            except Exception as exc:
+                log.warning(
+                    "MCP spawn (%s) failed for %s: %s: %s",
+                    self._reason, self.key, type(exc).__name__, exc,
+                )
+                if not self.ready.done():
+                    self.ready.set_exception(exc)
+                return
+            except BaseException as exc:
+                if not self.ready.done():
+                    self.ready.set_exception(exc)
+                raise
+            if self.ready.done():
+                # Stop was requested while starting; unwind right away.
+                return
+            _log_spawned(self._reason, self.key, handle, started)
+            self.ready.set_result(handle)
+            await self._stop.wait()
+
+    def request_stop(self) -> None:
+        """Ask the owner to unwind; a spawn still in progress is cancelled."""
+        if not self.ready.done():
+            # _spawn_one unwinds its partial stack inside the owner task.
+            self.task.cancel()
+            self.ready.cancel()
+        self._stop.set()
+
+
+async def _wait_owners(owners: list[_ServerOwner]) -> None:
+    results = await asyncio.gather(
+        *(owner.task for owner in owners), return_exceptions=True
+    )
+    for owner, result in zip(owners, results):
+        if isinstance(result, Exception):
+            log.warning("MCP close failed for %s: %s", owner.key, result)
+
+
 @dataclass
 class McpPool:
     """Pool of MCP server handles with on-demand spawn support.
@@ -506,9 +643,12 @@ class McpPool:
     caller's :class:`AsyncExitStack` owns all spawned subprocesses, so
     every handle is torn down when the conversation finishes.
 
-    The per-server ``_spawn_locks`` use a double-checked-locking pattern:
-    two concurrent ``ensure_spawned("mem0")`` calls block on the same lock
-    and only one ``_spawn_one`` call actually runs.
+    With owner tasks (``MCP_OWNER_TASKS``, default on) each server lives in a
+    ``_ServerOwner`` task; concurrent ``ensure_spawned`` calls for one key
+    share that owner, and the caller's stack gets one callback that stops all
+    owners and waits until each has unwound in its own task. With owner tasks
+    off, the per-server ``_spawn_locks`` use a double-checked-locking pattern
+    and the servers' contexts are entered into the caller's stack directly.
     """
 
     stack: AsyncExitStack
@@ -516,6 +656,14 @@ class McpPool:
     handles: dict[str, McpServerHandle] = field(default_factory=dict)
     _spawn_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     process_observer: ProcessObserver | None = None
+    _owners: dict[str, _ServerOwner] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _owner_list: list[_ServerOwner] = field(
+        default_factory=list, init=False, repr=False
+    )
+    _close_registered: bool = field(default=False, init=False, repr=False)
+    _closing: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         # Snapshot the persistent override at pool construction. A command that
@@ -524,20 +672,85 @@ class McpPool:
 
         self.available_configs = filter_enabled_mcp_configs(self.available_configs)
 
-    async def ensure_spawned(self, name: str) -> McpServerHandle:
-        """Return an existing handle or lazy-spawn the configured server."""
+    def _config_for(self, name: str) -> dict:
+        cfg = self.available_configs.get(name)
+        if cfg is None:
+            raise KeyError(
+                f"MCP server '{name}' not configured "
+                f"(available: {list(self.available_configs)})"
+            )
+        return cfg
+
+    async def ensure_spawned(
+        self, name: str, *, reason: str = "lazy"
+    ) -> McpServerHandle:
+        """Return an existing handle or spawn the configured server.
+
+        ``reason`` ("eager" / "lazy") only labels the spawn log line. A
+        startup failure (including the startup timeout) is raised as a
+        ``RuntimeError`` that names the server, so the tool loop reports a
+        server that did not start rather than a slow tool.
+        """
         if name in self.handles:
-            return self.handles[name]
+            owner = self._owners.get(name)
+            if owner is None or not owner.failed:
+                return self.handles[name]
+            # Its owner ended after the server was ready: never hand out the
+            # dead session again; the next call spawns a fresh one.
+            log.warning("MCP server %s stopped during the turn; spawning it again", name)
+            del self.handles[name]
+        if not owner_tasks_enabled():
+            return await self._ensure_spawned_inline(name, reason)
+        owner = self._owners.get(name)
+        if owner is None or owner.failed:
+            owner = self._start_owner(name, reason)
+        # shield: a cancelled waiter must not cancel the spawn other waiters
+        # share. The pool's close callback stops an unfinished spawn.
+        try:
+            handle = await asyncio.shield(owner.ready)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if owner.ready.cancelled() and current is not None and not current.cancelling():
+                # The spawn was stopped (pool closing), not this waiter.
+                raise RuntimeError(f"MCP server '{name}' spawn was stopped") from None
+            raise
+        except Exception as exc:
+            # Server name and error type only: the original message can carry
+            # the child's command line. The detail is in the owner's log line.
+            raise RuntimeError(
+                f"MCP server '{name}' failed to start ({type(exc).__name__})"
+            ) from exc
+        return self.handles.setdefault(name, handle)
+
+    def _start_owner(self, name: str, reason: str) -> _ServerOwner:
+        if self._closing:
+            raise RuntimeError(f"MCP pool is closing; not spawning '{name}'")
+        cfg = self._config_for(name)
+        if not self._close_registered:
+            self.stack.push_async_callback(self._close_owners)
+            self._close_registered = True
+        owner = _ServerOwner(
+            name, cfg, reason=reason, process_observer=self.process_observer
+        )
+        self._owners[name] = owner
+        self._owner_list.append(owner)
+        return owner
+
+    async def _close_owners(self) -> None:
+        """Stop every owner and wait until each has unwound in its own task."""
+        self._closing = True
+        owners = list(self._owner_list)
+        for owner in owners:
+            owner.request_stop()
+        await await_cleanup_task(_wait_owners(owners), name="mcp-pool-close")
+
+    async def _ensure_spawned_inline(self, name: str, reason: str) -> McpServerHandle:
         lock = self._spawn_locks.setdefault(name, asyncio.Lock())
         async with lock:
             if name in self.handles:  # double-checked locking
                 return self.handles[name]
-            cfg = self.available_configs.get(name)
-            if cfg is None:
-                raise KeyError(
-                    f"MCP server '{name}' not configured "
-                    f"(available: {list(self.available_configs)})"
-                )
+            cfg = self._config_for(name)
+            started = time.monotonic()
             if self.process_observer is None:
                 handle = await _spawn_one(self.stack, name, cfg)
             else:
@@ -547,26 +760,54 @@ class McpPool:
                     cfg,
                     process_observer=self.process_observer,
                 )
-            log.info(
-                "MCP spawned (lazy): %s (%d tools)",
-                name,
-                len(handle.tools),
-            )
+            _log_spawned(reason, name, handle, started)
             self.handles[name] = handle
             return handle
 
     async def spawn_eager(self, names: list[str]) -> None:
         """Warmup: spawn the listed servers up-front. Failures are non-fatal."""
-        for n in names:
-            try:
-                await self.ensure_spawned(n)
-            except Exception as exc:
-                log.error("MCP spawn (eager) failed for %s: %s", n, exc)
+        if not owner_tasks_enabled():
+            for n in names:
+                try:
+                    await self.ensure_spawned(n, reason="eager")
+                except Exception as exc:
+                    log.error("MCP spawn (eager) failed for %s: %s", n, exc)
+            return
+        before = list(self.handles)
+        results = await asyncio.gather(
+            *(self.ensure_spawned(n, reason="eager") for n in names),
+            return_exceptions=True,
+        )
+        for n, result in zip(names, results):
+            if isinstance(result, Exception):
+                log.error("MCP spawn (eager) failed for %s: %s", n, result)
+            elif isinstance(result, BaseException):
+                raise result
+        # Handles are published in completion order; restore the order a
+        # sequential warmup would give, because live tools are advertised in
+        # handle order and that order is part of the cached prompt prefix.
+        order = before + [n for n in names if n not in before]
+        ordered = {k: self.handles[k] for k in order if k in self.handles}
+        ordered.update(self.handles)
+        self.handles.clear()
+        self.handles.update(ordered)
 
     async def call_tool(self, qualified_name: str, args: dict) -> str:
         """Dispatch ``mcp__server__tool``; lazy-spawn the server if needed."""
         server, tool_name = _parse_qualified_tool_name(qualified_name)
         handle = await self.ensure_spawned(server)
+        if (
+            lazy_static_spawn_enabled()
+            and handle.tools
+            and handle.tools_complete
+            and tool_name not in {getattr(t, "name", None) for t in handle.tools}
+        ):
+            # The model saw this tool in a static schema the live server no
+            # longer lists (stale dump). Fail as an ordinary tool error.
+            raise LookupError(
+                f"MCP server '{server}' has no tool '{tool_name}' "
+                "(the advertised schema is out of date)"
+            )
         return await _dispatch_tool_call(handle, tool_name, args)
 
 
