@@ -47,6 +47,8 @@ import asyncio
 import functools
 import json
 import logging
+import math
+import os
 import re
 import time
 import weakref
@@ -149,6 +151,28 @@ def compact_threshold_tokens() -> int:
     return max(_COMPACT_FLOOR_TOKENS, min(win - reserved_summary - buffer, win - 1000))
 
 
+_hard_pct_warned: set[tuple[int, int]] = set()
+
+
+def _hard_pct_from_env() -> float | None:
+    """PROACTIVE_COMPACT_HARD_PCT as a percent in (0, 100], else None (unset).
+
+    Non-numeric, non-finite ("inf", "nan", "1e999") and out-of-range values
+    count as unset: an infinite percent would overflow ``int()`` inside the
+    tool loop, and a ceiling above the window would remove the circuit breaker.
+    """
+    raw = os.environ.get("PROACTIVE_COMPACT_HARD_PCT", "").strip()
+    if not raw:
+        return None
+    try:
+        pct = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(pct) or not 0 < pct <= 100:
+        return None
+    return pct
+
+
 def proactive_hard_threshold_tokens() -> int:
     """Emergency in-loop compaction ceiling (ADR-0037 Phase 3).
 
@@ -157,8 +181,29 @@ def proactive_hard_threshold_tokens() -> int:
     the in-loop mid-turn fold only fires as a last-resort circuit breaker when
     a single turn balloons toward the window ceiling (e.g. a giant tool_result)
     before it can reach a boundary — the overflow/crash case the external
-    review said must NOT be removed. Percent via PROACTIVE_COMPACT_HARD_PCT.
+    review said must NOT be removed. Percent via PROACTIVE_COMPACT_HARD_PCT,
+    honoured only when that variable is set in the environment.
     """
+    # ADR-0078: an explicitly set PROACTIVE_COMPACT_HARD_PCT decouples the
+    # in-loop fold from the boundary trigger, so a lowered
+    # HISTORY_COMPACT_PCT_OVERRIDE (smaller context) does not also make the
+    # blocking mid-turn summary fire inside tool-heavy turns. Read from the
+    # environment, not config: the config default (97) differs from today's
+    # delegated value, and an unset variable must keep exactly that value.
+    pct = _hard_pct_from_env()
+    if pct is not None:
+        hard = max(
+            _COMPACT_FLOOR_TOKENS, int(effective_context_window() * pct / 100.0),
+        )
+        boundary = compact_threshold_tokens()
+        if hard < boundary and (hard, boundary) not in _hard_pct_warned:
+            _hard_pct_warned.add((hard, boundary))
+            log.warning(
+                "PROACTIVE_COMPACT_HARD_PCT=%s puts the in-loop fold (%d tokens) "
+                "below boundary compaction (%d): mid-turn summaries fire first",
+                pct, hard, boundary,
+            )
+        return hard
     # free-code parity: the CLI uses ONE threshold for both the boundary check
     # and the per-turn in-loop check (autoCompactIfNeeded). Delegate so the
     # in-loop fold fires at the same point as boundary compaction. The

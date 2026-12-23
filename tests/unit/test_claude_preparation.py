@@ -20,9 +20,10 @@ async def test_selection_and_history_read_overlap(monkeypatch):
         await release.wait()
         return {"docs": {"command": "test"}}
 
-    async def read_in_thread(func, channel_id):
+    async def read_in_thread(func, channel_id, caller_id):
         assert func is entry.load_api_replay_channel
         assert channel_id == 10
+        assert caller_id == 20  # ADR-0078: stored sent turns are per caller
         replay_started.set()
         await release.wait()
         return expected
@@ -111,9 +112,9 @@ async def test_concurrent_channels_keep_their_own_preparation(monkeypatch):
         await asyncio.sleep(0)
         return {text: {"user_id": user_id}}
 
-    async def read_in_thread(func, channel_id):
+    async def read_in_thread(func, channel_id, caller_id):
         await asyncio.sleep(0)
-        return ([{"role": "user", "content": str(channel_id)}], "", "")
+        return ([{"role": "user", "content": f"{channel_id}:{caller_id}"}], "", "")
 
     monkeypatch.setattr(entry, "select_mcp_servers", select)
     monkeypatch.setattr(entry.asyncio, "to_thread", read_in_thread)
@@ -122,6 +123,6 @@ async def test_concurrent_channels_keep_their_own_preparation(monkeypatch):
         entry._prepare_mcp_and_replay("two", 20, 2),
     )
     assert results == [
-        ({"one": {"user_id": 1}}, ([{"role": "user", "content": "10"}], "", "")),
-        ({"two": {"user_id": 2}}, ([{"role": "user", "content": "20"}], "", "")),
+        ({"one": {"user_id": 1}}, ([{"role": "user", "content": "10:1"}], "", "")),
+        ({"two": {"user_id": 2}}, ([{"role": "user", "content": "20:2"}], "", "")),
     ]
