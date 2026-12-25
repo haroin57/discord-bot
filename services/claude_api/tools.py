@@ -1428,6 +1428,10 @@ def builtin_tools_for_api(restricted: bool) -> list[dict]:
 
 
 async def execute_builtin_tool(name: str, args: dict, ctx: ToolContext) -> str:
+    if name == "OpsTask" and not ctx.restricted:
+        # Advertised per user by tool_catalog, so it is not in BUILTIN_TOOLS.
+        from services.ops_agent import run_tool
+        return await run_tool(args, channel_id=ctx.channel_id)
     td = BUILTIN_TOOLS.get(name)
     if td is None:
         canonical = BUILTIN_TOOL_ALIASES.get(name)

@@ -1,0 +1,30 @@
+[Unit]
+Description=Owner-only work agent for the Kanae Discord bot (Claude Code with sudo)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# ubuntu has passwordless sudo here; NoNewPrivileges is deliberately not set.
+# Who may start work is decided by the owner check in runner.py.
+User=ubuntu
+Group=ubuntu
+EnvironmentFile=/etc/kanae-ops/ops.env
+Environment=HOME=/home/ubuntu LANG=C.UTF-8 TZ=Asia/Tokyo
+ExecStart=/usr/bin/python3 -I /opt/kanae-ops/runner.py
+RuntimeDirectory=kanae-ops
+RuntimeDirectoryMode=0700
+StateDirectory=kanae-ops
+StateDirectoryMode=0700
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+SyslogIdentifier=kanae-ops
+# Shared host: this must die before Minecraft (500) and the bots do.
+MemoryMax=1500M
+OOMScoreAdjust=700
+Nice=5
+TasksMax=400
+
+[Install]
+WantedBy=multi-user.target

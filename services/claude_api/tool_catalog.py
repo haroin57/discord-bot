@@ -36,6 +36,7 @@ from services.claude_api.mcp_client import (
     mcp_tools_to_anthropic,
     static_mcp_tools_to_anthropic,
 )
+from services import ops_agent
 from services.claude_api.tools import builtin_tools_for_api
 from services.mcp_control import filter_enabled_mcp_keys
 
@@ -147,6 +148,8 @@ def build_advertised_tools(
     """
     if restricted:
         return []
+    ops_tool = ops_agent.tool_for(user_id)
+    ops_tools = [ops_tool] if ops_tool is not None else []
 
     if not tool_search_enabled:
         if lazy_static_keys:
@@ -164,6 +167,7 @@ def build_advertised_tools(
             mcp_tools = mcp_tools_to_anthropic(live_handles)
         out = (
             builtin_tools_for_api(restricted=False)
+            + ops_tools
             + static_mcp_tools_to_anthropic(always_keys)
             + mcp_tools
         )
@@ -180,6 +184,7 @@ def build_advertised_tools(
     if ADVISOR_ENABLED:
         tools.append(advisor_tool())
     tools += builtin_tools_for_api(restricted=False)
+    tools += ops_tools
     if agent_tool_schema is not None:
         tools.append(agent_tool_schema)
 

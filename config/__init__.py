@@ -1946,6 +1946,14 @@ if _minecraft_call_token:
     }
 
 
+# OpsTask (ADR-0080): sudo つきの作業係を呼べる人。ここは道具を見せる相手を決めるだけで、
+# 本人確認は作業係（infra/kanae-ops）が Discord に問い合わせて行う。
+KANAE_OPS_ALLOWED_USER_IDS: set[int] = {
+    int(_s) for _s in map(str.strip, os.environ.get("KANAE_OPS_ALLOWED_USER_IDS", "").split(","))
+    if _s.isdigit()
+} or set(NATURE_REMO_ALLOWED_USER_IDS)
+
+
 # MAIL tier — agentic-inbox (haroin の Cloudflare Workers メールサーバ) MCP。
 # Cloudflare Access Service Token 認証の streamable HTTP (remote)。ツールに
 # sendReply / sendEmail の送信系が含まれるため、IOT と同じ個人ゲート方式:
