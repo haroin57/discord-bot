@@ -29,7 +29,7 @@ def _stub_server_tiers():
     docs = {"docs": {"command": "docs-cmd"}}
     realestate = {"realestate": {"command": "realestate-cmd"}}
     union = {**base, **web, **heavy, **memory, **paper, **docs, **realestate}
-    with patch.multiple(
+    with patch("config.HOST_TOOLS_ALLOWED_USER_IDS", {_ADMIN_ID}), patch.multiple(
         mcp_selector,
         MCP_SERVERS_BASE=base,
         MCP_SERVERS_WEB=web,
@@ -61,7 +61,7 @@ def test_web_trigger_picks_web():
 
 
 def test_heavy_trigger_picks_playwright():
-    out = mcp_selector.pick_mcp_servers("playwright で screenshot 撮って")
+    out = mcp_selector.pick_mcp_servers("playwright で screenshot 撮って", user_id=_ADMIN_ID)
     assert "heavy" in out
 
 
@@ -110,13 +110,13 @@ def test_docs_trigger_picks_context7():
 
 
 def test_multiple_triggers_compose():
-    out = mcp_selector.pick_mcp_servers("playwright で github.com/ のドキュメント開いて")
+    out = mcp_selector.pick_mcp_servers("playwright で github.com/ のドキュメント開いて", user_id=_ADMIN_ID)
     assert "heavy" in out
     assert "docs" in out
 
 
 def test_case_insensitive_match():
-    out = mcp_selector.pick_mcp_servers("BROWSE the site")
+    out = mcp_selector.pick_mcp_servers("BROWSE the site", user_id=_ADMIN_ID)
     assert "heavy" in out
 
 

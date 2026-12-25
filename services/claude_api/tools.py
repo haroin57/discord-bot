@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from services.host_tools import DENIED as HOST_TOOLS_DENIED, HOST_TOOLS
 from services.claude_api.subprocess_runner import (
     SubprocessDeadlineExceeded,
     build_allowlisted_env,
@@ -132,6 +133,8 @@ class ToolContext:
     cwd: str
     restricted: bool
     channel_id: int
+    # Whether the speaker may use services.host_tools.HOST_TOOLS (ADR-0081).
+    host_tools: bool = False
     # In-memory todo list for the current agent loop. Scoped to one
     # call_with_tools invocation (entry.py builds a fresh ToolContext per
     # request). TodoWrite replaces the list whole; the model reads the
@@ -1385,11 +1388,12 @@ BUILTIN_TOOL_ALIASES = {
 }
 
 
-def builtin_tools_for_api(restricted: bool) -> list[dict]:
+def builtin_tools_for_api(restricted: bool, *, host_tools: bool = False) -> list[dict]:
     """Return the tools-API schema list for the requested permission level.
 
     Restricted mode currently advertises NO built-in tools (the policy
     gate would deny them anyway; advertising them just wastes context).
+    Tools that reach the host are listed only with ``host_tools`` (ADR-0081).
     Aliases (BUILTIN_TOOL_ALIASES) are deliberately NOT exposed here so
     the model only sees one canonical name per tool.
     """
@@ -1397,7 +1401,7 @@ def builtin_tools_for_api(restricted: bool) -> list[dict]:
         return []
     from config import DELIB_SCRATCHPAD_ENABLED, SECOND_OPINION_ENABLED
 
-    skip: set[str] = set()
+    skip: set[str] = set() if host_tools else set(HOST_TOOLS)
     # フラグ OFF の tool は広告しない（tools 配列は prompt cache prefix なので、
     # tier ではなくフラグ単位で安定させる — 有効化時の 1 回だけ cache miss）。
     if not DELIB_SCRATCHPAD_ENABLED:
@@ -1440,6 +1444,11 @@ async def execute_builtin_tool(name: str, args: dict, ctx: ToolContext) -> str:
             td = BUILTIN_TOOLS.get(canonical)
     if td is None:
         raise KeyError(f"unknown builtin tool: {name}")
+    if td.name in HOST_TOOLS and not ctx.host_tools:
+        # Checked after alias resolution: replayed history can make the model
+        # call a tool that this speaker was not offered.
+        log.warning("host tool refused: %s ch=%s", td.name, ctx.channel_id)
+        raise PermissionError(HOST_TOOLS_DENIED)
     return await td.handler(args, ctx)
 
 

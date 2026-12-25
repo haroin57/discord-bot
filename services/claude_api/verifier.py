@@ -126,6 +126,7 @@ async def verify_draft(
         vctx = ToolContext(
             cwd=evidence_root or "/nonexistent-evidence-dir",
             restricted=True, channel_id=channel_id,
+            host_tools=True,  # evidence_root の中だけ読める
         )
 
         async def _exec(name: str, args: dict) -> str:

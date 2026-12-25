@@ -106,12 +106,14 @@ class TestPickMcpServers:
         result = pick_mcp_servers("トレンド教えて")
         assert "x-scraper" in result
 
-    def test_heavy_trigger_browse(self):
-        result = pick_mcp_servers("ブラウズして")
+    def test_heavy_trigger_browse(self, monkeypatch):
+        monkeypatch.setattr("config.HOST_TOOLS_ALLOWED_USER_IDS", {1})
+        result = pick_mcp_servers("ブラウズして", user_id=1)
         assert "playwright" in result
 
-    def test_heavy_trigger_screenshot(self):
-        result = pick_mcp_servers("スクリーンショットを取って")
+    def test_heavy_trigger_screenshot(self, monkeypatch):
+        monkeypatch.setattr("config.HOST_TOOLS_ALLOWED_USER_IDS", {1})
+        result = pick_mcp_servers("スクリーンショットを取って", user_id=1)
         assert "playwright" in result
 
     def test_memory_trigger_remember(self):
@@ -154,8 +156,9 @@ class TestPickMcpServers:
         result = pick_mcp_servers(None)
         assert result == {}
 
-    def test_multiple_triggers(self):
-        result = pick_mcp_servers("検索してスクリーンショットも")
+    def test_multiple_triggers(self, monkeypatch):
+        monkeypatch.setattr("config.HOST_TOOLS_ALLOWED_USER_IDS", {1})
+        result = pick_mcp_servers("検索してスクリーンショットも", user_id=1)
         assert "x-scraper" in result
         assert "playwright" in result
 

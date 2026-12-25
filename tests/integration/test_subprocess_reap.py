@@ -93,7 +93,7 @@ def fake_rg(tmp_path, monkeypatch) -> Path:
 
 
 def _grep_ctx(tmp_path: Path) -> ToolContext:
-    return ToolContext(cwd=str(tmp_path), restricted=False, channel_id=0)
+    return ToolContext(cwd=str(tmp_path), restricted=False, channel_id=0, host_tools=True)
 
 
 async def test_grep_timeout_reaps_rg_process_group(

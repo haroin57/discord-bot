@@ -30,6 +30,7 @@ from config import (
 )
 from utils.atomic_write import atomic_write_json
 from utils.cache import TTLLRUCache
+from services import host_tools
 from services.mcp_control import filter_enabled_mcp_configs
 
 log = logging.getLogger(__name__)
@@ -162,7 +163,7 @@ async def _ensure_index() -> bool:
 def _server_allowed(key: str, user_id: int | None) -> bool:
     if key in _KEYWORD_ONLY_SERVERS:
         return False
-    return True
+    return host_tools.server_allowed(key, user_id)
 
 
 def _cosine_scores(qvec: list[float]) -> list[tuple[str, float]]:

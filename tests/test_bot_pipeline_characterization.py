@@ -863,6 +863,7 @@ async def test_nonstream_archive_failure_after_send_keeps_delivery_receipt(tmp_p
             message=SimpleNamespace(
                 channel=SimpleNamespace(id=7),
                 id=70,
+                author=SimpleNamespace(id=5),
                 reply=AsyncMock(),
             ),
             bot_user=SimpleNamespace(id=1),

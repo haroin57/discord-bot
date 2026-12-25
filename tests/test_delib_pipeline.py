@@ -261,11 +261,11 @@ class TestScratchpad:
         from services.claude_api.tools import builtin_tools_for_api
         monkeypatch.setattr(config, "DELIB_SCRATCHPAD_ENABLED", False)
         monkeypatch.setattr(config, "SECOND_OPINION_ENABLED", False)
-        names = {t["name"] for t in builtin_tools_for_api(restricted=False)}
+        names = {t["name"] for t in builtin_tools_for_api(restricted=False, host_tools=True)}
         assert "Scratchpad" not in names and "SecondOpinion" not in names
         monkeypatch.setattr(config, "DELIB_SCRATCHPAD_ENABLED", True)
         monkeypatch.setattr(config, "SECOND_OPINION_ENABLED", True)
-        names = {t["name"] for t in builtin_tools_for_api(restricted=False)}
+        names = {t["name"] for t in builtin_tools_for_api(restricted=False, host_tools=True)}
         assert "Scratchpad" in names and "SecondOpinion" in names
 
 

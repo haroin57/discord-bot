@@ -341,6 +341,7 @@ async def test_long_tool_backed_chat_judge_appends_caveat_without_revision(monke
 
 @pytest.mark.asyncio
 async def test_entry_records_failure_and_revision_turn_without_streaming_drafts(monkeypatch):
+    monkeypatch.setattr('config.HOST_TOOLS_ALLOWED_USER_IDS', {20})
     monkeypatch.setenv('BOT_AUX_LLM_PROVIDER', 'codex')
     monkeypatch.setattr(entry, 'CODEX_APP_SERVER_ENABLED', True)
     monkeypatch.setattr(entry, 'append_jsonl', lambda *_args, **_kwargs: None)

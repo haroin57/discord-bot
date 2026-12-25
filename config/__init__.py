@@ -1953,6 +1953,13 @@ KANAE_OPS_ALLOWED_USER_IDS: set[int] = {
     if _s.isdigit()
 } or set(NATURE_REMO_ALLOWED_USER_IDS)
 
+# シェルやファイルの読み書きなど、このサーバーに直接触れる道具を使える人（ADR-0081）。
+# bot は root になれるユーザーで動くので、admin 全員には渡さない。両方空なら誰も使えない。
+HOST_TOOLS_ALLOWED_USER_IDS: set[int] = {
+    int(_s) for _s in map(str.strip, os.environ.get("HOST_TOOLS_ALLOWED_USER_IDS", "").split(","))
+    if _s.isdigit()
+} or set(NATURE_REMO_ALLOWED_USER_IDS)
+
 
 # MAIL tier — agentic-inbox (haroin の Cloudflare Workers メールサーバ) MCP。
 # Cloudflare Access Service Token 認証の streamable HTTP (remote)。ツールに

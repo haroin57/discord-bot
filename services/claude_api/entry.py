@@ -67,6 +67,7 @@ from services.claude_api.microcompact import (
     microcompact_tool_results,
     select_microcompact,
 )
+from services import host_tools
 from services.mcp_selector import (
     get_mcp_servers_by_keys,
     select_mcp_servers,
@@ -657,6 +658,12 @@ async def call_with_tools(
             chosen_mcp_cfg, resumable = _resolve_session(
                 sessions, channel_id, chosen_mcp_keys, user_id
             )
+            # A resumed session brings back servers chosen before the per-user
+            # gate changed, so check them again (ADR-0081).
+            chosen_mcp_cfg = {
+                key: cfg for key, cfg in chosen_mcp_cfg.items()
+                if host_tools.server_allowed(key, user_id)
+            }
             chosen_mcp_keys = set(chosen_mcp_cfg.keys())
 
         # 4. Build the user message with optional inlined images.
@@ -776,7 +783,10 @@ async def call_with_tools(
             make_can_use_tool(restricted=restricted),
             restricted=restricted,
         )
-        tool_ctx = ToolContext(cwd=cwd, restricted=restricted, channel_id=channel_id)
+        tool_ctx = ToolContext(
+            cwd=cwd, restricted=restricted, channel_id=channel_id,
+            host_tools=not restricted and host_tools.allowed(user_id),
+        )
 
         # 熟考 P1: tool 呼び出し台帳（観測層）。restricted には作らない。
         evidence = (

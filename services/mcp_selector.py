@@ -36,6 +36,7 @@ from config import (
     MCP_SERVERS_WEB,
     NATURE_REMO_ALLOWED_USER_IDS,
 )
+from services import host_tools
 from services.mcp_control import filter_enabled_mcp_configs
 
 __all__ = [
@@ -195,7 +196,7 @@ def pick_mcp_servers(raw_user_text: str, user_id: int | None = None) -> dict:
         servers.update(
             {k: v for k, v in MCP_SERVERS_WEB.items() if k != _MAPS_SERVER_KEY}
         )
-    if any(kw in text for kw in _HEAVY_TRIGGERS):
+    if host_tools.allowed(user_id) and any(kw in text for kw in _HEAVY_TRIGGERS):
         servers.update(MCP_SERVERS_HEAVY)
     if any(kw in text for kw in _MEMORY_TRIGGERS):
         servers.update(MCP_SERVERS_MEMORY)
