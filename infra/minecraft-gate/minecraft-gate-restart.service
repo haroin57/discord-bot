@@ -1,0 +1,8 @@
+[Unit]
+Description=Restart Minecraft on request of the gate
+
+[Service]
+Type=oneshot
+# The flag carries no data, so the gate can ask for this one action only.
+ExecStartPre=/usr/bin/rm -f /run/minecraft-gate/restart
+ExecStart=/usr/bin/systemctl restart minecraft.service

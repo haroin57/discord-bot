@@ -1,0 +1,8 @@
+[Unit]
+Description=Restart Minecraft when the gate asks for it
+
+[Path]
+PathExists=/run/minecraft-gate/restart
+
+[Install]
+WantedBy=multi-user.target

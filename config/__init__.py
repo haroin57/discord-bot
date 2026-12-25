@@ -1917,6 +1917,35 @@ MCP_SERVERS_ALARM: dict = {
 }
 
 
+# MINECRAFT tier — マイクラサーバーの操作 (ADR-0079)。許可する操作の範囲は
+# infra/minecraft-gate/gate.py が決める。bot は sudo もサーバーのフォルダも触らない。
+#
+# 認可: kanae-alarm と同じ個人ゲート。空なら NATURE_REMO_ALLOWED_USER_IDS を継承し、
+# 両方空なら誰も使えない。MINECRAFT_GATE_APPROVE_TOKEN は bot 本体だけが読むので、
+# ここ（モデルが呼ぶツール側の env）には渡さない。
+_raw_minecraft_ids = os.environ.get("MINECRAFT_ALLOWED_USER_IDS", "")
+MINECRAFT_ALLOWED_USER_IDS: set[int] = {
+    int(_s) for _s in map(str.strip, _raw_minecraft_ids.split(",")) if _s.isdigit()
+}
+if not MINECRAFT_ALLOWED_USER_IDS:
+    MINECRAFT_ALLOWED_USER_IDS = set(NATURE_REMO_ALLOWED_USER_IDS)
+
+MINECRAFT_GATE_SOCKET = os.environ.get(
+    "MINECRAFT_GATE_SOCKET", "/run/minecraft-gate/gate.sock"
+)
+_minecraft_call_token = os.environ.get("MINECRAFT_GATE_CALL_TOKEN", "")
+MCP_SERVERS_MINECRAFT: dict = {}
+if _minecraft_call_token:
+    MCP_SERVERS_MINECRAFT["minecraft"] = {
+        "command": sys.executable,
+        "args": [os.path.join(BOT_DIR, "mcp_minecraft_server.py")],
+        "env": {
+            "MINECRAFT_GATE_SOCKET": MINECRAFT_GATE_SOCKET,
+            "MINECRAFT_GATE_CALL_TOKEN": _minecraft_call_token,
+        },
+    }
+
+
 # MAIL tier — agentic-inbox (haroin の Cloudflare Workers メールサーバ) MCP。
 # Cloudflare Access Service Token 認証の streamable HTTP (remote)。ツールに
 # sendReply / sendEmail の送信系が含まれるため、IOT と同じ個人ゲート方式:
@@ -1963,7 +1992,7 @@ from services.offload.mcp_config import apply_remote_overrides as _apply_mcp_rem
 _apply_mcp_remote(
     [MCP_SERVERS_BASE, MCP_SERVERS_WEB, MCP_SERVERS_HEAVY, MCP_SERVERS_MEMORY,
      MCP_SERVERS_PAPER, MCP_SERVERS_DOCS, MCP_SERVERS_REALESTATE, MCP_SERVERS_IOT,
-     MCP_SERVERS_ALARM, MCP_SERVERS_MAIL, MCP_SERVERS_INSHI],
+     MCP_SERVERS_ALARM, MCP_SERVERS_MINECRAFT, MCP_SERVERS_MAIL, MCP_SERVERS_INSHI],
     os.environ.get("MCP_REMOTE_SERVERS", ""),
     os.environ,
     optional={"tavily": MCP_SERVERS_WEB, "brave-search": MCP_SERVERS_WEB,
@@ -1979,6 +2008,7 @@ MCP_SERVERS: dict = {
     **MCP_SERVERS_REALESTATE,
     **MCP_SERVERS_IOT,
     **MCP_SERVERS_ALARM,
+    **MCP_SERVERS_MINECRAFT,
     **MCP_SERVERS_MAIL,
     **MCP_SERVERS_INSHI,
 }

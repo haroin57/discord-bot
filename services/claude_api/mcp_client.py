@@ -673,7 +673,7 @@ _DEFAULT_PERSIST_KEYS = (
 # the rest are gated per user.
 _NEVER_PERSIST_KEYS = frozenset({
     "mem0", "playwright", "realestate", "nature-remo", "kanae-alarm",
-    "agentic-inbox", "github", "inshi-vault",
+    "agentic-inbox", "github", "inshi-vault", "minecraft",
 })
 _KEPT_PING_TIMEOUT_S = 2.0
 _MEMORY_HIGH_FRACTION = 0.75

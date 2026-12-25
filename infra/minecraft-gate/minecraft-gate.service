@@ -1,0 +1,43 @@
+[Unit]
+Description=Minecraft control gate for the Discord bot (unix socket)
+After=network.target
+
+[Service]
+Type=simple
+User=minecraft
+# The socket is 0660 minecraft:ubuntu; the bot runs as ubuntu.
+Group=ubuntu
+SupplementaryGroups=minecraft systemd-journal
+EnvironmentFile=/etc/minecraft-gate/gate.env
+ExecStart=/usr/bin/python3 -I /opt/minecraft/botgate/gate.py
+RuntimeDirectory=minecraft-gate
+RuntimeDirectoryMode=0750
+StateDirectory=minecraft-gate
+StateDirectoryMode=0700
+Restart=always
+RestartSec=5
+SyslogIdentifier=minecraft-gate
+MemoryMax=100M
+TasksMax=40
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/opt/minecraft/server
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

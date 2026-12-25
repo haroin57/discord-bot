@@ -1056,6 +1056,12 @@ async def on_message(message: discord.Message):
     prompt = raw_user_text
 
     if caller_is_admin:
+        # ADR-0079: the owner's "実行 <code>" is handled here, never by the model.
+        from services.minecraft_gate import handle_approval
+        approval = await handle_approval(raw_user_text, message.author.id)
+        if approval is not None:
+            await message.channel.send(approval, allowed_mentions=discord.AllowedMentions.none())
+            return
         from services.memory_policy import handle_control
         private = is_dm
         control = await handle_control(raw_user_text, str(message.author.id),
