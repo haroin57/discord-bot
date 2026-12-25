@@ -8,6 +8,12 @@ from services.codex_app_server import entry
 from services.codex_app_server.session import CodexTurnResult
 
 
+@pytest.fixture(autouse=True)
+def _owner_speaks(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Only the owner gets a Codex thread with host access (ADR-0081).
+    monkeypatch.setattr("config.HOST_TOOLS_ALLOWED_USER_IDS", {20})
+
+
 def _result() -> CodexTurnResult:
     return CodexTurnResult(
         final_text="answer",

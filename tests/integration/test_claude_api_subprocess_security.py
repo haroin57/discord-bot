@@ -388,7 +388,7 @@ print(os.getpgrp(), flush=True)
 os._exit(0)
 """
     command = f"{shlex.quote(sys.executable)} -c {shlex.quote(child_code)}"
-    context = ToolContext(cwd=str(tmp_path), restricted=False, channel_id=1)
+    context = ToolContext(cwd=str(tmp_path), restricted=False, channel_id=1, host_tools=True)
     spawned_pgid = None
     original_spawn = tools.asyncio.create_subprocess_exec
 

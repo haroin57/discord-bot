@@ -27,6 +27,7 @@ from discord import app_commands
 
 from bot_commands._deps import CommandDeps
 from bot_commands.state import state_from_deps
+from services import host_tools
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +88,12 @@ async def _run(
 
     if not deps.is_admin(interaction.user):
         await interaction.response.send_message("admin only", ephemeral=True)
+        return
+    if not host_tools.allowed(interaction.user.id):
+        # These commands expand shell snippets before any tool gate runs.
+        await interaction.response.send_message(
+            "このコマンドは所有者だけが使えます", ephemeral=True
+        )
         return
     channel_id = interaction.channel_id
     if channel_id is None:

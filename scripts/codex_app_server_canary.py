@@ -58,7 +58,9 @@ async def _run(
         CODEX_APP_SERVER_CWD,
         CODEX_APP_SERVER_DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX,
         HISTORY_DIR,
+        HOST_TOOLS_ALLOWED_USER_IDS,
     )
+    HOST_TOOLS_ALLOWED_USER_IDS.add(CANARY_USER_ID)  # this process only
     from services.claude_api.ask_bridge import set_ask_handler
     from services.codex_app_server.manager import (
         close_all_codex_sessions,

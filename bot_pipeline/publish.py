@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 import discord
 
+from services import host_tools
 from utils.markdown_parser import MathSegment, TableSegment, TextSegment
 from utils.math_presentation import PresentationBlockKind, PresentationKind
 
@@ -384,8 +385,12 @@ async def publish_response(
     attach_files: list[discord.File] = []
     outbound_image_paths: list[str] = []
     if caller_is_admin:
-        response_text = deps.normalize_image_filenames(response_text)
-        for image_path in deps.extract_image_paths(response_text, admin=True):
+        # Only the owner may have files from all over the host attached; the
+        # other admins get images from the render/attachment dirs (ADR-0081).
+        host_files = host_tools.allowed(message.author.id)
+        if host_files:
+            response_text = deps.normalize_image_filenames(response_text)
+        for image_path in deps.extract_image_paths(response_text, admin=host_files):
             if deps.is_attach_ignored(image_path):
                 continue
             try:
@@ -401,7 +406,7 @@ async def publish_response(
                 )
             except Exception as exc:
                 log.warning("Failed to attach image %s: %s", image_path, exc)
-        for file_path in deps.extract_file_paths(response_text):
+        for file_path in deps.extract_file_paths(response_text) if host_files else ():
             if deps.is_attach_ignored(file_path):
                 continue
             try:

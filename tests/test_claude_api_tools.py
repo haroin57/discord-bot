@@ -128,7 +128,7 @@ def _active_bash_cleanup_tasks():
 @pytest.fixture
 def tmpdir_ctx():
     with tempfile.TemporaryDirectory() as tmp:
-        yield ToolContext(cwd=tmp, restricted=False, channel_id=1)
+        yield ToolContext(cwd=tmp, restricted=False, channel_id=1, host_tools=True)
 
 
 @pytest.fixture
@@ -139,7 +139,7 @@ def tmpdir_ctx_restricted():
     # not via the admin (restricted=False) fixture which drops the jail by
     # design (e.g. an admin reading ~/manga).
     with tempfile.TemporaryDirectory() as tmp:
-        yield ToolContext(cwd=tmp, restricted=True, channel_id=1)
+        yield ToolContext(cwd=tmp, restricted=True, channel_id=1, host_tools=True)
 
 
 class TestResolveUnder:
@@ -540,12 +540,12 @@ class TestRegistry:
 
         monkeypatch.setattr(config, "DELIB_SCRATCHPAD_ENABLED", False)
         monkeypatch.setattr(config, "SECOND_OPINION_ENABLED", False)
-        out = builtin_tools_for_api(restricted=False)
+        out = builtin_tools_for_api(restricted=False, host_tools=True)
         names = {t["name"] for t in out}
         flag_gated = {"Scratchpad", "SecondOpinion"}
         assert names == set(BUILTIN_TOOLS.keys()) - flag_gated
         monkeypatch.setattr(config, "SECOND_OPINION_ENABLED", True)
-        names_on = {t["name"] for t in builtin_tools_for_api(restricted=False)}
+        names_on = {t["name"] for t in builtin_tools_for_api(restricted=False, host_tools=True)}
         assert "SecondOpinion" in names_on
 
     def test_restricted_advertises_none(self):

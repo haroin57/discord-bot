@@ -128,7 +128,10 @@ async def call_with_tools(
 
     if not CODEX_APP_SERVER_ENABLED:
         raise CodexUnavailableError("Codex app-server provider is disabled")
-    if restricted:
+    from services import host_tools
+    if restricted or not host_tools.allowed(user_id):
+        # A Codex thread always has a shell on this host, so an admin outside
+        # HOST_TOOLS_ALLOWED_USER_IDS gets the tool-less task too (ADR-0081).
         # Restricted users get a fresh context with no native host tools,
         # local image reads, personal MCP servers, or admin persona.
         if os.environ.get('CODEX_RESTRICTED_ENABLED', '').lower() not in {'1', 'true'}:

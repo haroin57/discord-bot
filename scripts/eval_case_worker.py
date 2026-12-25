@@ -30,6 +30,8 @@ async def run_case(case: dict) -> dict:
 
     channel_id = random.randrange(9_100_000_000_000_000_000, 9_200_000_000_000_000_000)
     user_id = int(case.get("user_id") or EVAL_USER_ID)
+    from config import HOST_TOOLS_ALLOWED_USER_IDS
+    HOST_TOOLS_ALLOWED_USER_IDS.add(user_id)  # この評価プロセスだけ
 
     # bot.py と同じ tier 判定（DELIB_ROUTER_ENABLED のときのみ）。eval でも
     # deliberate パイプライン（planner→verifier→revise）を通せるようにする。
