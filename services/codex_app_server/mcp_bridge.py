@@ -11,12 +11,13 @@ def enabled() -> bool:
 
 
 def server_allowed(name: str, user_id: int | None) -> bool:
-    from config import ADMIN_USER_IDS, NATURE_REMO_ALLOWED_USER_IDS, KANAE_ALARM_ALLOWED_USER_IDS, AGENTIC_INBOX_ALLOWED_USER_IDS
+    from config import ADMIN_USER_IDS, NATURE_REMO_ALLOWED_USER_IDS, KANAE_ALARM_ALLOWED_USER_IDS, AGENTIC_INBOX_ALLOWED_USER_IDS, MINECRAFT_ALLOWED_USER_IDS
     if user_id not in ADMIN_USER_IDS:
         return False
     gates = {'nature-remo': NATURE_REMO_ALLOWED_USER_IDS,
              'kanae-alarm': KANAE_ALARM_ALLOWED_USER_IDS,
-             'agentic-inbox': AGENTIC_INBOX_ALLOWED_USER_IDS}
+             'agentic-inbox': AGENTIC_INBOX_ALLOWED_USER_IDS,
+             'minecraft': MINECRAFT_ALLOWED_USER_IDS}
     return name not in gates or user_id in gates[name]
 
 

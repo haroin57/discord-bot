@@ -20,6 +20,7 @@ from config import (
     ADMIN_USER_IDS,
     AGENTIC_INBOX_ALLOWED_USER_IDS,
     KANAE_ALARM_ALLOWED_USER_IDS,
+    MINECRAFT_ALLOWED_USER_IDS,
     MCP_SERVERS,
     MCP_SERVERS_ALARM,
     MCP_SERVERS_BASE,
@@ -29,6 +30,7 @@ from config import (
     MCP_SERVERS_IOT,
     MCP_SERVERS_MAIL,
     MCP_SERVERS_MEMORY,
+    MCP_SERVERS_MINECRAFT,
     MCP_SERVERS_PAPER,
     MCP_SERVERS_REALESTATE,
     MCP_SERVERS_WEB,
@@ -128,6 +130,14 @@ _ALARM_TRIGGERS = tuple(kw.lower() for kw in (
 ))
 
 
+# MINECRAFT tier — マイクラサーバーの操作 (ADR-0079)。個人ゲート
+# MINECRAFT_ALLOWED_USER_IDS（既定で haroin 単独）を語った時だけ spawn する。
+_MINECRAFT_TRIGGERS = tuple(kw.lower() for kw in (
+    "マイクラ", "マインクラフト", "minecraft", "ホワイトリスト", "whitelist",
+    "ゲームルール", "gamerule", "ゲームモード", "gamemode", "server.properties",
+))
+
+
 # REALESTATE tier — SUUMO/HOMES 物件検索 MCP. admin-only かつ trigger 必須.
 # 一般ユーザーが trigger word を打っても user_id ゲートで弾かれる二重防御。
 # ADR-0020、realestate-mcp/IMPLEMENTATION_PLAN.md。
@@ -217,6 +227,13 @@ def pick_mcp_servers(raw_user_text: str, user_id: int | None = None) -> dict:
         and any(kw in text for kw in _ALARM_TRIGGERS)
     ):
         servers.update(MCP_SERVERS_ALARM)
+    # MINECRAFT は admin 全員ではなく MINECRAFT_ALLOWED_USER_IDS だけ。
+    if (
+        user_id is not None
+        and user_id in MINECRAFT_ALLOWED_USER_IDS
+        and any(kw in text for kw in _MINECRAFT_TRIGGERS)
+    ):
+        servers.update(MCP_SERVERS_MINECRAFT)
     # MAIL は admin 全員ではなく AGENTIC_INBOX_ALLOWED_USER_IDS だけ
     # （haroin 個人の受信箱。送信系ツールも生えているので二重に絞る）。
     if (
